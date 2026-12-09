@@ -78,7 +78,13 @@ python -I dist/client.pyz --version
 ```
 
 仅使用 Python 3.11+ 标准库；pytest 只用于开发。测试使用 fake Host，不需要
-Lean、Docker 或真实团队凭据。
+Lean、Docker 或真实团队凭据。可选的真实 Host 冒烟：
+
+```sh
+PROOFMESH_ENGINE=../ProofMesh python -m pytest -q tests/test_e2e_engine.py
+# 或
+python scripts/e2e_engine.py --engine ../ProofMesh
+```
 
 ## 迁移状态
 

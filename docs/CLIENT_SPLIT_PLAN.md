@@ -19,6 +19,8 @@ client repo initialized from `b4c2010`. Tracking: Engine #271, #272, #275.
 - Contract fixtures: device-token golden vectors and adapter catalog.
 - CI on Linux/Windows, bundle digest verification, zipapp smoke test and the
   Engine-import isolation check.
+- Opt-in real-Host smoke (`scripts/e2e_engine.py`): Engine `2.14.0` in mock mode
+  returns 46 tools, initialize/tools/list/list_tasks pass through the proxy.
 
 ## Deferred to the Engine / Host side
 
