@@ -32,14 +32,7 @@ jobs:
       - name: Build bundle and verify digest
         run: |
           python -m proofmesh_client.bundle dist
-          python - <<'PY'
-          import hashlib, json, pathlib
-          root = pathlib.Path("dist")
-          manifest = json.loads((root / "client-bundle.json").read_text())
-          data = (root / "client.pyz").read_bytes()
-          assert hashlib.sha256(data).hexdigest() == manifest["files"]["client.pyz"]["sha256"]
-          assert manifest["schema"] == 1
-          PY
+          python scripts/check_bundle.py dist
           python -I dist/client.pyz --version
       - name: Check installer syntax
         if: runner.os != 'Windows'
