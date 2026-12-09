@@ -1,0 +1,588 @@
+"""Member CLI for a remote ProofMesh Host.
+
+Host operators use the Engine package's ``proofmesh`` command. This module keeps
+only member-facing commands and never imports the database, service, verifier or
+Host implementation.
+"""
+
+import argparse
+import base64
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import Request
+
+from . import __version__
+from . import clients as client_adapters
+from . import provider, updater
+from .attribution import normalize_model_id
+from .http_transport import build_opener
+from .local_config import (PATH_KEYS, REPO_MARKERS, TOOLKIT_MARKERS, build_lean_env,
+                           discover_local_verifier_env, find_lake_in_dir, is_lean_project,
+                           load_verifier_config, mathlib_cache)
+from .stdio import NoRedirect
+from .util import atomic_write
+from .validation import validate_host_url
+
+
+def print_json(value):
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def mcp_config_health(path):
+    """Check a JSON MCP client config; Go-based clients reject a leading UTF-8 BOM."""
+    path = path.expanduser()
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return False, f"cannot read {path}: {exc}"
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return False, f"{path} starts with a UTF-8 BOM; save it as UTF-8 without BOM"
+    try:
+        json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return False, f"{path} is not valid UTF-8 JSON: {exc}"
+    return True, f"{path} is UTF-8 JSON without BOM"
+
+
+def request_json(args, path, data=None):
+    if urlsplit(args.url).scheme not in {"http", "https"}:
+        raise ValueError("expected an HTTP(S) server URL")
+    headers = {"Authorization": "Bearer " + args.token} if args.token else {}
+    body = None
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(data).encode("utf-8")
+    request = Request(args.url.rstrip("/") + path, data=body, headers=headers)
+    with build_opener(NoRedirect).open(request, timeout=30) as response:
+        return json.load(response)
+
+
+def _needs_url(args):
+    if not getattr(args, "url", None):
+        raise ValueError("this command requires --url; it does not open a local database")
+
+
+def status(args):
+    _needs_url(args)
+    data = request_json(args, "/api/tasks" + ("/" + quote(args.task_id, safe="") if args.task_id else ""))
+    if args.task_id is None:
+        if args.json:
+            print_json(data)
+            return 0
+        for task in data:
+            fields = [task["task_id"], task["module_name"], task["status"], task["backend"]]
+            if "paused_count" in task:
+                fields.append(f"paused_count={task['paused_count']}")
+            print(*fields, sep="  ")
+        if not data:
+            print("No tasks")
+        return 0
+    counts = Counter(node["status"] for node in data["nodes"])
+    now = time.time()
+    leases, alerts, deps = [], [], {}
+    for node in data["nodes"]:
+        key = node["node_id"]
+        if node["status"] == "LEASED" and node["lease_expires_at"] > now:
+            leases.append(dict(node_id=key, holder=node["claimed_by"],
+                               remaining_seconds=math.ceil(node["lease_expires_at"] - now)))
+        if node["status"] == "NEEDS_REPLAN":
+            alerts.append(key)
+        if node["depends_on"]:
+            deps[key] = node["depends_on"]
+    states = ("OPEN", "LEASED", "DECOMPOSED", "VERIFIED", "NEEDS_REPLAN", "PRUNED")
+    counts = {state: counts[state] for state in states}
+    pause = {"paused_count": data["paused_count"]} if "paused_count" in data else {}
+    if args.json:
+        print_json({**pause, "task_id": data["task_id"], "module_name": data["module_name"],
+                    "status": data["status"], "backend": data["backend"],
+                    "merge_error": data["merge_error"], "node_counts": counts,
+                    "active_leases": leases, "needs_replan": alerts, "depends_on": deps})
+        return 0
+    print(f"{data['task_id']}  {data['module_name']}  {data['backend']}  {data['status']}")
+    if data["merge_error"]:
+        print(data["merge_error"])
+    print("  ".join(f"{key}={value}" for key, value in (counts | pause).items()))
+    for lease in leases:
+        print("lease {node_id}  {holder}  {remaining_seconds}s".format(**lease))
+    for key in alerts:
+        print("NEEDS_REPLAN", key)
+    for key, nodes in deps.items():
+        print(key, "depends_on", ", ".join(nodes))
+    return 0
+
+
+def live(args):
+    _needs_url(args)
+    data = request_json(args, "/api/cluster/live")
+    if args.json:
+        print_json(data)
+        return 0
+    online, runtime, outcomes = data["online"], data["runtime"], data["outcomes"]
+    pool = online["verifiers"]
+    print(f"ProofMesh Live ({pool['verifier_mode']}, {pool['backend']})  uptime {runtime['uptime_seconds']}s")
+    print(f"Online: {online['planners']['count']} planners, {online['provers']['count']} provers, "
+          f"{pool['online_workers']} verifiers ({pool['busy_slots']}/{pool['total_slots']} slots)")
+    print(f"Active: {runtime['total_active_minutes']} min  Compile: {runtime['total_compile_seconds']}s  "
+          f"Pass: {runtime['verify_pass_rate_pct']}% of {runtime['verify_runs_total']} runs")
+    print(f"Merged: {outcomes['tasks_merged']}/{outcomes['tasks_total']}  "
+          f"Verified leaves: {outcomes['verified_leaves']}")
+    print(f"Tokens [SELF-REPORTED]: {data['tokens']['self_reported_total']}")
+    for alert in data["alerts"]:
+        print(alert["code"], alert["message"])
+    return 0
+
+
+def dispatch_queue(args):
+    _needs_url(args)
+    parameters = {"model_id": args.model_id, "limit": args.limit}
+    if args.ready_only:
+        parameters["ready_only"] = "true"
+    data = request_json(args, "/api/dispatch/queue?" + urlencode(parameters))
+    if args.json:
+        print_json(data)
+        return 0
+    print(f"Dispatch queue ({data['backend']})")
+    if "paused_count" in data:
+        print(f"paused_count={data['paused_count']}")
+    for rank, node in enumerate(data["queue"], 1):
+        print(rank, node["task_id"], node["node_id"], f"priority={node['priority']}",
+              f"load={node['fair_share_load']:.3f}", sep="  ")
+    if not data["queue"]:
+        print("No claimable open nodes")
+    return 0
+
+
+def task_certificate(args):
+    validate_host_url(args.url, secure_for="certificate access")
+    path = "/api/tasks/" + quote(args.task_id, safe="") + "/certificate"
+    if args.retry:
+        print_json(request_json(args, path + "/retry", {}))
+        return 0
+    result = request_json(args, path + ("?download=1" if args.out_dir else ""))
+    if args.out_dir and result["status"] == "READY":
+        source = result.pop("lean").encode("utf-8")
+        proof = base64.b64decode(result.pop("kproof"), validate=True)
+        statement = result.pop("statement")
+        destination = args.out_dir
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError("certificate output directory already exists")
+        with tempfile.TemporaryDirectory(prefix=".proofmesh-", dir=destination.parent) as temporary:
+            bundle = Path(temporary) / "bundle"
+            bundle.mkdir(mode=0o700)
+            (bundle / "proof.lean").write_bytes(source)
+            (bundle / "proof.kproof").write_bytes(proof)
+            (bundle / "statement.txt").write_bytes(statement.encode("utf-8"))
+            (bundle / "manifest.json").write_text(
+                json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            bundle.rename(destination)
+        result["out_dir"] = str(destination)
+    print_json(result)
+    return int(args.out_dir is not None and result["status"] != "READY")
+
+
+def tiers(args):
+    _needs_url(args)
+    endpoint = "/api/models/tiers"
+    models = [normalize_model_id(model) for model in args.models]
+    if models:
+        result = [request_json(args, endpoint + "?" + urlencode({"model_id": model}))["classification"]
+                  for model in models]
+    else:
+        result = request_json(args, endpoint)
+    if args.json:
+        print_json(result)
+    elif models:
+        for item in result:
+            print(f"[{item['tier']}] {item['canonical_model']} ({item['label']}, {item['matched_by']})")
+    else:
+        print(" · ".join(result["sources"]))
+        for tier, group in result["tiers"].items():
+            print(f"[{tier}] {group['label']} — {group['description']}")
+            if group["models"]:
+                print("    " + ", ".join(group["models"]))
+    return 0
+
+
+def search_toolkit(args):
+    _needs_url(args)
+    parameters = {"query": args.query, "only_importable": "true" if args.only_importable else "false"}
+    for key in ("task_id", "kind", "stage"):
+        if getattr(args, key, None) is not None:
+            parameters[key] = getattr(args, key)
+    parameters.update(limit=args.limit, offset=args.offset)
+    result = request_json(args, "/api/toolkit/search?" + urlencode(parameters))
+    if args.json:
+        print_json(result)
+    elif not result["available"]:
+        print(result["hint"])
+    else:
+        for entry in result["entries"]:
+            details = entry.get("import") or entry.get("category") or entry.get("source_kind", "reference")
+            mode = entry.get("reuse_mode", "reference")
+            print(entry["id"], entry["kind"], details, mode, entry["summary"], sep="  ")
+    return 0
+
+
+def notes(args):
+    _needs_url(args)
+    path = "/api/tasks/" + quote(args.task_id, safe="") + "/notes"
+    options = {key: getattr(args, key) for key in ("kind", "node_id", "content", "limit", "since_id")
+               if getattr(args, key, None) is not None}
+    post = args.action == "post"
+    if not post and options:
+        path += "?" + urlencode(options)
+    result = request_json(args, path, options if post else None)
+    if args.json:
+        print_json(result)
+    else:
+        for note in [result["note"]] if post else result["notes"]:
+            print(note["note_id"], note["kind"], note["authority"], note["author_member"],
+                  note["node_id"] or "—", note["content"], sep="  ")
+    return 0
+
+
+def proposals(args):
+    _needs_url(args)
+    listing = args.action == "list"
+    path = "/api/tasks/" + quote(args.task_id, safe="") + "/proposals"
+    data = None
+    if listing:
+        if args.status:
+            path += "?" + urlencode({"status": args.status})
+    else:
+        pid = args.proposal_id or args.identifier
+        if not pid or (args.proposal_id and args.identifier):
+            raise ValueError("specify one proposal ID")
+        path += "/" + quote(pid, safe="") + "/review"
+        data = dict(decision=args.action, review_note=args.review_note,
+                    small_case=args.small_case, counterexample=args.counterexample)
+    result = request_json(args, path, data)
+    if args.json:
+        print_json(result)
+    else:
+        for row in result["proposals"] if listing else [result["proposal"]]:
+            print(row["proposal_id"], row["status"], row["target_node_id"],
+                  row["proposer_member"], row["rationale"])
+    return 0
+
+
+def list_clients(args):
+    rows = [{"id": client.id, "label": client.label, "harness": client.harness_id,
+             "transport": client.transport, "config_path": client.config_path,
+             "scope": client.scope, "docs": client.docs}
+            for client in client_adapters.all_clients()]
+    if args.json:
+        print_json({"clients": rows})
+        return 0
+    id_width = max(len("ID"), *(len(row["id"]) for row in rows)) + 2
+    label_width = max(len("CLIENT"), *(len(row["label"]) for row in rows)) + 2
+    harness_width = max(len("HARNESS"), *(len(row["harness"]) for row in rows)) + 2
+    print(f"{'ID':<{id_width}}{'CLIENT':<{label_width}}{'HARNESS':<{harness_width}}{'MODE':<9}CONFIG")
+    for row in rows:
+        config = row["config_path"] + (f"（{row['scope']}）" if row["config_path"] else "")
+        print(f"{row['id']:<{id_width}}{row['label']:<{label_width}}{row['harness']:<{harness_width}}"
+              f"{row['transport']:<9}{config}")
+    if any(row["id"] != row["harness"] for row in rows):
+        print()
+        print("# HARNESS 是认领时 harness 参数应填的值，与 ID 不同处已按注册表映射")
+    return 0
+
+
+def connect(args):
+    client = client_adapters.find(args.client)
+    rendered = client_adapters.render(client, args.mode, url=args.url, token_env=args.token_env,
+                                      token_file=args.token_file)
+    payload = rendered["payload"]
+    if args.write:
+        if rendered["kind"] != "json" or isinstance(payload, str):
+            print(f"{client.id} does not use a JSON config file; --write supports JSON clients only",
+                  file=sys.stderr)
+            return 2
+        path = args.write.expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        try:
+            atomic_write(path, text, replace=args.force)
+        except FileExistsError:
+            print(f"{path} already exists; pass --force to overwrite it", file=sys.stderr)
+            return 2
+        print(path)
+        return 0
+    if args.json:
+        if rendered["kind"] == "argv":
+            print_json({"client": client.id, "kind": "command", "shell": args.shell, "command": payload})
+        else:
+            snippet = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, indent=2)
+            print_json({"client": client.id, "kind": rendered["kind"], "config_path": client.config_path,
+                        "scope": client.scope, "snippet": snippet})
+        return 0
+    if rendered["kind"] == "argv":
+        print(client_adapters.command_line(payload, args.shell))
+    else:
+        if client.config_path:
+            print(f"# {client.label}: 写入 {client_adapters.config_hint(client)}")
+        print(payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, indent=2))
+    if client.note:
+        print()
+        print(f"# {client.note}")
+    return 0
+
+
+def doctor(args):
+    """Check the local runtime and optional MCP config; no local database is opened."""
+    config = load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
+    paths = discover_local_verifier_env(lean_project=args.lean_project, lean_bin=args.lean_bin,
+                                        goldbach_repo=args.goldbach_repo, toolkit_dir=args.toolkit_dir,
+                                        auto_discover=not args.no_auto_discover)
+    sources = paths["sources"]
+    checks = {}
+
+    def check(name, ok, detail):
+        checks[name] = {"ok": bool(ok), "detail": str(detail)}
+
+    check("python", sys.version_info >= (3, 11), sys.version.split()[0])
+    project = paths["lean_project"]
+    lean_bin = paths["lean_bin"]
+    env = build_lean_env(lean_bin)
+    lake = find_lake_in_dir(lean_bin) if lean_bin else shutil.which("lake")
+    if not lean_bin and lake:
+        sources["lean_bin"] = "env"
+    check("lean_bin", lake, lean_bin or (Path(lake).parent if lake else "not found"))
+    check("lake", lake, lake or "not found")
+    version, compiled = "lake not found", False
+    if lake:
+        try:
+            result = subprocess.run([lake, "env", "lean", "--version"], cwd=project, env=env,
+                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+            version = result.stdout.strip() or f"exit {result.returncode}"
+            compiled = result.returncode == 0
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            version = str(exc)
+    check("lean_version", compiled, version)
+    pinned = compiled and re.search(r"\bversion 4\.36\.0(?=[, )]|$)", version)
+    check("pinned_4.36.0", pinned, "Lean 4.36.0")
+    cache = paths["mathlib_cache"]
+    check("mathlib_cache", cache, cache or "Mathlib.olean not found")
+    check("lean_project", project and is_lean_project(project), project or "not configured")
+    docker = shutil.which("docker")
+    check("docker", docker, docker or "not found")
+    image = args.l2_image or config.get("l2_image") or os.getenv("PROOFMESH_L2_IMAGE")
+    check("l2_image", image, image or "not configured")
+    for name, files in (("goldbach_repo", REPO_MARKERS), ("toolkit_dir", TOOLKIT_MARKERS)):
+        path = paths[name]
+        missing = [f for f in files if not path or not (path / f).is_file()]
+        check(name, not missing,
+              ("missing " + ", ".join(missing)) if path and missing else path or "not configured")
+    config_paths = {key: str(paths[key]) for key in PATH_KEYS if paths[key] is not None}
+    required = {key for key in config_paths if args.write_config or sources[key] in ("cli", "config")}
+    required.add("python")
+    if "lean_project" in required:
+        required.update(("pinned_4.36.0", "mathlib_cache"))
+    if args.mcp_config:
+        check("mcp_config", *mcp_config_health(args.mcp_config))
+        required.add("mcp_config")
+    for name, source in sources.items():
+        checks[name]["source"] = source
+    ok = all(checks[name]["ok"] for name in required)
+    if ok and args.write_config:
+        template = {**config_paths, "token_env": "PROOFMESH_TOKEN"}
+        if image:
+            template["l2_image"] = image
+        path = args.write_config.expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(path, json.dumps(template, indent=2) + "\n", replace=False)
+    if args.json:
+        print_json({"ok": ok, "checks": checks})
+    else:
+        for name, item in checks.items():
+            status_text = "OK" if item["ok"] else ("FAIL" if name in required else "WARN")
+            source = f" [{item['source']}]" if "source" in item else ""
+            print(f"{status_text:4}  {name:16}{source}  {' '.join(item['detail'].splitlines())}")
+    return 0 if ok else 1
+
+
+def upgrade(args):
+    if args.url is None and args.version is None and args.source is None:
+        raise ValueError("upgrade requires --url, --version, or --source")
+    result = updater.upgrade(args)
+    if args.json:
+        print_json(result)
+    else:
+        print(f"Current {result['previous_version']} | Target {result['target_version'] or result['spec']} | "
+              f"Update available: {result['update_available']}")
+        if result.get("installed_version"):
+            print("Installed", result["installed_version"])
+        if result.get("error"):
+            print(result["error"], file=sys.stderr)
+    return 0 if result["ok"] else 1
+
+
+def provide_command(args):
+    return provider.provide(args)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="proofmesh-client", description=__doc__)
+    parser.add_argument("--version", action="version", version=__version__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    p = commands.add_parser("clients", help="list agent clients with documented MCP registration")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=list_clients)
+
+    p = commands.add_parser("connect", help="print the MCP registration snippet for one agent client")
+    p.add_argument("--client", required=True, help="client id from `proofmesh-client clients`")
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL") or client_adapters.DEFAULT_URL)
+    p.add_argument("--token-env", default=client_adapters.DEFAULT_TOKEN_ENV)
+    p.add_argument("--token-file")
+    p.add_argument("--mode", choices=client_adapters.MODES)
+    p.add_argument("--shell", choices=client_adapters.SHELLS,
+                   default="cmd" if sys.platform == "win32" else "posix")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--write", type=Path, metavar="PATH")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(run=connect)
+
+    p = commands.add_parser("doctor", help="inspect the local verifier environment")
+    p.add_argument("--config", type=Path)
+    p.add_argument("--no-auto-discover", action="store_true")
+    p.add_argument("--lean-project", type=Path)
+    p.add_argument("--lean-bin", type=Path)
+    p.add_argument("--goldbach-repo", type=Path)
+    p.add_argument("--toolkit-dir", type=Path)
+    p.add_argument("--l2-image")
+    p.add_argument("--write-config", type=Path)
+    p.add_argument("--mcp-config", type=Path)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=doctor)
+
+    p = commands.add_parser("upgrade", help="check or install a trusted client release")
+    p.add_argument("--url")
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--version")
+    p.add_argument("--source")
+    p.add_argument("--check", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=upgrade)
+
+    p = commands.add_parser("provide", help="run the independent Provers enabled in the dashboard")
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+    p.add_argument("--client", choices=("codex", "claude-code"), required=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--task")
+    p.add_argument("--max-agents", type=int, default=provider.MAX_INSTANCES)
+    p.set_defaults(run=provide_command)
+
+    p = commands.add_parser("status", help="read the task catalogue or one task's status")
+    p.add_argument("task_id", nargs="?")
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=status)
+
+    p = commands.add_parser("live", help="read the public cluster snapshot")
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=live)
+
+    p = commands.add_parser("dispatch-queue", help="preview the Host dispatch queue")
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--model-id", default="unknown")
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--ready-only", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=dispatch_queue)
+
+    p = commands.add_parser("certificate", help="inspect, retrieve or retry a task certificate")
+    p.add_argument("task_id")
+    p.add_argument("--url", required=True)
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    delivery = p.add_mutually_exclusive_group()
+    delivery.add_argument("--out-dir", type=Path)
+    delivery.add_argument("--retry", action="store_true")
+    p.set_defaults(run=task_certificate)
+
+    p = commands.add_parser("tiers", help="inspect the Host model capability catalogue")
+    p.add_argument("models", nargs="*")
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=tiers)
+
+    p = commands.add_parser("search-toolkit", help="search the Host toolkit catalogue")
+    p.add_argument("query")
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--task-id")
+    p.add_argument("--kind", choices=("kit", "barrier"))
+    p.add_argument("--stage")
+    p.add_argument("--only-importable", action="store_true")
+    p.add_argument("--limit", type=int, default=5)
+    p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=search_toolkit)
+
+    for action in ("list", "post"):
+        p = commands.add_parser(f"notes-{action}", help=f"{action} task notes")
+        p.add_argument("--task-id", required=True)
+        p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+        p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+        p.add_argument("--kind")
+        p.add_argument("--node-id")
+        p.add_argument("--limit", type=int)
+        p.add_argument("--since-id", type=int)
+        if action == "post":
+            p.add_argument("--content", required=True)
+        p.add_argument("--json", action="store_true")
+        p.set_defaults(run=notes, action=action)
+
+    for action in ("list", "approve", "reject"):
+        p = commands.add_parser(f"proposals-{action}", help=f"{action} replan proposals")
+        p.add_argument("--task-id", required=True)
+        p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+        p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+        p.add_argument("--status")
+        if action == "list":
+            p.set_defaults(run=proposals, action=action)
+        else:
+            p.add_argument("identifier", nargs="?")
+            p.add_argument("--proposal-id")
+            p.add_argument("--review-note", default="")
+            p.add_argument("--small-case", default="")
+            p.add_argument("--counterexample", default="")
+            p.set_defaults(run=proposals, action=action)
+    return parser
+
+
+def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    args = build_parser().parse_args(argv)
+    try:
+        return args.run(args) or 0
+    except HTTPError as exc:
+        try:
+            message = json.load(exc).get("error", exc.reason)
+        except (ValueError, AttributeError):
+            message = exc.reason
+        print(f"Host HTTP {exc.code}: {message}", file=sys.stderr)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"proofmesh-client: {exc}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

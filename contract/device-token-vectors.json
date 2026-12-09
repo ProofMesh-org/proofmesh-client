@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "derivation": "hmac-sha256(setup, json.dumps(['proofmesh-device-v1', role, name]))",
+  "vectors": [
+    {
+      "setup": "pm_setup_test",
+      "role": "prover",
+      "name": "laptop",
+      "token": "pm_device_-eIdfUYPEaP5PVKkAuXeY-kPdo0EGNhRDxKDn6Z8gF8"
+    },
+    {
+      "setup": "pm_setup_test",
+      "role": "draft_verifier",
+      "name": "gpu-box",
+      "token": "pm_device_DVKYNsgvmUlSV-QggTQIg-Ap16xxLmFYMsjh4h-n2Bc"
+    }
+  ]
+}
