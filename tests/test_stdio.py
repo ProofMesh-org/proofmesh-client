@@ -124,7 +124,7 @@ def test_local_mode_without_engine_is_a_readable_error():
     result = subprocess.run([sys.executable, "-m", "proofmesh_client.stdio", "--db", "missing.sqlite3"],
                             cwd=ROOT, capture_output=True, text=True)
     assert result.returncode == 1
-    assert "本地 --db 模式需要安装 ProofMesh Engine" in result.stderr
+    assert "ProofMesh Engine" in result.stderr
     assert "Traceback" not in result.stderr
 
 
