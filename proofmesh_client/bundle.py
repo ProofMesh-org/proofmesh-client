@@ -48,14 +48,13 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def manifest(archive_bytes):
+def manifest(artifacts):
+    files = {name: {"sha256": digest(data), "size": len(data)} for name, data in artifacts.items()}
     return {
         "schema": 1,
         "client_version": __version__,
         "contract": {"min": CONTRACT_VERSION, "max": CONTRACT_VERSION},
-        "files": {
-            ARCHIVE_NAME: {"sha256": digest(archive_bytes), "size": len(archive_bytes)},
-        },
+        "files": files,
     }
 
 
@@ -63,16 +62,18 @@ def build(outdir):
     """Write client.pyz, its digest, installers, catalog and manifest to ``outdir``."""
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    data = archive()
-    (outdir / ARCHIVE_NAME).write_bytes(data)
-    (outdir / (ARCHIVE_NAME + ".sha256")).write_text(digest(data) + "\n", encoding="ascii")
     root = package_root()
-    for name in ("install.sh", "install.ps1"):
-        source = root / "installers" / name
-        (outdir / name).write_bytes(source.read_bytes())
-    catalog_text = json.dumps(catalog(), ensure_ascii=False, indent=2) + "\n"
-    (outdir / CATALOG_NAME).write_text(catalog_text, encoding="utf-8")
-    document = manifest(data)
+    catalog_bytes = (json.dumps(catalog(), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    artifacts = {
+        ARCHIVE_NAME: archive(),
+        "install.sh": (root / "installers" / "install.sh").read_bytes(),
+        "install.ps1": (root / "installers" / "install.ps1").read_bytes(),
+        CATALOG_NAME: catalog_bytes,
+    }
+    for name, data in artifacts.items():
+        (outdir / name).write_bytes(data)
+    (outdir / (ARCHIVE_NAME + ".sha256")).write_text(digest(artifacts[ARCHIVE_NAME]) + "\n", encoding="ascii")
+    document = manifest(artifacts)
     (outdir / MANIFEST_NAME).write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     return document
 

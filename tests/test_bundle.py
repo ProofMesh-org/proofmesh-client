@@ -19,6 +19,9 @@ def test_bundle_is_deterministic_and_matches_manifest(tmp_path):
     assert (tmp_path / "one" / "client.pyz.sha256").read_text().strip() == first["files"]["client.pyz"]["sha256"]
     for name in ("install.sh", "install.ps1", "client-catalog.json", "client-bundle.json"):
         assert (tmp_path / "one" / name).is_file()
+        if name in first["files"]:
+            data = (tmp_path / "one" / name).read_bytes()
+            assert first["files"][name]["sha256"] == hashlib.sha256(data).hexdigest()
 
 
 def test_zipapp_contains_only_the_client_package(tmp_path):

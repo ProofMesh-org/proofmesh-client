@@ -10,15 +10,16 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     root = pathlib.Path(argv[0] if argv else "dist")
     manifest = json.loads((root / "client-bundle.json").read_text(encoding="utf-8"))
-    data = (root / "client.pyz").read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
     if manifest.get("schema") != 1:
         raise SystemExit("unsupported manifest schema")
-    if manifest["files"]["client.pyz"]["sha256"] != digest:
-        raise SystemExit("client.pyz digest does not match the manifest")
-    if manifest["files"]["client.pyz"].get("size") != len(data):
-        raise SystemExit("client.pyz size does not match the manifest")
-    print(f"bundle ok: {manifest['client_version']} {digest}")
+    for name, entry in manifest["files"].items():
+        data = (root / name).read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if entry.get("sha256") != digest:
+            raise SystemExit(f"{name} digest does not match the manifest")
+        if entry.get("size") != len(data):
+            raise SystemExit(f"{name} size does not match the manifest")
+    print(f"bundle ok: {manifest['client_version']} {len(manifest['files'])} files")
     return 0
 
 
