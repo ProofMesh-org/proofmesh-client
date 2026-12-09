@@ -76,3 +76,24 @@ def test_upgrade_installs_a_newer_bundle(capsys, fake_host, tmp_path, monkeypatc
         document = json.loads(output.out)
         assert document["installed_version"] == "9.9.9"
         assert installed.read_bytes() == (dist / "client.pyz").read_bytes()
+
+
+def test_additional_read_commands(capsys, fake_host, tmp_path):
+    with fake_host as host:
+        status, output = _run(capsys, ["credits", "--task-id", "demo", "--url", host.origin])
+        assert status == 0 and output.out.strip() == "credits-md"
+        status, output = _run(capsys, ["leaderboard", "--url", host.origin])
+        assert status == 0 and output.out.strip() == "board-md"
+        status, output = _run(capsys, ["verifiers", "--url", host.origin, "--json"])
+        assert status == 0 and json.loads(output.out)["mode"] == "remote"
+        merged = tmp_path / "Merged.lean"
+        status, output = _run(capsys, ["export-merged", "--task-id", "demo", "--url", host.origin,
+                                       "--out", str(merged)])
+        assert status == 0
+        assert "theorem demo" in merged.read_text(encoding="utf-8")
+        status, output = _run(capsys, ["metacognition", "--task-id", "demo", "--url", host.origin])
+        assert status == 0 and json.loads(output.out)["enabled"] is True
+        status, output = _run(capsys, ["reflect", "--task-id", "demo", "--url", host.origin])
+        assert status == 0 and json.loads(output.out)["task_id"] == "demo"
+        status, output = _run(capsys, ["red-team", "--task-id", "demo", "--url", host.origin])
+        assert status == 0 and "Red team demo" in output.out

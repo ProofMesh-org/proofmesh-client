@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pytest
+      - run: pytest -q
+      - name: Verify tag and build
+        run: |
+          python scripts/check_version.py "$GITHUB_REF_NAME"
+          python -m proofmesh_client.bundle dist
+          python scripts/check_bundle.py dist
+          python -I dist/client.pyz --version
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/client.pyz \
+            dist/client.pyz.sha256 \
+            dist/install.sh \
+            dist/install.ps1 \
+            dist/client-catalog.json \
+            dist/client-bundle.json \
+            --title "ProofMesh Client $GITHUB_REF_NAME" \
+            --generate-notes

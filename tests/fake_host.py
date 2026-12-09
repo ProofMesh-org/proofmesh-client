@@ -96,6 +96,22 @@ class FakeHost:
                                     "verify_runs_total": 1},
                         "outcomes": {"tasks_merged": 0, "tasks_total": 1, "verified_leaves": 0},
                         "tokens": {"self_reported_total": 0}, "alerts": []})
+                if path == "/api/leaderboard":
+                    return self._send(200, {"leaderboard_markdown": "board-md"})
+                if path == "/api/verifiers":
+                    return self._send(200, {"mode": "remote", "workers": []})
+                if path == "/api/tasks/demo/credits":
+                    return self._send(200, {"attribution_markdown": "credits-md"})
+                if path == "/api/tasks/demo/merged":
+                    return self._send(200, {"status": "MERGED", "merge_error": None,
+                                            "merged_source": "theorem demo : True := by trivial\n"})
+                if path == "/api/tasks/demo/metacognition":
+                    return self._send(200, {"enabled": True, "task_id": "demo", "findings": []})
+                if path == "/api/tasks/demo/reflect":
+                    return self._send(200, {"task_id": "demo", "findings": []})
+                if path == "/api/tasks/demo/red-team":
+                    return self._send(200, {"task_id": "demo", "findings": [],
+                                            "summary": {"findings": 0, "highest_severity": "none"}})
                 if path == "/api/dispatch/queue":
                     return self._send(200, {"backend": "mock", "paused_count": 0, "queue": []})
                 if path == "/api/models/tiers":

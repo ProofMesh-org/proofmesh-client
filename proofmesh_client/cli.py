@@ -277,6 +277,79 @@ def proposals(args):
     return 0
 
 
+def credits(args):
+    _needs_url(args)
+    data = request_json(args, "/api/tasks/" + quote(args.task_id, safe="") + "/credits")
+    print_json(data) if args.json else print(data["attribution_markdown"])
+    return 0
+
+
+def leaderboard(args):
+    _needs_url(args)
+    data = request_json(args, "/api/leaderboard")
+    print_json(data) if args.json else print(data["leaderboard_markdown"])
+    return 0
+
+
+def verifiers(args):
+    _needs_url(args)
+    data = request_json(args, "/api/verifiers")
+    print_json(data)
+    return 0
+
+
+def export_merged(args):
+    _needs_url(args)
+    data = request_json(args, "/api/tasks/" + quote(args.task_id, safe="") + "/merged")
+    source = data.get("merged_source")
+    if not source:
+        raise ValueError(data.get("merge_error") or f"{args.task_id} has no merged proof ({data['status']})")
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(args.out, source)
+        print(args.out)
+    else:
+        sys.stdout.write(source)
+    return 0
+
+
+def metacognition(args):
+    _needs_url(args)
+    path = "/api/tasks/" + quote(args.task_id, safe="") + "/metacognition"
+    path += "?" + urlencode({"detail": args.detail})
+    data = request_json(args, path)
+    print_json(data)
+    return int(data.get("enabled") is False)
+
+
+def reflect(args):
+    _needs_url(args)
+    parameters = {"max_findings": args.max_findings}
+    if args.node_id:
+        parameters["node_id"] = args.node_id
+    if args.has_human_lead is not None:
+        parameters["has_human_lead"] = "true" if args.has_human_lead else "false"
+    path = "/api/tasks/" + quote(args.task_id, safe="") + "/reflect?" + urlencode(parameters)
+    print_json(request_json(args, path))
+    return 0
+
+
+def red_team(args):
+    _needs_url(args)
+    report = request_json(args, "/api/tasks/" + quote(args.task_id, safe="") + "/red-team")
+    if args.json:
+        print_json(report)
+        return 0
+    summary = report["summary"]
+    print(f"Red team {report['task_id']}: {summary['findings']} findings · {summary['highest_severity']}")
+    for finding in report["findings"]:
+        node = f"[{finding['node_id']}] " if finding.get("node_id") else ""
+        print(f"  {finding['severity'].upper():4} {finding['code']}: {node}{finding['detail']}")
+        if finding.get("suggested_action"):
+            print(f"       -> {finding['suggested_action']}")
+    return 0
+
+
 def list_clients(args):
     rows = [{"id": client.id, "label": client.label, "harness": client.harness_id,
              "transport": client.transport, "config_path": client.config_path,
@@ -534,6 +607,58 @@ def build_parser():
     p.add_argument("--offset", type=int, default=0)
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=search_toolkit)
+
+    p = commands.add_parser("credits", help="read a task's contribution markdown")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=credits)
+
+    p = commands.add_parser("leaderboard", help="read the cross-task leaderboard")
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=leaderboard)
+
+    p = commands.add_parser("verifiers", help="read the Host verifier pool")
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=verifiers)
+
+    p = commands.add_parser("export-merged", help="download a task's merged Lean source")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--out", type=Path)
+    p.set_defaults(run=export_merged)
+
+    p = commands.add_parser("metacognition", help="read the planner metacognition report")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--detail", choices=("summary", "full"), default="full")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=metacognition)
+
+    p = commands.add_parser("reflect", help="read a task route reflection")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--node-id")
+    p.add_argument("--max-findings", type=int, default=3)
+    lead = p.add_mutually_exclusive_group()
+    lead.add_argument("--human-lead", dest="has_human_lead", action="store_true", default=None)
+    lead.add_argument("--autonomous", dest="has_human_lead", action="store_false")
+    p.set_defaults(run=reflect)
+
+    p = commands.add_parser("red-team", help="read a deterministic proof-tree audit")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=red_team)
 
     for action in ("list", "post"):
         p = commands.add_parser(f"notes-{action}", help=f"{action} task notes")
