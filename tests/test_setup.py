@@ -77,6 +77,8 @@ def test_full_install_registers_and_activates_a_profile(tmp_path, fake_host, mon
     monkeypatch.setattr(client_setup, "discover", lambda: [agent])
     monkeypatch.setattr(client_setup, "install_runtime", lambda directory: None)
     monkeypatch.setattr(client_setup, "register", lambda directory, config: "proofmesh-test")
+    monkeypatch.setattr(client_setup, "protect", lambda token: token)
+    monkeypatch.setattr(client_setup, "unprotect", lambda token: token)
     monkeypatch.setattr(client_setup.time, "sleep", lambda seconds: None)
     with fake_host as host:
         client_setup.install(host.origin, clients="auto", yes=True, role="interactive_prover")
