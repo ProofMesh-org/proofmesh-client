@@ -252,7 +252,11 @@ def _delegate_local(argv):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--db" in argv:
-        return _delegate_local(argv)
+        try:
+            return _delegate_local(argv)
+        except ValueError as exc:
+            print(f"proofmesh-mcp-stdio: {exc}", file=sys.stderr)
+            return 1
     parser = argparse.ArgumentParser(description="Proxy line-delimited MCP to a ProofMesh Host.")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--db")
@@ -381,4 +385,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

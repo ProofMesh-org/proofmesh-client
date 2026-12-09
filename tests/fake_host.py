@@ -186,7 +186,7 @@ class FakeHost:
                                    "agent_id": (params.get("arguments") or {}).get("agent_id")}
                         reply = {"jsonrpc": "2.0", "id": message.get("id"),
                                  "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}
-                    elif name == "save_checkpoint":
+                    elif name in ("save_checkpoint", "submit_proof"):
                         reply = {"jsonrpc": "2.0", "id": message.get("id"),
                                  "result": {"content": [{"type": "text", "text": "{\"ok\": true}"}]}}
                     else:

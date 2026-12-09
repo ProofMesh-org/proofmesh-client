@@ -118,3 +118,49 @@ def test_proxy_auto_releases_a_claim_on_exit(fake_host):
         assert arguments["release"] is True
         assert arguments["node_id"] == "n1"
         assert arguments["lease_epoch"] == 3
+
+
+def test_local_mode_without_engine_is_a_readable_error():
+    result = subprocess.run([sys.executable, "-m", "proofmesh_client.stdio", "--db", "missing.sqlite3"],
+                            cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "本地 --db 模式需要安装 ProofMesh Engine" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_proxy_does_not_auto_release_a_pending_submission(fake_host):
+    with fake_host as host:
+        proc = _proxy(host.origin, "--auto-release")
+        _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}})
+        reply = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                             "params": {"name": "submit_proof", "arguments": {
+                                 "agent_id": "a1", "node_id": "n1", "lease_epoch": 3,
+                                 "submission_id": "s1", "proof_body": "by trivial"}}})
+        assert reply["result"]
+        proc.stdin.close()
+        proc.wait(timeout=10)
+        releases = [message for message in host.mcp_calls
+                    if message.get("method") == "tools/call"
+                    and (message.get("params") or {}).get("name") == "save_checkpoint"]
+        assert not releases
+
+
+def test_proxy_reads_a_private_token_file(tmp_path, fake_host):
+    token = tmp_path / "token"
+    token.write_text("member-token\n")
+    token.chmod(0o600)
+    host = fake_host
+    host.protected = True
+    with host:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "proofmesh_client.stdio", "--url", host.origin + "/mcp",
+             "--token-file", str(token)],
+            cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, bufsize=1)
+        try:
+            reply = _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+            assert reply["result"]["serverInfo"]["name"] == "fake"
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=10)
