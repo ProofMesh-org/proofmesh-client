@@ -56,3 +56,19 @@ jobs:
           assert not leaked, leaked
           print("remote client import closure is Engine-free")
           PY
+
+  engine-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ProofMesh-org/ProofMesh
+          ref: e38cc46b253048a594f8c186d5d7e88e430bd700
+          path: engine
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Client proxy against a pinned Engine Host
+        run: python scripts/e2e_engine.py --engine engine
