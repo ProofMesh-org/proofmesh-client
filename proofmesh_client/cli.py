@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from collections import Counter
 from pathlib import Path
 from urllib.error import HTTPError
@@ -39,7 +40,7 @@ def print_json(value):
 
 
 def mcp_config_health(path):
-    """Check a JSON MCP client config; Go-based clients reject a leading UTF-8 BOM."""
+    """Check a UTF-8 JSON or TOML MCP client config without a BOM."""
     path = path.expanduser()
     try:
         raw = path.read_bytes()
@@ -47,11 +48,15 @@ def mcp_config_health(path):
         return False, f"cannot read {path}: {exc}"
     if raw.startswith(b"\xef\xbb\xbf"):
         return False, f"{path} starts with a UTF-8 BOM; save it as UTF-8 without BOM"
+    if path.suffix.lower() == ".toml":
+        config_format, loads = "TOML", tomllib.loads
+    else:
+        config_format, loads = "JSON", json.loads
     try:
-        json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        return False, f"{path} is not valid UTF-8 JSON: {exc}"
-    return True, f"{path} is UTF-8 JSON without BOM"
+        loads(raw.decode("utf-8"))
+    except ValueError as exc:
+        return False, f"{path} is not valid UTF-8 {config_format}: {exc}"
+    return True, f"{path} is UTF-8 {config_format} without BOM"
 
 
 def request_json(args, path, data=None):
@@ -754,7 +759,7 @@ def build_parser():
     p = commands.add_parser("doctor", help="inspect the local client and optionally the Host")
     p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
     p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
-    p.add_argument("--mcp-config", type=Path)
+    p.add_argument("--mcp-config", type=Path, help="validate a JSON or TOML MCP config")
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=doctor)
 
