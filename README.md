@@ -52,7 +52,7 @@ Client 只提供成员侧功能：远程 MCP、成员 CLI、Agent 配置、Prove
 Client 用一个 `components.json` 账本管理两种独立组件：
 
 - `client`：profile 的 `client.pyz`，每个 Prover/Planner 一条；
-- `worker`：从 Engine 发布的 `worker-bundle.json` + 制品安装的 Verifier Worker，独立 token、独立 systemd 任务。
+- `worker`：从 Engine 发布的 `worker-bundle.json` + 制品安装的 Verifier Worker，独立 token、独立 systemd 任务；A1/A2 后容器化 Worker 的生产生命周期可能由 Host/运维承担，本路径保留为本地/开发用途。
 
 安装向导也可一次装完：
 
