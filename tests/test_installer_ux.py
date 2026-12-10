@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -98,14 +99,34 @@ def test_default_output_has_no_paths_or_protocol_noise(sandbox, fake_host, monke
     monkeypatch.setattr(client_setup.agent_discovery, "discover",
                         lambda: [_agent(sandbox.tmp_path)])
     _patch_install_writes(monkeypatch)
+    from proofmesh_client import worker as worker_component
+    monkeypatch.setattr(worker_component, "register_user_unit", lambda *args, **kwargs: True)
+    release = _release(sandbox.tmp_path)
+    lean = sandbox.tmp_path / "lean"
+    lean.mkdir()
+    (lean / "lean-toolchain").write_text("leanprover/lean4:v4.9.0\n", encoding="utf-8")
+    (lean / "lakefile.toml").write_text('name = "demo"\n', encoding="utf-8")
     with fake_host as host:
-        status = client_setup.main(["install", host.origin, "--yes", "--role",
+        client = client_setup.main(["install", host.origin, "--yes", "--role",
                                     "interactive-prover"])
+        host.roles = ["draft_verifier"]
+        monkeypatch.setattr(client_setup, "probe_verifier_environment",
+                            lambda: {"docker": None, "compose": False, "lake": "/usr/bin/lake",
+                                     "lean": "/usr/bin/lean", "bwrap": "/usr/bin/bwrap"})
+        verifier = client_setup.main(["install", host.origin, "--yes", "--role", "verifier",
+                                      "--verifier-mode", "direct", "--lean-dir", str(lean),
+                                      "--worker-release", str(release),
+                                      "--worker-name", "gpu-1"])
     captured = capsys.readouterr()
     output = captured.out + captured.err
-    assert status == 0, output
-    for pattern in (r"[A-Za-z]:\\", r"/home/", r"/Users/", r"GET /api/"):
+    assert client == 0, output
+    assert verifier == 0, output
+    # The direct Verifier path is the one that used to print the Lean directory.
+    assert "Lean 项目目录：" in output
+    assert str(sandbox.tmp_path) not in output
+    for pattern in (r"[A-Za-z]:\\", r"/home/", r"/Users/", r"/root/", r"/tmp/", r"GET /api/"):
         assert not re.search(pattern, output), output
+    assert not re.search(r"(?<![\w:/<>~])/(?:[\w.-]+/)+[\w.-]+", output), output
     assert "通过：" not in output
     assert "Traceback" not in output
 
@@ -458,3 +479,53 @@ def test_slots_prompt_accepts_default_and_rejects_out_of_range(monkeypatch, caps
     output = capsys.readouterr().out
     assert "1–32" in output
     assert "并发数决定" in output
+
+
+# INST-8: paths outside the home directory are shortened instead of printed.
+def test_display_path_hides_paths_outside_home(sandbox, tmp_path):
+    outside = tmp_path / "external" / "project"
+    assert client_setup._display_path(outside) == "<外部路径>/external/project"
+    inside = sandbox.home / ".config" / "proofmesh"
+    assert client_setup._display_path(inside) == "~/.config/proofmesh"
+
+
+# INST-8: a failed `systemctl --user` registration prints exactly one line; the
+# raw stderr belongs to the debug log.
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_failed_user_unit_registration_is_one_line(sandbox, monkeypatch, capsys, caplog):
+    from proofmesh_client import service
+
+    detail = "Failed to connect to bus: No medium found"
+    monkeypatch.setattr(service.subprocess, "run",
+                        lambda *args, **kwargs: types.SimpleNamespace(
+                            returncode=1, stdout="", stderr=detail))
+    with caplog.at_level(logging.DEBUG, logger="proofmesh_client.service"):
+        registered = service.register_user_unit("proofmesh-worker-gpu-1",
+                                                 "ProofMesh Worker gpu-1", ["python"])
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert registered is False
+    assert output.count("未能注册用户服务（无 systemd 用户会话），已改为手动启动方式") == 1
+    assert detail not in output
+    assert detail in caplog.text
+
+
+# --uninstall must reject installer options instead of silently dropping them.
+@pytest.mark.parametrize("option", [
+    ["--with-verifier"],
+    ["--worker-release", "release"],
+    ["--worker-name", "gpu-1"],
+    ["--worker-token-file", "token"],
+    ["--worker-role", "trusted_verifier"],
+    ["--verifier-mode", "docker"],
+    ["--lean-dir", "lean"],
+    ["--model", "gpt-5.4"],
+    ["--slots", "4"],
+    ["--clients", "all"],
+    ["--role", "verifier"],
+])
+def test_uninstall_rejects_installer_options(option, capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        client_setup.main(["install", "https://team.example", "--uninstall", *option])
+    assert excinfo.value.code == 2
+    assert "--uninstall" in capsys.readouterr().err

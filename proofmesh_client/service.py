@@ -5,9 +5,13 @@ module is for extra components (for example a Verifier Worker) that must be
 independent from the client process.
 """
 
+import logging
 import os
 from pathlib import Path
 import subprocess
+import sys
+
+LOG = logging.getLogger(__name__)
 
 
 def systemd_quote(value):
@@ -37,7 +41,20 @@ def register_user_unit(name, description, argv):
     temporary.write_text(unit_text(description, argv), encoding="utf-8")
     os.replace(temporary, path)
     for args in (["daemon-reload"], ["enable", path.name], ["restart", path.name]):
-        subprocess.run(["systemctl", "--user", *args], check=True, timeout=30)
+        try:
+            result = subprocess.run(["systemctl", "--user", *args], capture_output=True,
+                                    text=True, timeout=30, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            detail = f"{type(exc).__name__}: {exc}"
+        else:
+            if result.returncode == 0:
+                continue
+            detail = (result.stderr or result.stdout or "").strip() or (
+                f"exit code {result.returncode}")
+        # Raw systemctl output belongs in the debug log, not on the console.
+        LOG.debug("systemctl --user %s failed: %s", " ".join(args), detail)
+        print("未能注册用户服务（无 systemd 用户会话），已改为手动启动方式", file=sys.stderr)
+        return False
     return True
 
 

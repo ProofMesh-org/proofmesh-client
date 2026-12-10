@@ -129,12 +129,22 @@ def select(prompt, options, *, multiple=False, default_all=False, empty_cancels=
 
 
 def _display_path(value):
+    """Shorten a path for user output: home-relative, else its last two segments."""
     path = Path(value)
     try:
-        relative = path.expanduser().resolve().relative_to(Path.home().expanduser().resolve())
-    except (OSError, ValueError):
-        return str(path)
-    return "~/" + relative.as_posix()
+        resolved = path.expanduser().resolve()
+        home = Path.home().expanduser().resolve()
+    except OSError:
+        resolved, home = path, None
+    if home is not None:
+        try:
+            return "~/" + resolved.relative_to(home).as_posix()
+        except ValueError:
+            pass
+    tail = [part for part in resolved.parts if part not in (resolved.anchor, "")]
+    if not tail:
+        return str(resolved)
+    return "<外部路径>/" + "/".join(tail[-2:])
 
 
 def _clipboard_commands():
@@ -829,7 +839,7 @@ def ask_lean_directory(*, automatic):
         _verifier_alternatives()
         raise Cancelled("Verifier 直接部署没有可用的 Lean 项目目录，已停止；请按上面的三条出路操作。")
     for attempt in range(1, 4):
-        raw = _prompt(f"Lean 项目目录（包含 lean-toolchain）[{Path.cwd()}]：", help_text=(
+        raw = _prompt(f"Lean 项目目录（包含 lean-toolchain）[{_display_path(Path.cwd())}]：", help_text=(
             "直接部署的 Verifier 需要本机 Lean/Mathlib 项目目录。目录里必须同时有 "
             "lean-toolchain 与 lakefile.toml 或 lakefile.lean；回车使用当前目录。"))
         target = Path(raw).expanduser() if raw else Path.cwd()
@@ -1226,8 +1236,14 @@ def main(argv=None):
                                      or args.worker_name or args.worker_token_file or args.model
                                      or args.slots != 1 or args.verifier_mode or args.lean_dir):
         parser.error("installer options require the install action")
-    if args.uninstall and (args.clients != "auto" or args.role):
-        parser.error("--uninstall rolls back the Host independently of --clients and --role")
+    if args.uninstall and (args.clients != "auto" or args.role or args.with_verifier
+                           or args.worker_release or args.worker_name
+                           or args.worker_role != "draft_verifier"
+                           or args.worker_token_file or args.model or args.slots != 1
+                           or args.verifier_mode or args.lean_dir):
+        parser.error("--uninstall rolls back this Host independently of the installer options "
+                     "(--clients, --role, --with-verifier, --worker-*, --verifier-mode, "
+                     "--lean-dir, --model, --slots)")
     if not 1 <= args.slots <= 32:
         parser.error("--slots must be between 1 and 32")
     try:
