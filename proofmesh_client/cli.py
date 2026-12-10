@@ -477,6 +477,28 @@ def red_team(args):
     return 0
 
 
+def worker_enroll(args):
+    from .client_setup import device_login, member_account
+    from .device_login import enroll_device, worker_roles
+
+    if args.token_out.exists():
+        raise ValueError(f"{args.token_out} already exists; remove it or choose another path")
+    setup = device_login(args.host)
+    account = member_account(setup)
+    granted = worker_roles(account.get("roles", []))
+    if args.role not in granted:
+        raise ValueError(f"current member has no {args.role} role; available: {', '.join(granted) or 'none'}")
+    token = enroll_device(setup, args.role, args.name)
+    args.token_out.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(args.token_out, token + "\n")
+    if args.json:
+        print_json({"host": args.host, "name": args.name, "role": args.role,
+                    "token_file": str(args.token_out)})
+    else:
+        print(args.token_out)
+    return 0
+
+
 def list_components(args):
     rows = components.describe()
     if args.json:
@@ -673,6 +695,14 @@ def build_parser():
 
     worker_parser = commands.add_parser("worker", help="manage the optional Verifier Worker")
     worker_actions = worker_parser.add_subparsers(dest="worker_action", required=True)
+    wp = worker_actions.add_parser("enroll", help="authorize a verifier device and write its token")
+    wp.add_argument("--host", required=True)
+    wp.add_argument("--name", required=True)
+    wp.add_argument("--role", choices=("draft_verifier", "trusted_verifier"), default="draft_verifier")
+    wp.add_argument("--token-out", type=Path, required=True)
+    wp.add_argument("--json", action="store_true")
+    wp.set_defaults(run=worker_enroll)
+
     wp = worker_actions.add_parser("install", help="install a worker release and register its service")
     wp.add_argument("--release", required=True, help="local release directory or HTTPS base URL")
     wp.add_argument("--host", required=True)

@@ -252,3 +252,22 @@ def test_member_command_spellings(fake_host, capsys):
         for task in (["demo"], ["--task-id", "demo"]):
             status, output = _run(capsys, ["credits", *task, "--url", host.origin])
             assert status == 0 and output.out.strip() == "credits-md"
+
+
+def test_worker_enroll_writes_a_derived_device_token(capsys, fake_host, tmp_path, monkeypatch):
+    from proofmesh_client import client_setup
+    from proofmesh_client.device_login import enrollment_token
+    from fake_host import SETUP_TOKEN
+
+    host = fake_host
+    host.roles = ["planner", "prover", "draft_verifier"]
+    monkeypatch.setattr(client_setup.time, "sleep", lambda seconds: None)
+    token = tmp_path / "verifier.token"
+    with host:
+        status, output = _run(capsys, ["worker", "enroll", "--host", host.origin,
+                                       "--name", "gpu-1", "--role", "draft_verifier",
+                                       "--token-out", str(token)])
+    assert status == 0, output.err
+    assert token.read_text().strip() == enrollment_token(SETUP_TOKEN, "draft_verifier", "gpu-1")
+    if __import__("os").name != "nt":
+        assert token.stat().st_mode & 0o777 == 0o600

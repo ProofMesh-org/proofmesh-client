@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 
 from proofmesh_client import client_setup
 from proofmesh_client.device_login import enrollment_token
@@ -100,3 +101,45 @@ def test_install_with_verifier_requires_worker_arguments(capsys, monkeypatch):
     status = client_setup.main()
     assert status == 1
     assert "worker-release" in capsys.readouterr().err
+
+
+def test_install_with_verifier_enrolls_and_registers_worker(tmp_path, fake_host, monkeypatch):
+    import hashlib
+    from proofmesh_client.agent_discovery import Agent
+    from proofmesh_client.clients import find
+    from proofmesh_client import worker as worker_component
+
+    if os.name == "nt":
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    else:
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    target = tmp_path / "mcp.json"
+    agent = Agent(find("cursor"), "cursor", target, "/usr/bin/cursor")
+    monkeypatch.setattr(client_setup, "discover", lambda: [agent])
+    monkeypatch.setattr(client_setup, "install_runtime", lambda directory: None)
+    monkeypatch.setattr(client_setup, "register", lambda directory, config: "proofmesh-test")
+    monkeypatch.setattr(client_setup, "protect", lambda token: token)
+    monkeypatch.setattr(client_setup, "unprotect", lambda token: token)
+    monkeypatch.setattr(client_setup.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(worker_component, "register_user_unit", lambda *args: True)
+
+    release = tmp_path / "worker-release"
+    release.mkdir()
+    payload = b"fake-worker"
+    (release / "worker.pyz").write_bytes(payload)
+    manifest = {"schema": 1, "worker_version": "1.0.0", "artifact": "worker.pyz",
+                "argv": ["{python}", "-I", "{artifact}", "--url", "{host}",
+                         "--token-file", "{token_file}"],
+                "files": {"worker.pyz": {"sha256": hashlib.sha256(payload).hexdigest()}}}
+    (release / "worker-bundle.json").write_text(json.dumps(manifest))
+    host = fake_host
+    host.roles = ["planner", "prover", "draft_verifier"]
+    with host:
+        client_setup.install(host.origin, clients="auto", yes=True, role="interactive_prover",
+                             with_verifier=True, worker_release=release, worker_name="gpu-1",
+                             worker_role="draft_verifier")
+    from proofmesh_client import components
+    rows = components.describe()
+    worker_row = next(row for row in rows if row["type"] == "worker" and row["name"] == "gpu-1")
+    assert worker_row["role"] == "draft_verifier"
+    assert Path(worker_row["token_file"]).exists()

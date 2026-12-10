@@ -55,7 +55,8 @@ Host 侧保留 `current` / `previous` 两组静态制品，切换只改指针，
 - Client：`proofmesh-<profile-hash>.service`
 - Worker：`proofmesh-worker-<name>.service`
 
-Worker 是 Engine 发布的独立制品。`proofmesh-client worker install` 只读取
+Worker 是 Engine 发布的独立制品。`worker enroll` 复用 GitHub 设备授权生成 verifier token；
+`proofmesh-client worker install` 只读取
 `worker-bundle.json`、校验制品 SHA-256、写私有 token、注册服务；不把 Worker 代码
 打进 `client.pyz`。Worker 更新先替换制品再重启服务；重启失败时命令返回非零并保留
 `restart_required`，不会把旧进程继续运行报告成成功。

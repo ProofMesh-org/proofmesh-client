@@ -36,6 +36,8 @@ proofmesh-client upgrade --url "$PROOFMESH_URL" --check
 proofmesh-client provide --url "$PROOFMESH_URL" --client codex --model gpt-5.4
 proofmesh-client status --url "$PROOFMESH_URL"
 proofmesh-client components            # 查看已安装的 client/worker 组件
+proofmesh-client worker enroll --host "$PROOFMESH_URL" --name gpu-1 \
+  --role draft_verifier --token-out ~/.config/proofmesh/verifier.token
 proofmesh-client worker install --release ./worker-release --host "$PROOFMESH_URL" \
   --name gpu-1 --role draft_verifier --token-file ~/.config/proofmesh/verifier.token
 ```
@@ -57,8 +59,11 @@ Client 用一个 `components.json` 账本管理两种独立组件：
 ```sh
 curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh -s -- \
   --with-verifier --worker-release ./worker-release --worker-name gpu-1 \
-  --worker-role draft_verifier --worker-token-file ~/.config/proofmesh/verifier.token
+  --worker-role draft_verifier
 ```
+
+不传 `--worker-token-file` 时，向导复用同一次 GitHub 设备授权，按角色派生并写入
+私有 verifier token；也可以先 `worker enroll` 单独生成 token。
 
 `worker` 的 release 目录/HTTPS 基址需要包含 `worker-bundle.json` 和制品；manifest 的 `argv` 支持 `{python}`、`{artifact}`、`{host}`、`{token_file}` 占位符。Client 只下载、校验、注册服务，不包含 Worker 代码。
 
