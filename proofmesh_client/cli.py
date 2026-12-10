@@ -354,7 +354,7 @@ def list_components(args):
         return 0
     print(f"{'TYPE':7}{'NAME':22}{'VERSION':10}{'STATUS':10}SERVICE")
     for row in rows:
-        name = row.get("name") or row.get("role", "client")
+        name = row.get("name") or f"{row.get('role', 'client')}@{row.get('host', '—')}"
         print(f"{row['type']:7}{name:22}{row.get('version', '—'):10}{row.get('status', '—'):10}"
               f"{row.get('service') or '—'}")
     return 0
