@@ -134,23 +134,43 @@ class LeaseTracker:
                 and digest_args([args.get("proof_body"), args.get("helpers", "")]) in self.verified.get(key, ()))
 
     def observe(self, name, args, response):
-        key = self.key(args) if isinstance(args, dict) else None
-        if not isinstance(response, dict) or "error" in response:
+        if not isinstance(args, dict) or not request_succeeded(response):
             return
-        if name in ("verify_draft", "submit_proof"):
-            verified = request_succeeded(response)
-            if verified:
-                self.verified.setdefault(key, set()).add(
-                    digest_args([args.get("proof_body"), args.get("helpers", "")]))
-            if name == "submit_proof" and isinstance(args, dict) and args.get("submission_id"):
-                self.pending[key] = (name, args)
-            return
-        if name in TERMINAL_TOOLS or (name == "save_checkpoint" and args.get("release") is True):
-            if name == "submit_proof" and args.get("submission_id") and args.get("lease_epoch"):
-                self.receipts.add(digest_args(args))
-            self.claims.pop(key, None)
-            self.verified.pop(key, None)
-            self.pending.pop(key, None)
+        if name in ("verify_draft", "submit_proof", "get_verification_job"):
+            try:
+                data = json.loads(response["result"]["content"][0]["text"])
+            except (IndexError, KeyError, TypeError, ValueError):
+                return
+            if not isinstance(data, dict):
+                return
+            if name == "get_verification_job":
+                if data.get("pending"):
+                    return
+                job_id = args.get("job_id")
+                original = self.pending.pop(job_id, None) if isinstance(job_id, str) else None
+                if original is None:
+                    return
+                name, args = original
+                data = data.get("result") or {}
+            elif data.get("pending"):
+                claim = self.claims.get(self.key(args))
+                job_id = data.get("job_id")
+                if claim and isinstance(job_id, str):
+                    # Bind a result polled later to the lease at enqueue time.
+                    self.pending[job_id] = (name, {**claim, **args})
+                return
+            if not isinstance(data, dict) or not data.get("ok"):
+                return
+        key = self.key(args)
+        current = self.claims.get(key)
+        if current and args.get("lease_epoch", current["lease_epoch"]) == current["lease_epoch"]:
+            if name == "verify_draft":
+                self.verified.setdefault(key, set()).add(digest_args([args.get("proof_body"), args.get("helpers", "")]))
+            if name in TERMINAL_TOOLS or (name == "save_checkpoint" and args.get("release") is True):
+                if name == "submit_proof" and args.get("submission_id") and args.get("lease_epoch"):
+                    self.receipts.add(digest_args(args))
+                self.claims.pop(key)
+                self.verified.pop(key, None)
         claim = claim_window(name, args, response)
         if claim:
             key = self.key(claim)
@@ -349,9 +369,10 @@ def main(argv=None):
             if response is not None or notify:
                 sys.stdout.buffer.flush()
     finally:
-        submitting = {leases.key(arguments) for name, arguments in leases.pending.values() if name == "submit_proof"}
+        submitting = {(leases.key(arguments), arguments.get("lease_epoch"))
+                      for name, arguments in leases.pending.values() if name == "submit_proof"}
         for active_claim in leases.claims.values() if args.auto_release else ():
-            if leases.key(active_claim) in submitting:
+            if (leases.key(active_claim), active_claim["lease_epoch"]) in submitting:
                 continue
             message = {"jsonrpc": "2.0", "id": "auto-release", "method": "tools/call", "params": {
                 "name": "save_checkpoint", "arguments": {

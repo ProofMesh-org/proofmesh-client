@@ -453,7 +453,7 @@ def choose_agents(agents, mode):
         if problem is None and (key in requested or mode == "auto"):
             choices[key] = agent
     if not choices:
-        print("手动接入：在团队邀请页选择客户端，或运行 proofmesh connect --client <ID> 查看配置。")
+        print("手动接入：在团队邀请页选择客户端，或运行 proofmesh-client connect --client <ID> 查看配置。")
     return list(choices.values())
 
 

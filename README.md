@@ -123,3 +123,14 @@ python scripts/e2e_engine.py --engine ../ProofMesh \
 （headless Engine）迁出成员客户端（#271、#272、#275）。Client 只通过
 HTTP/MCP 连接 Host，不导入 `proofmesh` 包，也不携带服务端代码；Host 从
 `--client-artifacts-dir` 或同域静态目录提供四个发行文件。
+
+### Planner 监控与成员查询
+
+`proofmesh-client planner-watch --url "$PROOFMESH_URL" --changes-only` 输出新阻塞的节点版本和新出现的待审提案。
+可用 `--task-id` 限定任务，`--once` 读取一次，`--interval` 指定轮询秒数。
+`--on-event-cmd` 指定本地可执行程序，事件通过环境变量 `PROOFMESH_WATCH_EVENT_JSON` 传入。
+
+`status --ready-only` 请求 Host 筛选已就绪的任务目录。
+`notes list|post` 和 `proposals list|approve|reject` 支持原仓写法，原有连字符命令继续可用。
+`credits`、`export-merged`、`metacognition`、`reflect`、`red-team` 接受位置任务 ID 和 `--task-id` 两种写法。
+`verifiers`、`metacognition` 和 `reflect` 默认输出 JSON，加 `--text` 可查看文本报告。
