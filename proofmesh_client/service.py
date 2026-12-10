@@ -20,9 +20,18 @@ def systemd_quote(value):
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
 
 
-def unit_text(description, argv):
-    return ("[Unit]\nDescription=" + description + "\n[Service]\nType=simple\nExecStart="
-            + " ".join(systemd_quote(item) for item in argv)
+def systemd_path(value):
+    """Quote a single systemd path value such as WorkingDirectory=."""
+    if not value.isprintable():
+        raise ValueError("service path contains control characters")
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+
+def unit_text(description, argv, working_directory=None):
+    text = "[Unit]\nDescription=" + description + "\n[Service]\nType=simple\n"
+    if working_directory:
+        text += "WorkingDirectory=" + systemd_path(working_directory) + "\n"
+    return (text + "ExecStart=" + " ".join(systemd_quote(item) for item in argv)
             + "\nRestart=on-failure\nRestartSec=15\n[Install]\nWantedBy=default.target\n")
 
 
@@ -30,7 +39,7 @@ def unit_dir():
     return Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd/user"
 
 
-def register_user_unit(name, description, argv):
+def register_user_unit(name, description, argv, *, working_directory=None):
     """Install and start a systemd --user unit; False where unsupported."""
     if os.name == "nt":
         return False
@@ -38,7 +47,7 @@ def register_user_unit(name, description, argv):
     units.mkdir(parents=True, exist_ok=True)
     path = units / (name + ".service")
     temporary = path.with_name("." + path.name + ".tmp")
-    temporary.write_text(unit_text(description, argv), encoding="utf-8")
+    temporary.write_text(unit_text(description, argv, working_directory), encoding="utf-8")
     os.replace(temporary, path)
     for args in (["daemon-reload"], ["enable", path.name], ["restart", path.name]):
         try:

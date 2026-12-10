@@ -74,6 +74,12 @@
 
 Client 只做占位符替换；它不解析 `runtime.images`，也不需要为 `--tier` 改代码。
 
+占位符有 `{python}`、`{artifact}`、`{host}`、`{token_file}`，以及只在直接部署
+（`--verifier-mode direct`）时提供的 `{project_dir}`：客户端的 Lean 项目绝对路径。
+Client 同时把它写成 systemd user unit 的 `WorkingDirectory=`；没有 systemd 的用户服务
+（Windows / 手动启动）则以组件账本 `components.json` 里的 `project_dir` 为启动目录。
+manifest 只有在 Worker 需要显式接收该目录时才写 `{project_dir}`。
+
 兼容形态示例：
 
 ```json

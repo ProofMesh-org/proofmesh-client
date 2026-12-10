@@ -933,7 +933,8 @@ def prepare_verifier(*, automatic, grants, mode_preference, lean_dir, release, n
             "role": role, "token_file": token_file}
 
 
-def install_worker_release(host, setup, account, *, release, name, role, token_file):
+def install_worker_release(host, setup, account, *, release, name, role, token_file,
+                           project_dir=None):
     from .worker import install as install_worker
     temporary = None
     try:
@@ -948,7 +949,8 @@ def install_worker_release(host, setup, account, *, release, name, role, token_f
             os.chmod(path, 0o600)
             token_file = Path(path)
             temporary = token_file
-        return install_worker(str(release), host, str(name), role, token_file)
+        return install_worker(str(release), host, str(name), role, token_file,
+                              project_dir=project_dir)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -1127,7 +1129,8 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
         print("[4/4] Verifier 部署" if not profiles else "[Verifier] 部署", flush=True)
         entry = install_worker_release(host, setup, account, release=verifier["release"],
                                        name=verifier["name"], role=verifier["role"],
-                                       token_file=verifier["token_file"])
+                                       token_file=verifier["token_file"],
+                                       project_dir=verifier["lean_dir"])
         print(f"已安装 Verifier Worker {entry['version']} · "
               f"{entry.get('service') or '手动启动'}（{verifier['mode']} 模式）", flush=True)
     elif with_verifier and not verifier_selected:

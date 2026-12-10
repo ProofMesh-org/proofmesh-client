@@ -54,7 +54,7 @@ def _environment(*, docker=False, lean=False):
 
 def _lean_project(root):
     project = root / "lean"
-    project.mkdir()
+    project.mkdir(parents=True)
     (project / "lean-toolchain").write_text("leanprover/lean4:v4.9.0\n", encoding="utf-8")
     (project / "lakefile.toml").write_text('name = "demo"\n', encoding="utf-8")
     return project
@@ -364,3 +364,41 @@ def test_help_and_quit_protocol_on_every_input_point(point, help_text, replies, 
     reader = iter(["q"])
     with pytest.raises(client_setup.Cancelled):
         calls[point]()
+
+
+# Blocking: direct mode runs the Worker in the Lean project the user picked
+# (--lean-dir or the interactive prompt); no project means no WorkingDirectory.
+@pytest.mark.parametrize("how", ["flag", "prompt", "none"])
+def test_direct_verifier_unit_runs_in_selected_lean_project(how, sandbox, fake_host, monkeypatch):
+    project = _lean_project(sandbox.tmp_path / "not-the-cwd")
+    seen = []
+
+    def record(name, description, argv, **kwargs):
+        seen.append((service.unit_text(description, argv, **kwargs), kwargs))
+        return True
+
+    _patch_install_writes(monkeypatch)
+    monkeypatch.setattr(worker_component, "register_user_unit", record)
+    monkeypatch.setattr(client_setup, "probe_verifier_environment",
+                        lambda: _environment(docker=how == "none", lean=how != "none"))
+    argv = ["--role", "verifier", "--worker-name", "gpu-1", "--verifier-mode",
+            "docker" if how == "none" else "direct",
+            "--worker-release", str(_release(sandbox.tmp_path))]
+    if how == "flag":
+        argv = ["--yes", "--lean-dir", str(project), *argv]
+    elif how == "prompt":
+        monkeypatch.setattr(client_setup, "_stdin_interactive", lambda: True)
+        monkeypatch.setattr(client_setup, "_readline", lambda prompt: (
+            str(project) if "Lean 项目目录" in prompt else "y" if "确认" in prompt else ""))
+    else:
+        argv = ["--yes", *argv]
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        assert client_setup.main(["install", host.origin, *argv]) == 0
+    if how == "none":
+        assert "WorkingDirectory" not in seen[0][0] and "working_directory" not in seen[0][1]
+        assert components.load()["workers"][0].get("project_dir") is None
+    else:
+        assert seen[0][1]["working_directory"] == str(project)
+        assert 'WorkingDirectory="' + str(project) + '"' in seen[0][0]
+

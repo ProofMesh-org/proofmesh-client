@@ -94,13 +94,23 @@ def _token(path):
     return value
 
 
-def _argv(manifest, python, artifact, host, token_file):
+def _argv(manifest, python, artifact, host, token_file, project_dir=None):
     values = {"python": python, "artifact": str(artifact), "host": host,
               "token_file": str(token_file)}
+    if project_dir is not None:
+        values["project_dir"] = str(project_dir)
     try:
         return [item.format(**values) for item in manifest["argv"]]
     except (KeyError, ValueError) as exc:
         raise ValueError("worker bundle argv uses an unknown placeholder") from exc
+
+
+def project_directory(value):
+    """Return the absolute directory a Worker must run in (None keeps the cwd)."""
+    path = Path(os.path.abspath(os.path.expanduser(str(value))))
+    if not path.is_dir():
+        raise ValueError("worker project directory does not exist: " + str(path))
+    return path
 
 
 def _write_private(path, data):
@@ -120,12 +130,14 @@ def _record(entry):
     components.upsert_worker(entry)
 
 
-def install(release, host, name, role, token_file, *, python=None, service=True):
+def install(release, host, name, role, token_file, *, python=None, service=True,
+            project_dir=None):
     validate_host_url(host, secure_for="verifier enrollment")
     if not NAME.fullmatch(name or ""):
         raise ValueError("worker name must start with a letter/digit and use letters, digits, '.', '_' or '-'")
     if not ROLE.fullmatch(role or ""):
         raise ValueError("worker role must be draft_verifier or trusted_verifier")
+    project = project_directory(project_dir) if project_dir is not None else None
     token = _token(token_file)
     manifest = _manifest(release)
     data = _artifact(release, manifest)
@@ -136,7 +148,7 @@ def install(release, host, name, role, token_file, *, python=None, service=True)
     token_path = directory / "token"
     _write_private(token_path, token.encode("utf-8"))
     os.chmod(token_path, 0o600) if os.name != "nt" else None
-    argv = _argv(manifest, python or sys.executable, artifact, host, token_path)
+    argv = _argv(manifest, python or sys.executable, artifact, host, token_path, project)
     service_name = "proofmesh-worker-" + name if service else ""
     entry = {
         "name": name,
@@ -151,9 +163,14 @@ def install(release, host, name, role, token_file, *, python=None, service=True)
         "service": service_name,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
+    if project is not None:
+        # Absolute Worker cwd: systemd gets it as WorkingDirectory=, and platforms
+        # without a unit (Windows/manual) keep it here as the launch configuration.
+        entry["project_dir"] = str(project)
     if service:
+        extra = {} if project is None else {"working_directory": str(project)}
         try:
-            registered = register_user_unit(service_name, f"ProofMesh Worker {name}", argv)
+            registered = register_user_unit(service_name, f"ProofMesh Worker {name}", argv, **extra)
         except (OSError, subprocess.SubprocessError):
             registered = False
         if not registered:
@@ -180,7 +197,8 @@ def update(release, name=None):
         _write_private(target, artifact)
         token_path = Path(current["token_file"])
         argv = _argv(manifest, current.get("python", sys.executable), target,
-                     current["host"], token_path)
+                     current["host"], token_path,
+                     project_directory(current["project_dir"]) if current.get("project_dir") else None)
         updated = {**current, "version": manifest["worker_version"], "artifact": str(target),
                    "sha256": expected, "argv": argv,
                    "updated_at": datetime.now(timezone.utc).isoformat()}
