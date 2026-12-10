@@ -8,7 +8,7 @@ import pytest
 from proofmesh_client import components, worker
 
 
-def release(tmp_path, version, payload=b"worker-v1"):
+def release(tmp_path, version, payload=b"worker-v1", argv=None):
     directory = tmp_path / ("release-" + version)
     directory.mkdir()
     artifact = directory / "worker.pyz"
@@ -17,7 +17,7 @@ def release(tmp_path, version, payload=b"worker-v1"):
         "schema": 1,
         "worker_version": version,
         "artifact": "worker.pyz",
-        "argv": ["{python}", "-I", "{artifact}", "--url", "{host}", "--token-file", "{token_file}"],
+        "argv": argv or ["{python}", "-I", "{artifact}", "--url", "{host}", "--token-file", "{token_file}"],
         "files": {"worker.pyz": {"sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)}},
     }
     (directory / "worker-bundle.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -71,3 +71,17 @@ def test_worker_remove_deletes_files_and_entry(root, tmp_path):
     worker.remove("gpu-1")
     assert not Path(entry["artifact"]).parent.exists()
     assert components.load()["workers"] == []
+
+
+def test_worker_install_accepts_tier_argv_without_image_args(root, tmp_path):
+    token = tmp_path / "token"
+    token.write_text("verifier-token\n")
+    token.chmod(0o600)
+    source = release(tmp_path, "2.0.0", argv=[
+        "{python}", "-I", "{artifact}", "--url", "{host}", "--token-file", "{token_file}",
+        "--backend", "lean", "--tier", "heavy",
+    ])
+    entry = worker.install(source, "https://team.example", "gpu-tier", "draft_verifier", token)
+    assert "--tier" in entry["argv"]
+    assert "heavy" in entry["argv"]
+    assert not any("--l1-image" == item or "--l2-image" == item for item in entry["argv"])

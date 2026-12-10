@@ -1,7 +1,14 @@
 # Verifier 镜像协作说明
 
-镜像由 **Engine 仓的镜像负责人**构建、推送和登记 digest；Client 不构建 Docker 镜像，只消费
-`worker-bundle.json` 里的 `runtime.images`，把 digest 作为 Worker 启动参数。
+> **状态（2026-12-10）**：Engine 正在推进 A1/A2（容器即沙箱）：Worker 直接运行在
+> `basic` / `heavy` 验证镜像内，启动参数将改为 `--tier`，不再注入 `--l1-image` /
+> `--l2-image`。本文下方带镜像 digest 的 `argv` 是 **A1/A2 之前的兼容形态**；Client
+> 的核心契约始终是“消费 `worker-bundle.json` 的 `argv`”，不硬编码镜像参数。
+>
+> 如果生产 Worker 改为容器/运维管理，Client 的 `worker.pyz` 安装路径将只保留为
+> 本地/开发用途；`worker update` 是否管理 OCI 镜像要等部署模型拍板。
+
+镜像由 **Engine 仓的镜像负责人**构建、推送和登记 digest；Client 不构建 Docker 镜像。
 
 ## 分工
 
@@ -51,7 +58,23 @@
 
 ## Worker bundle 需要长什么样
 
-镜像 digest 不能只写在文档里，必须进入 `worker-bundle.json`：
+**A1/A2 之前（兼容形态）**：镜像 digest 进入 `argv`。
+
+**A1/A2 之后（目标形态）**：`runtime.images` 只保留为元数据，`argv` 使用 `--tier`：
+
+```json
+"argv": [
+  "{python}", "-I", "{artifact}",
+  "--url", "{host}",
+  "--token-file", "{token_file}",
+  "--backend", "lean",
+  "--tier", "basic"
+]
+```
+
+Client 只做占位符替换；它不解析 `runtime.images`，也不需要为 `--tier` 改代码。
+
+兼容形态示例：
 
 ```json
 {
