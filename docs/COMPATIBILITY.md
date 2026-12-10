@@ -64,7 +64,7 @@ Worker 是 Engine 发布的独立制品。`worker enroll` 复用 GitHub 设备�
 ## Verifier 镜像协作
 
 镜像由 Engine 仓的镜像负责人构建并发布 digest；Client 只消费 `worker-bundle.json` 的
-`runtime.images`，不构建镜像。交接字段、验收条件和示例见
+`argv`，`runtime.images` 仅作为元数据，不解析、不构建镜像。交接字段、验收条件和示例见
 [`docs/WORKER_IMAGES.md`](WORKER_IMAGES.md)。
 
 ## 已知边界
