@@ -56,8 +56,11 @@ def register_user_unit(name, description, argv, *, working_directory=None):
     units.mkdir(parents=True, exist_ok=True)
     path = units / (name + ".service")
     temporary = path.with_name("." + path.name + ".tmp")
-    temporary.write_text(unit_text(description, argv, working_directory), encoding="utf-8")
-    os.replace(temporary, path)
+    try:
+        temporary.write_text(unit_text(description, argv, working_directory), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
     for args in (["daemon-reload"], ["enable", path.name], ["restart", path.name]):
         try:
             result = subprocess.run(["systemctl", "--user", *args], capture_output=True,
@@ -71,23 +74,36 @@ def register_user_unit(name, description, argv, *, working_directory=None):
                 continue
             LOG.debug("systemctl --user %s failed with exit code %s", args[0],
                       result.returncode)
+        # Never leave an orphan unit behind: the ledger records the worker as
+        # manual and --uninstall would otherwise never find this file again.
+        path.unlink(missing_ok=True)
         print("未能注册用户服务（无 systemd 用户会话），已改为手动启动方式", file=sys.stderr)
         return False
     return True
 
 
 def remove_user_unit(name):
-    """Stop and remove one user unit; True only when a unit file existed."""
+    """Stop and remove one user unit; True only when a unit file existed.
+
+    Missing systemctl (for example on macOS) or a broken user session must not
+    raise from --uninstall: stop/disable are best effort, the unit file goes.
+    """
     if os.name == "nt":
         return False
     path = unit_dir() / (name + ".service")
     existed = path.exists()
-    for args in (["stop", path.name], ["disable", path.name]):
-        subprocess.run(["systemctl", "--user", *args], check=False, timeout=30,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for args in (["stop", path.name], ["disable", path.name]):
+            subprocess.run(["systemctl", "--user", *args], check=False, timeout=30,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
     path.unlink(missing_ok=True)
-    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, timeout=30,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, timeout=30,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
     return existed
 
 

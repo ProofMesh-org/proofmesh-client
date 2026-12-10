@@ -495,15 +495,40 @@ def test_working_directory_is_a_single_unquoted_absolute_path(name, absolute, tm
     assert 'WorkingDirectory="' not in unit
 
 
-# Blocking (CodeQL cleartext-logging): a failed registration must not record raw
-# systemctl output in the debug log; only the action name and exit code may go in.
-def test_register_failure_never_logs_raw_systemctl_output(sandbox, monkeypatch, caplog):
+# Blocking: a failed registration must not leave an orphan unit behind and must
+# not log raw systemctl output (CodeQL clear-text logging); --uninstall on a
+# host without systemctl (macOS) must not raise.
+@pytest.mark.parametrize("mode", ["register-fails", "systemctl-missing"])
+def test_broken_systemctl_leaves_no_orphan_unit_and_never_raises(
+        mode, sandbox, fake_host, monkeypatch, caplog):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(sandbox.tmp_path / "config"))
-    monkeypatch.setattr(service.subprocess, "run",
-                        lambda *args, **kwargs: types.SimpleNamespace(
-                            returncode=1, stdout="raw-stdout", stderr="raw-stderr"))
-    with caplog.at_level(logging.DEBUG, logger=service.LOG.name):
-        assert service.register_user_unit("proofmesh-worker-gpu-1", "probe",
-                                          ["/usr/bin/probe"]) is False
-    assert "failed with exit code 1" in caplog.text
-    assert "raw-stdout" not in caplog.text and "raw-stderr" not in caplog.text
+    unit = service.unit_dir() / "proofmesh-worker-gpu-1.service"
+    if mode == "register-fails":
+        monkeypatch.setattr(service.subprocess, "run",
+                            lambda *args, **kwargs: types.SimpleNamespace(
+                                returncode=1, stdout="raw-stdout", stderr="raw-stderr"))
+        with caplog.at_level(logging.DEBUG, logger=service.LOG.name):
+            assert service.register_user_unit("proofmesh-worker-gpu-1", "probe",
+                                              ["/usr/bin/probe"]) is False
+        assert not unit.exists()
+        assert list(service.unit_dir().iterdir()) == []
+        assert "failed with exit code 1" in caplog.text
+        assert "raw-stdout" not in caplog.text and "raw-stderr" not in caplog.text
+        return
+    monkeypatch.setattr(worker_component, "register_user_unit", lambda *args, **kwargs: True)
+    token = sandbox.tmp_path / "worker-token"
+    token.write_text("verifier-token\n")
+    token.chmod(0o600)
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        entry = worker_component.install(_release(sandbox.tmp_path), host.origin, "gpu-1",
+                                         "draft_verifier", token)
+        assert entry["service"] == "proofmesh-worker-gpu-1"
+
+        def no_systemctl(*args, **kwargs):
+            raise FileNotFoundError("systemctl")
+
+        monkeypatch.setattr(service.subprocess, "run", no_systemctl)
+        assert service.remove_user_unit("proofmesh-worker-gpu-1") is False
+        assert client_setup.install(host.origin, uninstall=True) == 0
+    assert [row.get("name") for row in components.load()["workers"]] == []
