@@ -158,10 +158,18 @@ def test_default_output_has_no_paths_or_protocol_noise(sandbox, fake_host, monke
     assert verifier == 0, output
     # The direct Verifier path is the one that used to print the Lean directory.
     assert "Lean 项目目录：" in output
-    assert str(sandbox.tmp_path) not in output
+    # `MCP 启动依赖固定路径：...` is a deliberate, actionable repair hint merged
+    # separately (it tells the operator exactly which files the MCP entry points
+    # at).  It must name the real paths, so it is the one documented exception to
+    # "no absolute paths in the default output"; the line itself is still asserted
+    # below so removing it would fail this test.
+    assert "MCP 启动依赖固定路径" in output
+    narrative = "\n".join(line for line in output.splitlines()
+                          if "MCP 启动依赖固定路径" not in line)
+    assert str(sandbox.tmp_path) not in narrative
     for pattern in (r"[A-Za-z]:\\", r"/home/", r"/Users/", r"/root/", r"/tmp/", r"GET /api/"):
-        assert not re.search(pattern, output), output
-    assert not re.search(r"(?<![\w:/<>~])/(?:[\w.-]+/)+[\w.-]+", output), output
+        assert not re.search(pattern, narrative), narrative
+    assert not re.search(r"(?<![\w:/<>~])/(?:[\w.-]+/)+[\w.-]+", narrative), narrative
     assert "通过：" not in output
     assert "Traceback" not in output
 

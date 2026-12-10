@@ -1106,6 +1106,10 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
                                and not profile.config.get("interactive") else None)
                     record_client(host, profile.config["role"], profile.directory, __version__, service)
                     print("已注册", ROLE_NAMES.get(role_name, "Prover"), registered)
+                    if role_name == "planner" or profile.config.get("interactive"):
+                        print(f"MCP 启动依赖固定路径：Python {sys.executable}；"
+                              f"客户端 {profile.directory / 'client.pyz'}。"
+                              "移动或删除后请重新运行安装脚本修复注册。")
                 except HTTPError as exc:
                     status = exc.code
                     detail = _http_error_detail(exc)
@@ -1181,7 +1185,10 @@ def prepare_profile(host, account, role, *, agents, providers, automatic, model=
 
 
 def run(directory, action):
-    config = json.loads((directory/"profile.json").read_text(encoding="utf-8"))
+    profile_file = directory / "profile.json"
+    if not profile_file.is_file():
+        raise ValueError(f"本机配置 {profile_file} 不存在；MCP 启动条目依赖原安装路径，请重新运行安装脚本修复注册")
+    config = json.loads(profile_file.read_text(encoding="utf-8"))
     os.environ["PATH"] = config["path"]
     if action == "register":
         print("已注册", register(directory, config))
