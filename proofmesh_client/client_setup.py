@@ -485,7 +485,9 @@ def uninstall_agents(host):
     return 1 if conflicts or manual else 0
 
 
-def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, role=None):
+def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, role=None,
+            with_verifier=False, worker_release=None, worker_name=None,
+            worker_role="draft_verifier", worker_token_file=None):
     validate_host_url(host, secure_for="客户端登录")
     parts = urlsplit(host)
     if parts.query or parts.fragment or parts.path not in ("", "/"):
@@ -493,6 +495,11 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
     host = host.rstrip("/")
     if uninstall:
         return uninstall_agents(host)
+    worker_options = (worker_release, worker_name, worker_token_file)
+    if with_verifier and not all(worker_options):
+        raise ValueError("--with-verifier 需要 --worker-release、--worker-name 和 --worker-token-file")
+    if not with_verifier and any(worker_options):
+        raise ValueError("Verifier Worker 选项需要同时加 --with-verifier")
     print("团队 Host", host)
     if sys.platform == "darwin":
         print("提示：macOS 仅支持交互式 MCP（Planner / 交互式 Prover）；后台 Prover 需要 Linux 或 Windows。")
@@ -592,6 +599,12 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
             print("可使用同一 Host 的安装脚本 --uninstall（PowerShell: -Uninstall）撤销本机 MCP 配置。")
         if failures:
             raise ValueError("以下角色注册失败，可单独重试：" + "；".join(failures))
+    if with_verifier:
+        from .worker import install as install_worker
+        entry = install_worker(str(worker_release), host, str(worker_name), worker_role,
+                               worker_token_file)
+        print(f"已安装 Verifier Worker {entry['version']} · "
+              f"{entry.get('service') or '手动启动'}", flush=True)
     print(f"已安装 ProofMesh 客户端 {__version__}。")
 
 
@@ -665,15 +678,26 @@ def main():
     parser.add_argument("--role", choices=("planner", "interactive-prover"),
                         help="select one MCP role; use with --yes for a session without a terminal "
                              "(macOS: interactive roles only)")
+    parser.add_argument("--with-verifier", action="store_true", help="also install an Engine Verifier Worker")
+    parser.add_argument("--worker-release", type=Path, help="worker release directory")
+    parser.add_argument("--worker-name", help="worker service name")
+    parser.add_argument("--worker-role", choices=("draft_verifier", "trusted_verifier"),
+                        default="draft_verifier")
+    parser.add_argument("--worker-token-file", type=Path, help="private verifier device token")
     args = parser.parse_args()
-    if args.action != "install" and (args.clients != "auto" or args.yes or args.dry_run or args.uninstall or args.role):
+    if args.action != "install" and (args.clients != "auto" or args.yes or args.dry_run or args.uninstall
+                                     or args.role or args.with_verifier or args.worker_release
+                                     or args.worker_name or args.worker_token_file):
         parser.error("installer options require the install action")
     if args.uninstall and (args.clients != "auto" or args.role):
         parser.error("--uninstall rolls back the Host independently of --clients and --role")
     try:
         if args.action == "install":
             return install(args.target, clients=args.clients, yes=args.yes, dry_run=args.dry_run,
-                           uninstall=args.uninstall, role=args.role.replace("-", "_") if args.role else None)
+                           uninstall=args.uninstall, role=args.role.replace("-", "_") if args.role else None,
+                           with_verifier=args.with_verifier, worker_release=args.worker_release,
+                           worker_name=args.worker_name, worker_role=args.worker_role,
+                           worker_token_file=args.worker_token_file)
         return run(Path(args.target), args.action)
     except HTTPError as exc:
         try:

@@ -92,3 +92,11 @@ def test_full_install_registers_and_activates_a_profile(tmp_path, fake_host, mon
     from proofmesh_client import components
     rows = components.describe()
     assert any(row["type"] == "client" and row["host"] == host.origin for row in rows)
+
+
+def test_install_with_verifier_requires_worker_arguments(capsys, monkeypatch):
+    monkeypatch.setattr("sys.argv", ["client.pyz", "install", "https://team.example",
+                                     "--with-verifier", "--yes", "--role", "interactive-prover"])
+    status = client_setup.main()
+    assert status == 1
+    assert "worker-release" in capsys.readouterr().err

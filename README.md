@@ -52,6 +52,14 @@ Client 用一个 `components.json` 账本管理两种独立组件：
 - `client`：profile 的 `client.pyz`，每个 Prover/Planner 一条；
 - `worker`：从 Engine 发布的 `worker-bundle.json` + 制品安装的 Verifier Worker，独立 token、独立 systemd 任务。
 
+安装向导也可一次装完：
+
+```sh
+curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh -s -- \
+  --with-verifier --worker-release ./worker-release --worker-name gpu-1 \
+  --worker-role draft_verifier --worker-token-file ~/.config/proofmesh/verifier.token
+```
+
 `worker` 的 release 目录/HTTPS 基址需要包含 `worker-bundle.json` 和制品；manifest 的 `argv` 支持 `{python}`、`{artifact}`、`{host}`、`{token_file}` 占位符。Client 只下载、校验、注册服务，不包含 Worker 代码。
 
 ## 构建发行包
