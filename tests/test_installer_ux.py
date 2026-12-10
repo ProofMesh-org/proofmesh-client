@@ -520,6 +520,7 @@ def test_working_directory_is_a_single_unquoted_absolute_path(name, absolute, tm
 # not log raw systemctl output (CodeQL clear-text logging); --uninstall on a
 # host without systemctl (macOS) must not raise.
 @pytest.mark.parametrize("mode", ["register-fails", "systemctl-missing"])
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
 def test_broken_systemctl_leaves_no_orphan_unit_and_never_raises(
         mode, sandbox, fake_host, monkeypatch, caplog):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(sandbox.tmp_path / "config"))
