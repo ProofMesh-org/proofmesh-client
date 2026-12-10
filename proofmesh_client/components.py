@@ -50,9 +50,12 @@ def upsert_client(entry, root=None):
     save(document, root)
 
 
-def upsert_worker(entry, root=None):
+def upsert_worker(entry, root=None, *, previous=None):
     document = load(root)
-    _upsert(document["workers"], entry, "name")
+    workers = document["workers"]
+    if previous is not None and previous not in workers:
+        return
+    _upsert(workers, entry, "name")
     save(document, root)
 
 

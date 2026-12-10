@@ -189,26 +189,38 @@ def update(release, name=None):
         manifest = _manifest(release)
         artifact = _artifact(release, manifest)
         expected = manifest["files"][manifest["artifact"]]["sha256"]
-        if current.get("sha256") == expected:
-            results.append({**current, "updated": False})
-            continue
-        directory = Path(current["artifact"]).parent
-        target = directory / manifest["artifact"]
-        _write_private(target, artifact)
-        token_path = Path(current["token_file"])
-        argv = _argv(manifest, current.get("python", sys.executable), target,
-                     current["host"], token_path,
-                     project_directory(current["project_dir"]) if current.get("project_dir") else None)
-        updated = {**current, "version": manifest["worker_version"], "artifact": str(target),
-                   "sha256": expected, "argv": argv,
-                   "updated_at": datetime.now(timezone.utc).isoformat()}
-        _record(updated)
-        restarted = restart_user_unit(current["service"]) if current.get("service") else False
-        updated.update(updated=True, restarted=restarted)
-        if current.get("service") and not restarted:
-            updated["ok"] = False
-            updated["error"] = "worker updated but its service did not restart; restart it manually"
-        results.append(updated)
+        artifact_updated = current.get("sha256") != expected
+        service_name = current.get("service")
+        if artifact_updated:
+            target = Path(current["artifact"]).with_name(manifest["artifact"])
+            token_path = Path(current["token_file"])
+            project = (project_directory(current["project_dir"])
+                       if current.get("project_dir") else None)
+            argv = _argv(manifest, current.get("python", sys.executable), target,
+                         current["host"], token_path, project)
+            _write_private(target, artifact)
+            current = {**current, "version": manifest["worker_version"], "artifact": str(target),
+                       "sha256": expected, "argv": argv,
+                       "updated_at": datetime.now(timezone.utc).isoformat()}
+            if service_name:
+                current["restart_required"] = True
+            _record(current)
+
+        result = {**current, "updated": artifact_updated}
+        if service_name and current.get("restart_required"):
+            result["restarted"] = restart_user_unit(service_name)
+            if result["restarted"]:
+                settled = current.copy()
+                del settled["restart_required"]
+                # A slow restart may overlap a newer update or removal.
+                components.upsert_worker(settled, previous=current)
+                del result["restart_required"]
+            else:
+                result["ok"] = False
+                result["error"] = "worker service did not restart; retry the update or restart it manually"
+        elif artifact_updated:
+            result["restarted"] = False
+        results.append(result)
     return results
 
 

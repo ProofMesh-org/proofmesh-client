@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from proofmesh_client import components, worker
+from proofmesh_client import cli, components, worker
 
 
 def release(tmp_path, version, payload=b"worker-v1", argv=None):
@@ -48,18 +48,81 @@ def test_worker_install_writes_private_token_and_ledger(root, tmp_path):
     assert any(row["type"] == "worker" and row["name"] == "gpu-1" for row in rows)
 
 
-def test_worker_update_reports_restart_failure(root, tmp_path, monkeypatch):
+def test_worker_update_retries_a_failed_restart(root, tmp_path, monkeypatch, capsys):
     token = tmp_path / "token"
     token.write_text("verifier-token\n")
     token.chmod(0o600)
     source = release(tmp_path, "1.0.0")
     worker.install(source, "https://team.example", "gpu-1", "draft_verifier", token)
-    monkeypatch.setattr(worker, "restart_user_unit", lambda name: False)
+    assert "restart_required" not in components.load()["workers"][0]
+    restarts = []
+
+    def restart(name):
+        restarts.append((name, components.load()["workers"][0].get("restart_required")))
+        return len(restarts) == 3
+
+    monkeypatch.setattr(worker, "restart_user_unit", restart)
     newer = release(tmp_path, "1.1.0", b"worker-v2")
-    result = worker.update(newer, "gpu-1")[0]
+    command = ["worker", "update", "--release", str(newer), "--name", "gpu-1"]
+
+    assert cli.main([*command, "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)["workers"][0]
     assert result["updated"] is True
     assert result["ok"] is False
+    assert result["restart_required"] is True
     assert "did not restart" in result["error"]
+    assert components.load()["workers"][0]["restart_required"] is True
+    assert cli.main(["worker", "status", "--name", "gpu-1"]) == 0
+    assert "restart required" in capsys.readouterr().out
+    artifact = Path(result["artifact"])
+    assert artifact.read_bytes() == b"worker-v2"
+    mtime = artifact.stat().st_mtime_ns
+
+    assert cli.main(command) == 1
+    assert "restart required" in capsys.readouterr().out
+    assert cli.main(command) == 0
+    assert "gpu-1 restarted 1.1.0" in capsys.readouterr().out
+    assert "restart_required" not in components.load()["workers"][0]
+    assert artifact.stat().st_mtime_ns == mtime
+
+    assert cli.main(command) == 0
+    assert "already current" in capsys.readouterr().out
+    assert restarts == [("proofmesh-worker-gpu-1", True)] * 3
+
+
+def test_worker_update_without_service_suggests_manual_restart(root, tmp_path, monkeypatch, capsys):
+    token = tmp_path / "token"
+    token.write_text("verifier-token\n")
+    token.chmod(0o600)
+    source = release(tmp_path, "1.0.0")
+    worker.install(source, "https://team.example", "gpu-1", "draft_verifier", token, service=False)
+
+    def unexpected_restart(name):
+        pytest.fail(f"attempted to restart an unmanaged service: {name}")
+
+    monkeypatch.setattr(worker, "restart_user_unit", unexpected_restart)
+    newer = release(tmp_path, "1.1.0", b"worker-v2")
+    command = ["worker", "update", "--release", str(newer), "--name", "gpu-1"]
+    assert cli.main(command) == 0
+    assert "restart the worker manually if it is running" in capsys.readouterr().out
+    assert "restart_required" not in components.load()["workers"][0]
+
+
+def test_successful_restart_preserves_a_concurrent_worker_removal(root, tmp_path, monkeypatch):
+    token = tmp_path / "token"
+    token.write_text("verifier-token\n")
+    token.chmod(0o600)
+    source = release(tmp_path, "1.0.0")
+    worker.install(source, "https://team.example", "gpu-1", "draft_verifier", token)
+
+    def restart(name):
+        components.remove_worker("gpu-1")
+        return True
+
+    monkeypatch.setattr(worker, "restart_user_unit", restart)
+    newer = release(tmp_path, "1.1.0", b"worker-v2")
+    worker.update(newer, "gpu-1")
+    assert components.load()["workers"] == []
 
 
 def test_worker_remove_deletes_files_and_entry(root, tmp_path):

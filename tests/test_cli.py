@@ -1,6 +1,8 @@
 import json
 import sys
 
+import pytest
+
 from proofmesh_client import bundle, cli, updater
 
 
@@ -37,12 +39,35 @@ def test_status_and_live_against_fake_host(capsys, fake_host):
         assert json.loads(output.out)["online"]["provers"]["count"] == 2
 
 
-def test_doctor_accepts_a_valid_mcp_config(capsys, tmp_path):
-    config = tmp_path / "mcp.json"
-    config.write_text('{"mcpServers": {}}', encoding="utf-8")
+@pytest.mark.parametrize(
+    ("filename", "contents", "expected_status", "expected_detail"),
+    [
+        ("mcp.json", b'{"mcpServers": {}}', 0, "is UTF-8 JSON without BOM"),
+        (
+            "config.toml",
+            b'[mcp_servers.proofmesh]\ncommand = "proofmesh-mcp-stdio"\n',
+            0,
+            "is UTF-8 TOML without BOM",
+        ),
+        ("mcp.json", b'{"mcpServers":', 1, "is not valid UTF-8 JSON"),
+        ("config.toml", b"[mcp_servers.proofmesh\n", 1, "is not valid UTF-8 TOML"),
+        ("config.toml", b"\xff", 1, "is not valid UTF-8 TOML"),
+        ("mcp.json", b'\xef\xbb\xbf{"mcpServers": {}}', 1, "starts with a UTF-8 BOM"),
+        ("config.toml", b"\xef\xbb\xbf[mcp_servers.proofmesh]\n", 1, "starts with a UTF-8 BOM"),
+    ],
+    ids=["json", "toml", "bad-json", "bad-toml", "bad-utf8", "json-bom", "toml-bom"],
+)
+def test_doctor_mcp_config(
+    capsys, tmp_path, monkeypatch, filename, contents, expected_status, expected_detail
+):
+    monkeypatch.delenv("PROOFMESH_URL", raising=False)
+    config = tmp_path / filename
+    config.write_bytes(contents)
     status, output = _run(capsys, ["doctor", "--mcp-config", str(config), "--json"])
-    assert status == 0
-    assert json.loads(output.out)["checks"]["mcp_config"]["ok"] is True
+    assert status == expected_status
+    check = json.loads(output.out)["checks"]["mcp_config"]
+    assert check["ok"] is (expected_status == 0)
+    assert expected_detail in check["detail"]
 
 
 def test_upgrade_check_reads_host_bundle(capsys, fake_host, tmp_path):
