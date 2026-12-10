@@ -65,6 +65,9 @@ curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh -s -- \
 不传 `--worker-token-file` 时，向导复用同一次 GitHub 设备授权，按角色派生并写入
 私有 verifier token；也可以先 `worker enroll` 单独生成 token。
 
+镜像由 Engine 镜像负责人提供 digest，Client 只消费，不构建。交接说明见
+[`docs/WORKER_IMAGES.md`](docs/WORKER_IMAGES.md)。
+
 `worker` 的 release 目录/HTTPS 基址需要包含 `worker-bundle.json` 和制品；manifest 的 `argv` 支持 `{python}`、`{artifact}`、`{host}`、`{token_file}` 占位符。Client 只下载、校验、注册服务，不包含 Worker 代码。
 
 ## 构建发行包

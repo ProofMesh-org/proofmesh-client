@@ -61,6 +61,12 @@ Worker 是 Engine 发布的独立制品。`worker enroll` 复用 GitHub 设备�
 打进 `client.pyz`。Worker 更新先替换制品再重启服务；重启失败时命令返回非零并保留
 `restart_required`，不会把旧进程继续运行报告成成功。
 
+## Verifier 镜像协作
+
+镜像由 Engine 仓的镜像负责人构建并发布 digest；Client 只消费 `worker-bundle.json` 的
+`runtime.images`，不构建镜像。交接字段、验收条件和示例见
+[`docs/WORKER_IMAGES.md`](WORKER_IMAGES.md)。
+
 ## 已知边界
 
 - Client 不提供 `--db` 本地模式，也不包含 Host、数据库、Verifier 或 Worker。
