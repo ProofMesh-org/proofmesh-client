@@ -2,6 +2,8 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 from proofmesh_client import client_setup
 from proofmesh_client.device_login import enrollment_token
 from proofmesh_client.provider import Connection
@@ -17,63 +19,34 @@ def test_check_host_accepts_auth_required_health(capsys, fake_host):
     assert "需要登录" in capsys.readouterr().out
 
 
-def test_device_login_and_account(capsys, fake_host, monkeypatch):
+@pytest.mark.parametrize("mode", ["tools", "headless", "yes"])
+def test_device_login_and_account(mode, capsys, fake_host, monkeypatch):
+    copied, opened, prompts = [], [], []
     monkeypatch.setattr(client_setup.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(client_setup, "copy_to_clipboard", lambda text: False)
+    monkeypatch.setattr(client_setup, "_stdin_interactive", lambda: mode != "yes")
+    monkeypatch.setattr(client_setup, "_readline",
+                        lambda prompt: prompts.append(prompt) or "")
+    monkeypatch.setattr(client_setup, "copy_to_clipboard",
+                        lambda text: copied.append(text) or mode == "tools")
+    monkeypatch.setattr(client_setup, "open_browser",
+                        lambda url: opened.append(url) or mode == "tools")
     with fake_host as host:
-        setup = client_setup.device_login(host.origin)
+        setup = client_setup.device_login(host.origin, interactive=mode != "yes")
         assert setup.token == SETUP_TOKEN
         account = client_setup.member_account(setup)
     assert account["member_id"] == "m1"
     output = capsys.readouterr().out
     assert "ABCD-1234" in output
-    assert "无法访问剪贴板" in output
-
-
-def test_device_login_copies_code_and_opens_browser_on_enter(capsys, fake_host, monkeypatch):
-    copied, opened, prompts = [], [], []
-    monkeypatch.setattr(client_setup.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(client_setup, "_stdin_interactive", lambda: True)
-    monkeypatch.setattr(client_setup, "_readline",
-                        lambda prompt: prompts.append(prompt) or "")
-    monkeypatch.setattr(client_setup, "copy_to_clipboard",
-                        lambda text: copied.append(text) or True)
-    monkeypatch.setattr(client_setup, "open_browser",
-                        lambda url: opened.append(url) or True)
-    with fake_host as host:
-        client_setup.device_login(host.origin)
-    output = capsys.readouterr().out
-    assert copied == ["ABCD-1234"]
-    assert opened == [client_setup.DEVICE_URL]
-    assert "已复制到剪贴板" in output
-    assert any("按回车打开浏览器" in prompt for prompt in prompts)
-
-
-def test_device_login_prints_url_when_no_browser_can_open(capsys, fake_host, monkeypatch):
-    monkeypatch.setattr(client_setup.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(client_setup, "_stdin_interactive", lambda: True)
-    monkeypatch.setattr(client_setup, "_readline", lambda prompt: "")
-    monkeypatch.setattr(client_setup, "copy_to_clipboard", lambda text: True)
-    monkeypatch.setattr(client_setup, "open_browser", lambda url: False)
-    with fake_host as host:
-        client_setup.device_login(host.origin)
-    output = capsys.readouterr().out
-    assert "未能自动打开浏览器" in output
-    assert client_setup.DEVICE_URL in output
-
-
-def test_device_login_does_not_wait_for_enter_without_a_terminal(capsys, fake_host, monkeypatch):
-    monkeypatch.setattr(client_setup.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(client_setup, "_stdin_interactive", lambda: False)
-
-    def no_prompt(prompt):
-        raise AssertionError("非交互模式不应提示回车")
-
-    monkeypatch.setattr(client_setup, "_readline", no_prompt)
-    monkeypatch.setattr(client_setup, "copy_to_clipboard", lambda text: True)
-    with fake_host as host:
-        client_setup.device_login(host.origin)
-    assert "无需按任何键" in capsys.readouterr().out
+    if mode == "tools":
+        assert copied == ["ABCD-1234"] and opened == [client_setup.DEVICE_URL]
+        assert "已复制到剪贴板" in output
+        assert any("按回车打开浏览器" in prompt for prompt in prompts)
+    elif mode == "headless":
+        assert "无法访问剪贴板" in output
+        assert "未能自动打开浏览器" in output and client_setup.DEVICE_URL in output
+    else:
+        assert prompts == []
+        assert "无需按任何键" in output
 
 
 def test_activate_profiles_derives_matching_device_tokens(tmp_path, fake_host, monkeypatch):
