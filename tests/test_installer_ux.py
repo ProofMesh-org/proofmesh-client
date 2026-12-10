@@ -428,3 +428,44 @@ def test_direct_mode_requires_bwrap_as_well_as_lake(bwrap, preference, expected,
     if expected != "direct":
         output = capsys.readouterr().out
         assert "Docker" in output and "Lean 安装步骤" in output and "跳过 Verifier" in output
+
+
+# Blocking: the default_all hint promises "Enter selects all, 0 skips"; 0 must
+# return an empty selection instead of falling into the 1..N validation loop.
+# Single-select menus keep 0 invalid (only the multiple form documents a skip).
+@pytest.mark.parametrize("multiple, default_all, replies, expected", [
+    pytest.param(True, True, ["0", "1"], [], id="multi-default-all-zero"),
+    pytest.param(True, True, [""], ["prover", "planner"], id="multi-default-all-enter"),
+    pytest.param(True, True, ["2,1"], ["planner", "prover"], id="multi-ordered-picks"),
+    pytest.param(False, False, ["0", "2"], "planner", id="single-zero-is-not-a-skip"),
+    pytest.param(False, False, [""], "prover", id="single-enter-defaults-to-one"),
+])
+def test_select_default_all_keeps_zero_as_skip(multiple, default_all, replies, expected,
+                                               monkeypatch):
+    options = [("prover", "Prover"), ("planner", "Planner")]
+    reader = iter(replies)
+    monkeypatch.setattr(client_setup, "_readline", lambda prompt: next(reader))
+    assert client_setup.select("角色", options, multiple=multiple,
+                               default_all=default_all) == expected
+
+
+# Blocking: answering 0 at the MCP-client menu must reach the branch that drops
+# the MCP roles; with only MCP roles selected the wizard installs nothing.
+def test_zero_at_mcp_client_menu_skips_registration_without_writes(
+        sandbox, fake_host, monkeypatch, capsys):
+    monkeypatch.setattr(client_setup, "_stdin_interactive", lambda: True)
+    monkeypatch.setattr(client_setup, "copy_to_clipboard", lambda text: False)
+    monkeypatch.setattr(client_setup, "open_browser", lambda url: False)
+    monkeypatch.setattr(client_setup.agent_discovery, "discover",
+                        lambda: [_agent(sandbox.tmp_path)])
+    _patch_install_writes(monkeypatch)
+    answers = iter(["", "0"])  # Enter on the device-flow pause, then 0 on the MCP menu
+    monkeypatch.setattr(client_setup, "_readline", lambda prompt: next(answers))
+    roots = (client_setup.profile_root(), Path(os.environ["XDG_CONFIG_HOME"]), sandbox.home)
+    before = _snapshot(*roots)
+    with fake_host as host:
+        status = client_setup.main(["install", host.origin, "--role", "planner"])
+    assert status == 2
+    assert "没有选择任何安装项" in capsys.readouterr().out
+    assert _snapshot(*roots) == before
+    assert components.load()["clients"] == []

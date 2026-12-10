@@ -114,6 +114,9 @@ def select(prompt, options, *, multiple=False, default_all=False, empty_cancels=
         else:
             hint = "选择 [1]："
         choice = _prompt(hint + "（? 帮助 / q 退出）", help_text=help_text)
+        if multiple and default_all and choice == "0":
+            # Documented in the hint above: 0 means "skip", Enter means "all".
+            return []
         if not choice:
             if default_all:
                 return [key for key, _ in options]
@@ -1067,6 +1070,9 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
                               [(agent, agent.client.label) for agent in selected],
                               multiple=True, default_all=True, help_text=MCP_HELP)
             if not selected:
+                # "0" skips MCP registration only: keep the other roles selected in
+                # this run (for example a background Prover service) and fall through
+                # to the "nothing to install" exit when only MCP roles were chosen.
                 client_roles = [item for item in client_roles if item not in MCP_ROLES]
     if not client_roles and not verifier_selected:
         print("没有选择任何安装项，未写入任何配置。")

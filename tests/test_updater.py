@@ -1,5 +1,4 @@
 import hashlib
-from types import SimpleNamespace
 
 import pytest
 
