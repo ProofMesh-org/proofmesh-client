@@ -40,7 +40,7 @@ def test_status_and_live_against_fake_host(capsys, fake_host):
 def test_doctor_accepts_a_valid_mcp_config(capsys, tmp_path):
     config = tmp_path / "mcp.json"
     config.write_text('{"mcpServers": {}}', encoding="utf-8")
-    status, output = _run(capsys, ["doctor", "--no-auto-discover", "--mcp-config", str(config), "--json"])
+    status, output = _run(capsys, ["doctor", "--mcp-config", str(config), "--json"])
     assert status == 0
     assert json.loads(output.out)["checks"]["mcp_config"]["ok"] is True
 
@@ -97,3 +97,30 @@ def test_additional_read_commands(capsys, fake_host, tmp_path):
         assert status == 0 and json.loads(output.out)["task_id"] == "demo"
         status, output = _run(capsys, ["red-team", "--task-id", "demo", "--url", host.origin])
         assert status == 0 and "Red team demo" in output.out
+
+
+def test_upgrade_hash_only_when_host_has_no_manifest(capsys, fake_host, tmp_path, monkeypatch):
+    dist = tmp_path / "dist"
+    bundle.build(dist)
+    host = fake_host
+    host.bundle = dist
+    host.manifest_available = False
+    installed = tmp_path / "client.pyz"
+    installed.write_bytes(b"old-client")
+    monkeypatch.setattr(sys, "argv", [str(installed)])
+    with host:
+        status, output = _run(capsys, ["upgrade", "--url", host.origin, "--check", "--json"])
+        assert status == 0
+        document = json.loads(output.out)
+        assert document["update_available"] is True
+        assert document["current_sha256"] != document["remote_sha256"]
+        status, output = _run(capsys, ["upgrade", "--url", host.origin, "--json"])
+        assert status == 0
+        assert installed.read_bytes() == (dist / "client.pyz").read_bytes()
+
+
+def test_upgrade_requires_hosted_artifacts(capsys, fake_host):
+    with fake_host as host:
+        status, output = _run(capsys, ["upgrade", "--url", host.origin, "--json"])
+    assert status == 1
+    assert "does not host client artifacts" in output.err

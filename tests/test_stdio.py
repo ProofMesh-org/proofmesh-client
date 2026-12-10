@@ -120,48 +120,11 @@ def test_proxy_auto_releases_a_claim_on_exit(fake_host):
         assert arguments["lease_epoch"] == 3
 
 
-def _fake_engine(tmp_path, signature):
-    package = tmp_path / signature / "proofmesh"
-    package.mkdir(parents=True)
-    (package / "__init__.py").write_text("")
-    if signature == "noarg":
-        (package / "mcp_stdio.py").write_text(
-            "import sys\ndef main():\n    print('ENGINE', sys.argv[1:])\n")
-    else:
-        (package / "mcp_stdio.py").write_text(
-            "def main(argv=None):\n    print('ENGINE', list(argv or []))\n")
-    return tmp_path / signature
-
-
-def test_local_delegation_supports_old_and_new_engine_entry(tmp_path):
-    for signature in ("noarg", "argv"):
-        engine = _fake_engine(tmp_path, signature)
-        env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(engine), str(ROOT)))}
-        for argv in (["--db", "board.sqlite3"], ["--db=board.sqlite3"]):
-            result = subprocess.run([sys.executable, "-m", "proofmesh_client.stdio", *argv],
-                                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
-            assert result.returncode == 0, result.stderr
-            assert "ENGINE" in result.stdout
-            assert argv[0] in result.stdout
-
-
-def test_local_mode_without_engine_is_a_readable_error():
-    code = f"""
-import sys
-class Block:
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == "proofmesh" or fullname.startswith("proofmesh."):
-            raise ImportError("blocked for isolated test")
-sys.meta_path.insert(0, Block())
-sys.path.insert(0, {str(ROOT)!r})
-from proofmesh_client import stdio
-raise SystemExit(stdio.main(["--db", "missing.sqlite3"]))
-"""
-    result = subprocess.run([sys.executable, "-I", "-c", code], cwd=ROOT,
-                            capture_output=True, text=True, timeout=30)
-    assert result.returncode == 1
-    assert "ProofMesh Engine" in result.stderr
-    assert "Traceback" not in result.stderr
+def test_local_db_mode_is_not_shipped():
+    result = subprocess.run([sys.executable, "-m", "proofmesh_client.stdio", "--db", "board.sqlite3"],
+                            cwd=ROOT, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 2
+    assert "unrecognized arguments" in result.stderr or "required" in result.stderr
 
 
 def test_proxy_does_not_auto_release_a_pending_submission(fake_host):

@@ -22,6 +22,7 @@ class FakeHost:
         self.token = token
         self.protected = protected
         self.bundle = Path(bundle) if bundle is not None else None
+        self.manifest_available = True
         self.mode = "ok"
         self.requests = []
         self.mcp_calls = []
@@ -65,8 +66,13 @@ class FakeHost:
                     return self._send(200, {"ok": True, "version": "2.15.0", "backend": "mock",
                                             "verifier_mode": "remote", "role": "prover",
                                             "roles": ["planner", "prover"], "member_id": "m1"})
-                if path == "/client-bundle.json" and owner.bundle:
+                if path == "/client-bundle.json" and owner.bundle and owner.manifest_available:
                     return self._send(200, (owner.bundle / "client-bundle.json").read_bytes())
+                if path == "/api/runtime":
+                    return self._send(200, {"service": "ProofMesh", "api_mode": "headless",
+                                            "client_artifacts_hosted": owner.bundle is not None,
+                                            "version": "2.14.0",
+                                            "endpoints": {"runtime": "/api/runtime"}})
                 if path == "/client.pyz" and owner.bundle:
                     return self._send(200, (owner.bundle / "client.pyz").read_bytes(),
                                       "application/octet-stream")

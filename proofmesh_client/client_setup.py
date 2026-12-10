@@ -20,19 +20,16 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from . import __version__
-from .validation import WORKER, validate_host_url
+from .validation import validate_host_url
 from .agent_config import availability, journal_dir, journal_entries, legacy_uninstall, merge_registration, rollback
 from .agent_discovery import Agent, discover
 from .clients import find
 from .cli import main as cli_main
 from .util import atomic_write
-from .device_login import VERIFIER_DEVICES, available_roles, enrollment_token
+from .device_login import available_roles, enrollment_token
 from .provider import Connection
-from .local_config import (IMAGE_ID, discover_local_verifier_env, find_lake_in_dir, is_lean_project,
-                           load_verifier_config, local_image_id, mathlib_cache)
 
 ROLE_NAMES = {"prover": "Prover（后台证明服务）", "planner": "Planner（交互式 MCP）",
-              "draft_verifier": "Verifier（后台验证服务）",
               "interactive_prover": "Prover（仅注册交互式 MCP，不启动后台服务）"}
 
 
@@ -160,7 +157,7 @@ def member_account(setup):
         elif select("加入团队", [("invite", "使用邀请码注册"), ("token", "申请绑定旧 Token")]) == "invite":
             roles = select("申请的团队角色", [(role, label) for role, label in ROLE_NAMES.items() if role != "interactive_prover"], multiple=True)
             data = dict(code=getpass("邀请码：").strip(), member_id=input("成员 ID：").strip(),
-                        roles=["verifier" if role == "draft_verifier" else role for role in roles])
+                        roles=roles)
         else:
             data = {"token": getpass("原具名成员 Token：").strip()}
         try:
@@ -295,301 +292,11 @@ def install_runtime(directory):
         Path(tmp.name).unlink(missing_ok=True)
 
 
-def lean_projects():
-    projects = {}
-
-    def add(path):
-        try:
-            if path and (path / "lean-toolchain").is_file() and is_lean_project(path):
-                projects[path.resolve()] = None
-        except (OSError, RuntimeError):
-            # Indexes may retain an inaccessible path or a broken symlink.
-            pass
-
-    add(discover_local_verifier_env()["lean_project"])
-    cwd = Path.cwd()
-    for path in (cwd, *cwd.parents):
-        add(path)
-    index = shutil.which("plocate") or shutil.which("locate")
-    if index:
-        try:
-            result = subprocess.run([index, "-0", "-l", "256", "*/lean-toolchain"],
-                                    capture_output=True, timeout=4, check=False)
-            for raw in result.stdout.split(b"\0"):
-                marker = Path(os.fsdecode(raw))
-                if marker.is_absolute() and marker.name == "lean-toolchain" and not {".lake", ".lean-packages", "Trash", "$Recycle.Bin"}.intersection(marker.parts):
-                    add(marker.parent)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    if not projects:
-        for root in dict.fromkeys((cwd, Path.home())):
-            if root == root.parent:
-                continue
-            for count, (directory, children, files) in enumerate(os.walk(root)):
-                if count >= 1500:
-                    break
-                path = Path(directory)
-                if "lean-toolchain" in files:
-                    add(path)
-                children[:] = sorted(name for name in children if not name.startswith(".") and
-                                     name not in ("node_modules", "build", "target", "__pycache__")
-                                     and len(path.relative_to(root).parts) < 5)
-    return list(projects)
-
-
-def choose_lean_project():
-    projects = lean_projects()
-    if projects:
-        project = select("选择本机 Lean 项目", [(p, str(p)) for p in projects] + [(None, "手动输入目录")])
-        if project is not None:
-            return project
-    while True:
-        value = input("本机 Lean 项目目录：").strip()
-        project = Path(value).expanduser().resolve()
-        if value and (project / "lean-toolchain").is_file():
-            return project
-        print("该目录缺少 lean-toolchain，请重新输入。")
-
-
-def image_matches_toolchain(image_id, pin):
-    # Probe as the verifier user in the image's own project directory.
-    release = re.fullmatch(r"(?:leanprover/lean4:)?v?(4\.\d+\.\d+(?:-rc\d+)?)", pin)
-    version = release.group(1) if release else ""
-    probe = ('set -eu; actual=$(lake env lean --short-version); test -n "$actual"; '
-             'if [ -n "$2" ]; then test "$actual" = "$2"; else test "$(cat lean-toolchain)" = "$1"; fi')
-    container = "proofmesh-setup-" + secrets.token_hex(12)
-    command = ["docker", "run", "--rm", "--name", container, "--pull=never", "--network", "none",
-               "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-               "--user", "1000:1000", "--memory", "512m", "--cpus", "1", "--pids-limit", "64",
-               "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=128m"]
-    args = ["10", "sh", "-c", probe, "proofmesh-probe", pin, version]
-    try:
-        # Avoid launching unrelated default entrypoints during discovery. Once a toolchain
-        # matches, confirm the normal worker invocation also works with this image.
-        for invocation in (["--entrypoint", "timeout", "--", image_id], ["--", image_id, "timeout"]):
-            result = subprocess.run(command + invocation + args, timeout=15,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if result.returncode:
-                return False
-    except subprocess.TimeoutExpired:
-        with suppress(OSError, subprocess.TimeoutExpired):
-            subprocess.run(["docker", "rm", "--force", container], timeout=5,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return False
-    return True
-
-
-def choose_lean_image(project, *, automatic=False):
-    pin = (project / "lean-toolchain").read_text(encoding="utf-8").strip()
-    if not pin:
-        raise ValueError("项目的 lean-toolchain 为空")
-    print(f"正在本机 Docker 镜像中查找 {pin}…", flush=True)
-    output = subprocess.check_output(["docker", "image", "ls", "--no-trunc", "--format",
-                                      "{{.ID}}\t{{.Repository}}:{{.Tag}}"], text=True, timeout=30)
-    images = {}
-    for line in output.splitlines():
-        image_id, _, ref = line.partition("\t")
-        if IMAGE_ID.fullmatch(image_id):
-            names = images.setdefault(image_id, set())
-            if ref and "<none>" not in ref:
-                names.add(ref)
-    # Multiple tags can point at the same image. Probe and save the immutable ID once.
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        matches = pool.map(lambda image: image_matches_toolchain(image, pin), images)
-        options = [(image, ", ".join(sorted(images[image])) or image) for image, ok in zip(images, matches) if ok]
-    if options and automatic:
-        return min(options, key=lambda option: (option[1], option[0]))[0]
-    if automatic:
-        return None
-    if len(options) == 1:
-        image, label = options[0]
-        print("已匹配 Lean Docker 镜像：" + label)
-        return image
-    if options:
-        chosen = select("选择匹配的 Lean Docker 镜像", options + [(None, "手动输入其他本地镜像")])
-        if chosen:
-            return chosen
-    else:
-        print(f"没有自动匹配到 {pin}。请确认镜像已安装在当前 Docker 环境中。")
-    ref = input("手动指定本地镜像名或 ID：").strip()
-    if not ref or ref.startswith("-"):
-        raise ValueError("需要本地 Docker 镜像名或 ID")
-    return local_image_id(ref)
-
-
-def native_lean_bin(project):
-    return _native_lean_bin(project, interactive=False)
-
-
-def _native_lean_candidates(version):
-    try:
-        configured = load_verifier_config().get("lean_bin")
-    except ValueError as exc:
-        print(f"  旧 verifier.json 不可用：{exc}", flush=True)
-        configured = None
-    toolchain = Path.home() / ".elan" / "toolchains" / f"leanprover--lean4---v{version}" / "bin"
-    candidates = [("PROOFMESH_LEAN_BIN", os.getenv("PROOFMESH_LEAN_BIN")),
-                  (f"Elan {version}", toolchain),
-                  ("旧 verifier.json", configured),
-                  ("自动发现", discover_local_verifier_env()["lean_bin"])]
-    seen = set()
-    for source, raw in candidates:
-        if not raw:
-            continue
-        try:
-            directory = Path(raw).expanduser().resolve()
-        except (OSError, RuntimeError) as exc:
-            yield source, Path(raw).expanduser(), f"路径无效（{type(exc).__name__}: {exc}）"
-            continue
-        if directory not in seen:
-            seen.add(directory)
-            yield source, directory, None
-
-
-def _probe_native_lean_bin(project, version, source, directory):
-    print(f"  尝试 {source}：{directory}", flush=True)
-    if not find_lake_in_dir(directory):
-        reason = "缺少可执行的 Lean/Lake"
-        print(f"    失败：{reason}", flush=True)
-        return False, reason
-    try:
-        # Native bwrap probing reuses the Engine's sandbox builder. It is an
-        # optional installed dependency: a client-only machine must fall back
-        # to Docker instead of crashing during onboarding.
-        from proofmesh.verifier import build_l1_bwrap_command
-    except ImportError:
-        reason = "本机未安装 ProofMesh Engine，无法验证原生 bwrap 沙箱；将尝试 Docker"
-        print(f"    失败：{reason}", flush=True)
-        return False, reason
-    try:
-        command = build_l1_bwrap_command(None, lean_bin=directory, project_dir=project, memory="8g",
-                                         pids_limit=64, timeout=25, lake_args=(
-                                             "sh", "-c", 'test "$(lean --short-version)" = "$1"', "sh", version))
-        result = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=35)
-    except subprocess.TimeoutExpired:
-        reason = "外层沙箱探测超时（35 秒）"
-        print(f"    失败：{reason}", flush=True)
-        return False, reason
-    except (OSError, ValueError) as exc:
-        reason = f"无法启动沙箱（{type(exc).__name__}: {exc}）"
-        print(f"    失败：{reason}", flush=True)
-        return False, reason
-    if result.returncode == 0:
-        print("    探测通过。", flush=True)
-        return True, None
-    detail = (result.stderr or result.stdout or "无诊断输出").strip()[-500:]
-    if result.returncode == 124:
-        reason = f"沙箱内 25 秒超时（rc=124）：{detail}"
-    else:
-        reason = f"rc={result.returncode}：{detail}"
-    print(f"    失败：{reason}", flush=True)
-    return False, reason
-
-
-def choose_native_bin(project, version, default=None):
-    prompt = (f"Lean 工具链 bin 目录（回车采用 {default}）："
-              if default else "本机 Lean 工具链 bin 目录（留空跳过）：")
-    while True:
-        value = input(prompt).strip()
-        if not value:
-            return default
-        directory = Path(value).expanduser().resolve()
-        ok, _ = _probe_native_lean_bin(project, version, "手动指定", directory)
-        if ok:
-            return str(directory)
-
-
-def _native_lean_bin(project, *, interactive):
-    if not sys.platform.startswith("linux") or not shutil.which("bwrap"):
-        if interactive:
-            print("  本机没有 Linux bubblewrap，无法使用原生 Lean 沙箱。", flush=True)
-        return None
-    pin = (project / "lean-toolchain").read_text(encoding="utf-8").strip()
-    release = re.fullmatch(r"(?:leanprover/lean4:)?v?(4\.\d+\.\d+(?:-rc\d+)?)", pin)
-    if not release:
-        if interactive:
-            print(f"  无法从 lean-toolchain 识别 Lean 版本：{pin or '空文件'}", flush=True)
-        return None
-    version = release.group(1)
-    failures = []
-    for source, directory, path_error in _native_lean_candidates(version):
-        if path_error:
-            print(f"  尝试 {source}：{directory}", flush=True)
-            print(f"    失败：{path_error}", flush=True)
-            failures.append((source, directory, path_error))
-            continue
-        ok, reason = _probe_native_lean_bin(project, version, source, directory)
-        if ok:
-            if failures:
-                print("  已跳过失败的候选并自动回退到可用工具链。", flush=True)
-            return str(directory)
-        failures.append((source, directory, reason))
-    if failures:
-        print("  本机 Lean 沙箱候选失败汇总：", flush=True)
-        for source, directory, reason in failures:
-            print(f"    {source} · {directory} · {reason}", flush=True)
-    if interactive:
-        return choose_native_bin(project, version)
-    return None
-
-
-def verifier_environment(preferred=None):
-    print("[诊断 3/4] 本机 Lean 验证环境", flush=True)
-    projects = lean_projects()
-    projects.sort(key=lambda p: (not bool(mathlib_cache(p)), ".cache" in p.parts, len(p.parts)))
-    configured = os.environ.get("PROOFMESH_LEAN_PROJECT") or load_verifier_config().get("lean_project")
-    for path in (preferred, configured):
-        if path and is_lean_project(Path(path)) and (Path(path) / "lean-toolchain").is_file():
-            projects.insert(0, Path(path).resolve())
-    projects = list(dict.fromkeys(projects))
-    for project in projects:
-        try:
-            lean_bin = native_lean_bin(project)
-        except (OSError, UnicodeError):
-            continue
-        if lean_bin:
-            if sys.stdin.isatty():
-                pin = (project / "lean-toolchain").read_text(encoding="utf-8").strip()
-                version = pin.rsplit(":", 1)[-1].removeprefix("v")
-                lean_bin = choose_native_bin(project, version, lean_bin)
-            return dict(project=str(project), sandbox="bwrap", lean_bin=lean_bin)
-    docker = False
-    if shutil.which("docker"):
-        try:
-            docker = subprocess.check_output(["docker", "info", "--format", "{{.OSType}}"],
-                                             text=True, timeout=15).strip() == "linux"
-        except (OSError, subprocess.SubprocessError):
-            pass
-    if docker:
-        checked = set()
-        for project in projects:
-            try:
-                pin = (project / "lean-toolchain").read_text(encoding="utf-8").strip()
-                if not pin or pin in checked:
-                    continue
-                checked.add(pin)
-                image = choose_lean_image(project, automatic=True)
-            except (OSError, UnicodeError, subprocess.SubprocessError):
-                continue
-            if image:
-                return dict(project=str(project), sandbox="docker", image=image)
-    print("未自动匹配验证环境，请指定 Lean 项目。")
-    project = choose_lean_project()
-    lean_bin = _native_lean_bin(project, interactive=True)
-    if lean_bin:
-        return dict(project=str(project), sandbox="bwrap", lean_bin=lean_bin)
-    if docker:
-        return dict(project=str(project), sandbox="docker", image=choose_lean_image(project))
-    raise ValueError("项目工具链未通过本机沙箱检查，且没有可用的 Linux Docker 环境")
-
-
-def settings(role, preferred=None, *, agents=None, providers=None):
+def settings(role, *, agents=None, providers=None):
     config = {"role": "prover" if role == "interactive_prover" else role, "path": os.environ["PATH"]}
     if role == "interactive_prover":
         config["interactive"] = True
-    if role in VERIFIER_DEVICES:
-        config.update(verifier_environment(preferred))
-    elif agents is not None:
+    if agents is not None:
         config["agents"] = {agent.client.id: str(agent.target) for agent in agents}
     else:
         if providers is None:
@@ -792,7 +499,7 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
         return uninstall_agents(host)
     print("团队 Host", host)
     if sys.platform == "darwin":
-        print("提示：macOS 仅支持交互式 MCP（Planner / 交互式 Prover）；后台 Prover / Verifier 需要 Linux 或 Windows。")
+        print("提示：macOS 仅支持交互式 MCP（Planner / 交互式 Prover）；后台 Prover 需要 Linux 或 Windows。")
     interactive = sys.stdin.isatty()
     agents = discover()
     selected = choose_agents(agents, clients)
@@ -812,7 +519,7 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
     if role and not selected:
         return
     if not role and not selected and not (background and providers):
-        if yes or not background or input("继续设置后台 Verifier？[y/N] ").strip().lower() not in ("y", "yes"):
+        if yes or not background or input("继续设置后台 Prover 服务？[y/N] ").strip().lower() not in ("y", "yes"):
             return
 
     check_host(host)
@@ -824,7 +531,6 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
     eligible = {
         "prover": background and bool(providers) and "prover" in grants,
         "planner": bool(selected) and "planner" in grants,
-        "draft_verifier": background and "draft_verifier" in grants and account["verifier_mode"] == "remote",
         "interactive_prover": bool(selected) and "prover" in grants,
     }
     options = [(key, label) for key, label in ROLE_NAMES.items() if eligible[key]]
@@ -873,10 +579,8 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
                 health = Connection(host, tokens[role]).request("/api/health")
                 if health["member_id"] != account["member_id"] or health["role"] != role:
                     raise ValueError("设备身份核对失败")
-                if role in VERIFIER_DEVICES and health["verifier_mode"] != "remote":
-                    raise ValueError("当前 Host 未开启远程验证")
                 print(f"  通过：{role} 设备凭据有效，Host 健康状态正常。", flush=True)
-                print("已注册", ROLE_NAMES.get(role, "Verifier（团队共享）"), register(profile.directory, profile.config))
+                print("已注册", ROLE_NAMES.get(role, "Prover"), register(profile.directory, profile.config))
             except HTTPError as exc:
                 status = exc.code
                 detail = _http_error_detail(exc)
@@ -891,37 +595,6 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
     print(f"已安装 ProofMesh 客户端 {__version__}。")
 
 
-def choose_worker_id(history, previous, device_name):
-    current = previous.get("worker_id")
-    if previous.get("name") and not current:
-        current = "device-" + hashlib.sha256(previous["name"].encode()).hexdigest()[:24]
-    options = {}
-    if current:
-        options[current] = f"{current}（当前配置）"
-    for worker in history:
-        node = worker["worker_id"]
-        last = worker["last_heartbeat_at"]
-        seen = time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else "无心跳记录"
-        state = "在线，跨机器迁移请先停止旧 Worker" if worker["online"] else "离线"
-        label = options.get(node, node)
-        options[node] = (f"{label} · 成功 {worker['jobs_completed']} · 失败 {worker['jobs_failed']}"
-                         f" · {state} · {seen}")
-    if options:
-        print("可继承历史的验证节点：")
-        for label in options.values():
-            print("  " + label)
-    default = current or device_name
-    if not WORKER.fullmatch(default):
-        default = "worker-" + secrets.token_hex(6)
-    while True:
-        node = input(f"验证节点名称（同名继承，新名称创建）[{default}]：").strip() or default
-        if WORKER.fullmatch(node):
-            if node in options:
-                print(f"将沿用节点 {node}，后续作业继续计入该节点。")
-            return node
-        print("名称限 1–80 个字符，以字母或数字开头，可包含字母、数字、点、下划线和短横线。")
-
-
 def prepare_profile(host, account, role, *, agents, providers, automatic):
     directory = profile_dir(host, account["member_id"], role)
     if role not in ("planner", "interactive_prover") and os.name != "nt":
@@ -932,20 +605,11 @@ def prepare_profile(host, account, role, *, agents, providers, automatic):
         recover_rotation(directory)
     previous = json.loads(device_file.read_text(encoding="utf-8")) if device_file.exists() else {}
     name = previous.get("name") or f"{socket.gethostname()[:48]}-{secrets.token_hex(4)}"
-    if role == "draft_verifier" and "trusted_verifier" in available_roles(account["roles"]):
-        role = select("Verifier 接单范围", [("trusted_verifier", "团队共享"), ("draft_verifier", "仅本人草稿")])
-    config = settings(role, previous.get("project"), agents=agents, providers=providers)
-    if role in VERIFIER_DEVICES:
-        config["worker_id"] = choose_worker_id(account.get("verifier_history", []), previous, name)
+    config = settings(role, agents=agents, providers=providers)
     config.update(host=host, member=account["member_id"], name=name)
-    print(f"{host} · 成员 {config['member']} · {name}\n{ROLE_NAMES.get(role, 'Verifier（团队共享）')} · {directory}")
+    print(f"{host} · 成员 {config['member']} · {name}\n{ROLE_NAMES.get(role, 'Prover')} · {directory}")
     if role == "prover":
         print(f"客户端 {config['client']} · 模型 {config['model']} · 最大并发 {config['slots']}")
-    elif role in VERIFIER_DEVICES:
-        runtime = (f"本机 Lean {config['lean_bin']}（bubblewrap）" if config.get("sandbox") == "bwrap"
-                   else f"Docker 镜像 {config['image']}")
-        scope = "团队共享" if role == "trusted_verifier" else "仅本人草稿"
-        print(f"{config['worker_id']} · {scope} · 项目 {config['project']} · {runtime}")
     if role in ("planner", "interactive_prover"):
         print("将向所选客户端注册当前用户的 ProofMesh stdio MCP。")
     else:
@@ -966,17 +630,6 @@ def prepare_profile(host, account, role, *, agents, providers, automatic):
     return Profile(directory, config, previous)
 
 
-def _engine_worker(argv):
-    """Run the Engine-owned verifier worker, which is not part of this package."""
-    try:
-        from proofmesh.cli import main as engine_main
-    except ImportError as exc:  # The slim client has no verifier or Lean modules.
-        raise ValueError(
-            "本机未安装 ProofMesh Engine，Verifier Worker 由 Engine 仓提供；"
-            "请先安装 Engine，或改用 Prover / Planner 角色。") from exc
-    return engine_main(["verifier-worker", *argv])
-
-
 def run(directory, action):
     config = json.loads((directory/"profile.json").read_text(encoding="utf-8"))
     os.environ["PATH"] = config["path"]
@@ -995,14 +648,6 @@ def run(directory, action):
         client = "claude-code" if config["client"] == "claude" else "codex"
         return cli_main(["provide", "--url", config["host"], "--client", client, "--model", config["model"],
                          "--max-agents", str(config["slots"])])
-    if config["role"] in VERIFIER_DEVICES:
-        worker_id = config.get("worker_id") or "device-" + hashlib.sha256(config["name"].encode()).hexdigest()[:24]
-        runtime = (["--l1-sandbox", "bwrap", "--lean-bin", config["lean_bin"]] if config.get("sandbox") == "bwrap"
-                   else ["--l1-sandbox", "docker", "--l1-image", config["image"]])
-        return _engine_worker(["--no-auto-discover", "--url", config["host"],
-                               "--no-only-own" if config["role"] == "trusted_verifier" else "--only-own",
-                               "--backend", "lean", "--lean-project", config["project"], *runtime,
-                               "--worker-id", worker_id])
     raise ValueError("此配置用于交互式 MCP")
 
 

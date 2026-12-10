@@ -11,19 +11,14 @@ import json
 
 PREFIX = "pm_device_"
 SETUP = "pm_setup_"
-VERIFIER_DEVICES = {"trusted_verifier", "draft_verifier"}
 
 
 def available_roles(grants):
-    """Return the roles a member with ``grants`` may install on this device."""
+    """Return the client roles a member with ``grants`` may install."""
     roles = set(grants)
     if roles & {"planner", "admin"}:
         roles.update(("planner", "prover"))
-    if roles & {"admin", "trusted_verifier", "verifier"}:
-        roles.add("draft_verifier")
-    if "admin" in roles:
-        roles.add("trusted_verifier")
-    return sorted(roles & {"planner", "prover", *VERIFIER_DEVICES})
+    return sorted(roles & {"planner", "prover"})
 
 
 def enrollment_token(setup, role, name):

@@ -1,57 +1,45 @@
 # Client split status
 
-Baseline: Engine `main@e38cc46` (`docs/INTERFACE_CONTRACT.md` merged in #279),
-client repo initialized from `b4c2010`. Tracking: Engine #271, #272, #275.
+Target: Engine `dev` (headless API, PostgreSQL Host). Tracking: Engine #271, #272,
+#275. The client is remote-only and never imports the Engine package.
 
-## Landed in this repository
+## Landed
 
-- `proofmesh_client` package with the member CLI, remote stdio proxy, agent
-  registry/discovery, Agent config merge + journal rollback, Prover runner,
-  device credential derivation, profile/onboarding flow, local environment
-  discovery and bundle updater.
-- Remote stdio path is Engine-free: importing `proofmesh_client.stdio` does not
-  load `proofmesh.db`, `service`, `verifier`, `server` or `worker`. `--db`
-  delegates lazily to an installed Engine and fails with a readable message when
-  Engine is absent.
-- `client.pyz` builder (`python -m proofmesh_client.bundle dist`) producing
-  `client.pyz`, SHA-256, `install.sh`, `install.ps1`, `client-catalog.json` and
-  `client-bundle.json`.
-- Contract fixtures: device-token golden vectors and adapter catalog.
-- CI on Linux/Windows, bundle digest verification, zipapp smoke test and the
-  Engine-import isolation check.
-- Opt-in real-Host smoke (`scripts/e2e_engine.py`): Engine `2.14.0` in mock mode
-  returns 46 tools, initialize/tools/list/list_tasks pass through the proxy.
+- `proofmesh_client`: remote MCP proxy, member CLI, agent registry/discovery,
+  Agent config merge + journal rollback, Prover runner, device credential
+  derivation, profile/onboarding, catalog, release bundle and updater.
+- `proofmesh-mcp-stdio` accepts `--url` only. No SQLite/PostgreSQL blackboard, no
+  Host, no Verifier, no Worker. `import proofmesh_client.stdio` is Engine-free.
+- `client.pyz` builder plus `client.pyz.sha256`, `install.sh`, `install.ps1`,
+  `client-catalog.json`, `client-bundle.json`.
+- Hot update: `/api/runtime` capability check, `/client.pyz.sha256` content hash,
+  archive validation, atomic replace and optional `--restart`. A Host may also
+  serve `client-bundle.json` for semantic versions.
+- Contract fixtures and fake Host tests, including device token vectors and
+  manifest-less hash updates.
 
-## Deferred to the Engine / Host side
+## Host integration (Engine dev)
 
-These are intentionally not implemented here because they belong to the Engine
-repository or require a coordinated release:
+- `--client-artifacts-dir` serves `/install.sh`, `/install.ps1`, `/client.pyz`,
+  `/client.pyz.sha256`. `client-bundle.json` is optional release metadata.
+- Caddy/static deployments need per-origin `__ORIGIN__` rendering for
+  `install.sh`/`install.ps1`; Host serving does it at request time.
+- `/api/runtime.client_artifacts_hosted` is the capability flag used by `upgrade`.
+- `GET /auth/github/account` JSON and `POST` account actions are compatible;
+  device start/poll/activate are unchanged.
 
-- Engine #272: move the local `--db` entry and the host CLI behind lazy imports.
-  This repository already treats them as an optional installed dependency.
-- Host bundle serving: `/client-bundle.json`, active/previous bundle groups and
-  replacement of the on-demand `client_download` archive builder.
-- Engine consumption of `client-catalog.json`; until Web (#276) moves, the
-  Engine dashboard keeps its vendored registry with a conformance test.
-- Verifier Worker artifact (#274). The wizard can register a verifier profile,
-  but `run` delegates to `proofmesh verifier-worker` from an installed Engine.
-- Cross-repo compatibility CI and old-path cleanup (#277).
+## Deferred / owned elsewhere
 
-## Compatibility decisions
-
-- Distribution/import name: `proofmesh-client` / `proofmesh_client`, so it can
-  coexist with the Engine's `proofmesh` package.
-- Console scripts: `proofmesh-client` and `proofmesh-mcp-stdio`. The bare
-  `proofmesh` command stays Engine-owned to avoid a script collision.
-- First client version is `2.15.0` to keep the old `is_newer_version` behaviour
-  sane during the transition; later releases may diverge.
-- `client.pyz` keeps the setup actions `install/register/run/mcp`; the old
-  profile layout, keyring slots, DPAPI payloads and service names are unchanged.
+- Verifier Worker artifact (#274): separate Engine release; Client installs
+  Prover/Planner roles only.
+- Web migration (#276): separate repository.
+- Cross-version compatibility matrix and old-path cleanup (#277).
+- Engine CLI host commands remain in Engine; Client never ships `proofmesh`.
 
 ## Follow-ups
 
-1. Engine PR for lazy `--db` / Host CLI imports (#272).
-2. Host PR for bundle serving and `client` fields in `/api/health` (#275).
-3. Add a contract-conformance job against a pinned Engine tag (#277).
-4. Add the Verifier Worker installer after #274.
-5. Decide whether to add a stable `proofmesh` shim for zipapp installs (#227).
+1. Keep the pinned dev-Host smoke current when `origin/dev` moves.
+2. Port remaining Engine client tests (`test_http_transport`, `test_clients`,
+   selected setup cases).
+3. Installer origin rendering contract with Caddy/static deploy.
+4. `doctor --url`/uninstall polish and #227 absolute-path shim.

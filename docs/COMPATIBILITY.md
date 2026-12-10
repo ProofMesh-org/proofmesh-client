@@ -2,41 +2,57 @@
 
 ## 版本窗口
 
-| Client | Host 契约 | 说明 |
+| Client | Host | 说明 |
 |---|---|---|
-| 2.15.x | 1 | 首个独立客户端版本；远程 MCP 与 REST 按 `docs/INTERFACE_CONTRACT.md` 消费 |
-| 后续 2.x | 1 | 契约 1 内保持旧命令、profile、安装路径兼容 |
+| 2.15.x | Engine `dev` / headless，契约 1 | 远程 MCP + REST；Host 通过 `--client-artifacts-dir` 或同域静态目录提供客户端制品 |
+| 后续 2.x | 契约 1 | 保持旧命令、profile、安装路径兼容 |
 
-Client 的 `CONTRACT_VERSION` 与 `client-bundle.json` 的 `contract.min/max` 一起发布。
-Host 未提供 bundle manifest 时，Client 不自动升级，但远程 MCP 仍按契约 1 工作。
+Client 不感知 Host 的数据库实现（SQLite/PostgreSQL）和部署拓扑；只消费
+`/api/health`、`/api/runtime`、MCP 与成员 REST。
 
 ## 必须保持的兼容面
 
 - `client.pyz install|register|run|mcp` 四个动作及其参数；
 - profile 目录哈希输入 `[host, member, role]`、`profile.json` 字段、keyring slot 命名、DPAPI 载荷；
 - systemd unit 与 Windows 计划任务名称；
-- `/install.sh`、`/install.ps1`、`/client.pyz`、`/client.pyz.sha256` 四个旧路径；
+- `/install.sh`、`/install.ps1`、`/client.pyz`、`/client.pyz.sha256` 四个稳定路径；
 - `lease_epoch`、`submission_id`、`job_id` 语义；
 - MCP 工具名与 `tools/list` 的 role 裁剪。
 
+Host 的 `--client-artifacts-dir` 与静态发布目录都按这四个文件名提供制品。Host
+直接返回页面或制品时应保持 404/静态目录行为一致，客户端不依赖 Host 进程内打包。
+
 ## 升级
 
-1. 运行中的服务继续使用旧 `client.pyz` 文件句柄；新安装会在 profile 目录原子替换。
-2. 新进程从 Host 重新认领，不序列化旧进程的 `LeaseTracker`。
-3. 旧租约由 Host 按 TTL 回收；退出时 `--auto-release` 仍会尝试交还当前租约。
-4. 有待确认提交时退出，代理不自动 release；重试使用同一 `submission_id` 保证幂等。
+`client.pyz` 是自包含 zipapp，更新只替换文件：
+
+1. `upgrade --url` 先读 `/api/runtime`，确认 Host 托管客户端制品；
+2. 读 `/client.pyz.sha256`，与本地 `client.pyz` 的 SHA-256 比较；
+3. 不同则下载 `/client.pyz`，校验摘要，检查 `__main__.py` 与路径穿越，原子替换；
+4. 加 `--restart` 时重启对应 profile 的 systemd 用户服务；Windows 任务需重新登录/手动启动。
+
+若 Host 同时提供 `client-bundle.json`，优先按语义版本比较，支持显式降级；
+没有 manifest 时只做内容哈希更新，不猜测版本号。
+
+运行中的服务继续使用旧 `client.pyz` 文件句柄；新进程从 Host 重新认领，不序列化
+旧进程的 `LeaseTracker`。旧租约由 Host 按 TTL 回收；退出时 `--auto-release`
+仍会尝试交还当前租约。有待确认提交时退出，代理不自动 release；重试使用同一
+`submission_id` 保证幂等。
 
 ## 回滚
 
-Host 保留 `current` / `previous` 两组制品，切换只改指针，不重启 Host、不回退数据库。
-Client 回滚：
+Host 侧保留 `current` / `previous` 两组静态制品，切换只改指针，不重启 Host、
+不回退数据库。Client 回滚：
 
 - 重新运行上一版本的 `install.sh`/`install.ps1`，或
-- 用上一组 `/client.pyz` 替换 profile 中的文件并重启服务。
+- 把上一组 `/client.pyz` 放回 profile 目录并重启服务。
 
 ## 已知边界
 
-- 裸 `proofmesh` 命令仍由 Engine 提供；Client 提供 `proofmesh-client` 与 `proofmesh-mcp-stdio`。
-- `--db` 本地模式要求同一 Python 环境安装 Engine；Client 不会创建本地黑板。
-- Verifier Worker 由 Engine 发行；Client 向导可登记 profile，运行委派已安装 Engine。
+- Client 不提供 `--db` 本地模式，也不包含 Host、数据库、Verifier 或 Worker。
+- 裸 `proofmesh`、`proofmesh-engine-stdio` 和 `verifier-worker` 由 Engine 提供；
+  Client 提供 `proofmesh-client` 与 `proofmesh-mcp-stdio`。
+- Verifier Worker 由 Engine 独立发行；Client 向导只安装 Prover/Planner 角色。
 - MCP 条目仍写入 Python 与 profile 的绝对路径（#227）；移动解释器或 profile 需要重新安装。
+- 静态 Caddy `file_server` 不会替换 `install.sh` 的 `__ORIGIN__`；安装脚本需由发布
+  流程按 Host origin 预渲染，或由 Host 的 `--client-artifacts-dir` 提供。
