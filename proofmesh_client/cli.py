@@ -547,8 +547,18 @@ def worker_command(args):
             print_json({"workers": results})
             return 0 if all(item.get("ok", True) for item in results) else 1
         for item in results:
-            print(item["name"], "updated" if item.get("updated") else "already current",
-                  item.get("version"), item.get("error", ""))
+            detail = item.get("error", "")
+            if item.get("updated"):
+                action = "updated"
+                if not item.get("service"):
+                    detail = "restart the worker manually if it is running"
+            elif item.get("restarted"):
+                action = "restarted"
+            elif item.get("restart_required"):
+                action = "restart required"
+            else:
+                action = "already current"
+            print(item["name"], action, item.get("version"), detail)
         return 0 if all(item.get("ok", True) for item in results) else 1
     if args.worker_action == "remove":
         entry = worker_component.remove(args.name)
@@ -561,7 +571,10 @@ def worker_command(args):
         print("No Verifier Worker installed.")
     else:
         for row in rows:
-            print(row.get("name"), row.get("version"), row.get("status"), row.get("service") or "—")
+            status = row.get("status")
+            if row.get("restart_required"):
+                status = f"{status} (restart required)"
+            print(row.get("name"), row.get("version"), status, row.get("service") or "—")
     return 0
 
 
