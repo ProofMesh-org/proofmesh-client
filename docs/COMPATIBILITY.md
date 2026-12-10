@@ -55,6 +55,9 @@ Host 侧保留 `current` / `previous` 两组静态制品，切换只改指针，
 - Client：`proofmesh-<profile-hash>.service`
 - Worker：`proofmesh-worker-<name>.service`
 
+Host 控制面正在从 Python 逐步迁移到 Rust（#312），但 Client 只依赖稳定的 HTTP/MCP 契约，
+不依赖 Host 实现语言，也不随 Host 迁移改协议。
+
 Worker 是 Engine 发布的独立制品。`worker enroll` 复用 GitHub 设备授权生成 verifier token；
 `proofmesh-client worker install` 只读取
 `worker-bundle.json`、校验制品 SHA-256、写私有 token、注册服务；不把 Worker 代码
