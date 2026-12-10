@@ -18,9 +18,10 @@ MEMBER_TOKEN = "member-token"
 
 
 class FakeHost:
-    def __init__(self, bundle=None, *, token=MEMBER_TOKEN, protected=False):
+    def __init__(self, bundle=None, *, token=MEMBER_TOKEN, protected=False, roles=None):
         self.token = token
         self.protected = protected
+        self.roles = roles or ["planner", "prover"]
         self.bundle = Path(bundle) if bundle is not None else None
         self.manifest_available = True
         self.mode = "ok"
@@ -153,7 +154,7 @@ class FakeHost:
                         return self._send(201, issued[body["role"]])
                     return self._send(201, issued)
                 if path == "/auth/github/account":
-                    return self._send(200, {"member_id": "m1", "roles": ["planner", "prover"],
+                    return self._send(200, {"member_id": "m1", "roles": owner.roles,
                                             "verifier_mode": "remote", "login": "demo"})
                 if path.startswith("/api/me/agents"):
                     if path.endswith("/attach"):
