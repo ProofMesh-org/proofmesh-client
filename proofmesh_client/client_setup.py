@@ -447,11 +447,18 @@ def _native_lean_candidates(version):
 
 
 def _probe_native_lean_bin(project, version, source, directory):
-    from .verifier import build_l1_bwrap_command
-
     print(f"  尝试 {source}：{directory}", flush=True)
     if not find_lake_in_dir(directory):
         reason = "缺少可执行的 Lean/Lake"
+        print(f"    失败：{reason}", flush=True)
+        return False, reason
+    try:
+        # Native bwrap probing reuses the Engine's sandbox builder. It is an
+        # optional installed dependency: a client-only machine must fall back
+        # to Docker instead of crashing during onboarding.
+        from proofmesh.verifier import build_l1_bwrap_command
+    except ImportError:
+        reason = "本机未安装 ProofMesh Engine，无法验证原生 bwrap 沙箱；将尝试 Docker"
         print(f"    失败：{reason}", flush=True)
         return False, reason
     try:
