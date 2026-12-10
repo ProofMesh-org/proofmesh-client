@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Local runtime state and credentials
+*.sqlite3
+*.log
+.env
+.env.*
+secrets/
+
+# OS & editors
+.DS_Store
+.vscode/
+.idea/

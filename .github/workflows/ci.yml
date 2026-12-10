@@ -1,0 +1,74 @@
+name: ProofMesh Client
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: '3.11'
+          - os: ubuntu-latest
+            python: '3.13'
+          - os: windows-latest
+            python: '3.12'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install pytest
+      - run: pytest -q
+      - name: Build bundle and verify digest
+        run: |
+          python -m proofmesh_client.bundle dist
+          python scripts/check_bundle.py dist
+          python -I dist/client.pyz --version
+      - name: Check installer syntax
+        if: runner.os != 'Windows'
+        run: |
+          sh -n dist/install.sh
+          grep -q '__ORIGIN__' dist/install.sh
+
+  import-isolation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Remote client must not import Engine modules
+        run: |
+          python - <<'PY'
+          import sys
+          import proofmesh_client.stdio
+          leaked = sorted(m for m in sys.modules if m == "proofmesh" or m.startswith("proofmesh."))
+          assert not leaked, leaked
+          print("remote client import closure is Engine-free")
+          PY
+
+  engine-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ProofMesh-org/ProofMesh
+          ref: e38cc46b253048a594f8c186d5d7e88e430bd700
+          path: engine
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Client proxy against a pinned Engine Host
+        run: python scripts/e2e_engine.py --engine engine

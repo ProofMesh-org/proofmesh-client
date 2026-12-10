@@ -1,0 +1,32 @@
+# ProofMesh Client 仓库约定
+
+- Python 3.11+ 标准库是唯一运行时依赖。pytest 仅用于开发。
+- `proofmesh_client` 是成员客户端包；不要导入 Engine 的 `proofmesh` 包，除非是在
+  `--db` / `verifier-worker` 的显式懒加载委派中。
+- 客户端不打开 SQLite 黑板、不实现 Host、不包含页面。Host 持有 schema、证明状态、
+  成员权限和协议。
+- `proofmesh_client/stdio.py` 的远程路径不得导入 `proofmesh.db`、`service`、
+  `verifier`、`server`、`worker`；CI 会检查导入隔离。
+- profile 目录哈希输入 `[host, member, role]`、`profile.json` 字段、keyring slot、
+  DPAPI 格式、systemd unit 和 Windows 计划任务名称都是兼容面，改动需要迁移方案。
+- `client.pyz`、`client.pyz.sha256`、`install.sh`、`install.ps1`、`client-bundle.json`
+  和 `client-catalog.json` 必须从干净检出构建；Host 按旧路径提供，切换失败退回上一组。
+- 测试只用 fake Host 和公开玩具题。禁止提交真实令牌、设备凭据、KProof、租约或
+  未核验证明。
+
+## 版本发布流程
+
+1. `proofmesh_client/__init__.py` 的 `__version__` 与 `pyproject.toml` 的 `version`
+   在同一提交改为同一版本。
+2. tag `vX.Y.Z` 必须打在包含全部发布内容的提交上。
+3. 发布前从干净检出运行 `pytest -q`、`python -m proofmesh_client.bundle dist`，并核对
+   `client-bundle.json` 中的 SHA-256 与 `client.pyz` 一致。
+4. 在 GitHub Release 上传 `client.pyz`、摘要、安装脚本、catalog 和 manifest，并置为
+   Latest。
+5. 记录支持的 Host 契约版本和 Engine 版本窗口。
+
+## PR
+
+- 一个 PR 聚焦一个 Issue；标题用 `<type>(<scope>): <简短说明>`。
+- 部分完成写 `Refs ProofMesh-org/ProofMesh#275`，完整覆盖才写 `Closes`。
+- PR 正文记录 `pytest -q` 和 `client.pyz` 冒烟结果。

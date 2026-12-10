@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "proofmesh-client"
+version = "2.15.0"
+description = "ProofMesh member client: MCP proxy, agent adapters and onboarding"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "ProofMesh contributors" }]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+proofmesh-client = "proofmesh_client.cli:main"
+proofmesh-mcp-stdio = "proofmesh_client.stdio:main"
+proofmesh-client-bundle = "proofmesh_client.bundle:main"
+
+[tool.setuptools.packages.find]
+include = ["proofmesh_client*"]
+
+[tool.setuptools.package-data]
+proofmesh_client = ["installers/*.sh", "installers/*.ps1"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
