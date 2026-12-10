@@ -1,8 +1,8 @@
 """End-to-end smoke: the client proxy against a real Engine Host.
 
-Requires an Engine checkout. It starts the Host in mock-verifier mode on a
-temporary database, then exercises initialize, tools/list and list_tasks over
-the stdio proxy. No Lean, Docker or team credentials are used.
+Requires an Engine dev checkout and PostgreSQL. It starts the Host in
+mock-verifier mode in a temporary schema, then exercises initialize, tools/list
+and list_tasks over the stdio proxy. No Lean or team credentials are used.
 """
 
 import argparse

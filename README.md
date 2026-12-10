@@ -31,6 +31,7 @@ GitHub 设备授权，按角色注册 MCP 或后台 Prover。
 proofmesh-client clients                 # 列出已收录的 Agent 客户端
 proofmesh-client connect --client codex  # 打印 MCP 注册片段
 proofmesh-client doctor --mcp-config ~/.codex/config.toml
+proofmesh-client doctor --url "$PROOFMESH_URL" --token "$PROOFMESH_TOKEN"
 proofmesh-client upgrade --url "$PROOFMESH_URL" --check
 proofmesh-client provide --url "$PROOFMESH_URL" --client codex --model gpt-5.4
 proofmesh-client status --url "$PROOFMESH_URL"
