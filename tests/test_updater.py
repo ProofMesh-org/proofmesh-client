@@ -39,9 +39,10 @@ def test_tampered_archive_is_refused(tmp_path, fake_host):
 def test_install_bundle_replaces_target_atomically(tmp_path):
     target = tmp_path / "client.pyz"
     target.write_bytes(b"old")
-    installed = updater.install_bundle(b"new", target)
+    archive = bundle.archive()
+    installed = updater.install_bundle(archive, target)
     assert installed == str(target)
-    assert target.read_bytes() == b"new"
+    assert target.read_bytes() == archive
 
 
 def test_build_upgrade_spec_uses_client_repo():
@@ -49,3 +50,18 @@ def test_build_upgrade_spec_uses_client_repo():
     assert spec == "git+https://github.com/ProofMesh-org/proofmesh-client.git@v2.15.0"
     with pytest.raises(ValueError):
         updater.build_upgrade_spec("2.15.0", "http://insecure.example/repo.git")
+
+
+def test_install_bundle_rejects_malformed_zipapp(tmp_path):
+    target = tmp_path / "client.pyz"
+    target.write_bytes(b"old")
+    with pytest.raises(ValueError, match="not a valid zipapp"):
+        updater.install_bundle(b"not a zip", target)
+
+
+def test_fetch_runtime_reports_artifact_hosting(tmp_path, fake_host):
+    fake_host.bundle = tmp_path
+    with fake_host as host:
+        runtime = updater.fetch_runtime(host.origin)
+    assert runtime["api_mode"] == "headless"
+    assert runtime["client_artifacts_hosted"] is True

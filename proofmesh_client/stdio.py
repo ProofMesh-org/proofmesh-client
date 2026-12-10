@@ -239,47 +239,10 @@ def mcp_url(value):
     return value
 
 
-def _db_argument(argv):
-    """Recognize both --db PATH and --db=PATH before argparse sees the args."""
-    return any(item == "--db" or item.startswith("--db=") for item in argv)
-
-
-def _delegate_local(argv):
-    try:
-        from proofmesh.mcp_stdio import main as local_main
-    except ImportError as exc:
-        raise ValueError(
-            "本地 --db 模式需要安装带本地 stdio 的 ProofMesh Engine；"
-            "当前客户端只支持 --url 远程模式。请安装 Engine 后重试。") from exc
-    # Older Engines expose main() and read sys.argv themselves; newer ones may
-    # accept an argv sequence. Support both without guessing from a TypeError.
-    import inspect
-    try:
-        accepts_argv = bool(inspect.signature(local_main).parameters)
-    except (TypeError, ValueError):
-        accepts_argv = False
-    if accepts_argv:
-        return local_main(argv)
-    previous = sys.argv
-    sys.argv = [previous[0] if previous else "proofmesh-mcp-stdio", *argv]
-    try:
-        return local_main()
-    finally:
-        sys.argv = previous
-
-
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if _db_argument(argv):
-        try:
-            return _delegate_local(argv)
-        except ValueError as exc:
-            print(f"proofmesh-mcp-stdio: {exc}", file=sys.stderr)
-            return 1
     parser = argparse.ArgumentParser(description="Proxy line-delimited MCP to a ProofMesh Host.")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--db")
-    mode.add_argument("--url")
+    parser.add_argument("--url", required=True, help="Host base URL or full /mcp endpoint")
     parser.add_argument("--token", default=None)
     parser.add_argument("--token-env", default="PROOFMESH_TOKEN", type=token_env_name,
                         help="environment variable holding the member token")

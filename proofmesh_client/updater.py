@@ -6,8 +6,10 @@ a pip installation can still install a pinned ``proofmesh-client`` tag.
 """
 
 import hashlib
+from io import BytesIO
 import json
 import os
+from pathlib import PurePosixPath
 import re
 import subprocess
 import sys
@@ -16,6 +18,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request
+from zipfile import BadZipFile, ZipFile
 
 from . import __version__
 from .http_transport import build_opener
@@ -136,6 +139,48 @@ def _request(url, token, path):
         return response.read()
 
 
+def fetch_runtime(url, token=None):
+    """Read the Host capability document; older Hosts return 404."""
+    try:
+        payload = _request(url, token, "/api/runtime")
+    except HTTPError as exc:
+        if exc.code == 404:
+            return {}
+        raise
+    try:
+        value = json.loads(payload)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("Host returned an invalid /api/runtime document") from exc
+    return value if isinstance(value, dict) else {}
+
+
+def fetch_sha256(url, token=None):
+    payload = _request(url, token, "/client.pyz.sha256")
+    try:
+        digest = payload.decode("ascii").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError("Host returned a non-ASCII client checksum") from exc
+    if not SHA256.fullmatch(digest):
+        raise ValueError("Host returned an invalid client.pyz SHA-256")
+    return digest
+
+
+def validate_archive(archive):
+    """Reject malformed or path-traversing zipapps before replacing the client."""
+    try:
+        with ZipFile(BytesIO(archive)) as bundle:
+            names = bundle.namelist()
+    except BadZipFile as exc:
+        raise ValueError("downloaded client.pyz is not a valid zipapp") from exc
+    if "__main__.py" not in names:
+        raise ValueError("downloaded client.pyz has no __main__.py")
+    for name in names:
+        path = PurePosixPath(name)
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError(f"downloaded client.pyz contains an unsafe path: {name}")
+    return archive
+
+
 def fetch_bundle(url, token=None):
     """Read and validate the Host's client bundle manifest."""
     payload = _request(url, token, "/client-bundle.json")
@@ -166,11 +211,33 @@ def download_bundle(url, manifest, token=None):
         raise ValueError("client.pyz checksum mismatch; refusing to replace the running client")
     if "size" in entry and entry["size"] != len(archive):
         raise ValueError("client.pyz size mismatch; refusing to replace the running client")
-    return archive
+    return validate_archive(archive)
+
+
+def download_archive(url, token, expected):
+    archive = _request(url, token, "/client.pyz")
+    actual = hashlib.sha256(archive).hexdigest()
+    if actual != expected:
+        raise ValueError("client.pyz checksum mismatch; refusing to replace the running client")
+    return validate_archive(archive)
+
+
+def restart_service(target):
+    """Restart the per-profile user service when one is installed (Linux)."""
+    if os.name == "nt":
+        return False
+    name = "proofmesh-" + Path(target).parent.name
+    try:
+        result = subprocess.run(["systemctl", "--user", "restart", name + ".service"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
 
 
 def install_bundle(archive, target=None):
     """Atomically replace the running zipapp, or write it next to a non-zipapp install."""
+    validate_archive(archive)
     target = Path(target) if target is not None else Path(sys.argv[0]).resolve()
     if target.suffix != ".pyz":
         target = Path.cwd() / "client.pyz"
@@ -188,11 +255,18 @@ def install_bundle(archive, target=None):
 
 
 def upgrade(args):
-    """Run a bundle update (``--url``) or a pinned pip install (``--version``/``--source``)."""
+    """Hot-update a zipapp from Host artifacts, or install a pinned pip release."""
     result = dict(ok=True, previous_version=__version__, target_version=None, spec=None,
                   update_available=False)
     if args.url is not None:
-        manifest = fetch_bundle(args.url, args.token)
+        manifest = None
+        try:
+            manifest = fetch_bundle(args.url, args.token)
+        except HTTPError as exc:
+            if exc.code != 404:
+                raise
+        if manifest is None:
+            return _upgrade_from_artifacts(args, result)
         bundle_version = normalize_version(manifest["client_version"])
         if args.version is not None and normalize_version(args.version) != bundle_version:
             raise ValueError(
@@ -200,20 +274,17 @@ def upgrade(args):
         target = bundle_version
         newer = is_newer_version(__version__, target)
         result.update(target_version=target, spec="/client.pyz", update_available=newer)
-        # A Host can advertise a newer client, but only an explicit --version may downgrade.
         if args.check or (not newer and args.version is None):
             return result
-        if not newer and target == __version__ and args.version is None:
-            return result
         if Path(sys.argv[0]).suffix != ".pyz":
-            # A pip/venv install cannot replace itself with a zipapp. Install the
-            # matching pinned distribution instead of dropping a stray client.pyz.
             result.update(perform_upgrade(target))
             return result
         archive = download_bundle(args.url, manifest, args.token)
         result["installed_version"] = target
         result["path"] = install_bundle(archive)
-        result["restart_required"] = True
+        result["restart_required"] = not getattr(args, "restart", False)
+        if getattr(args, "restart", False):
+            result["restarted"] = restart_service(result["path"])
         return result
     target = args.version
     if target is not None:
@@ -223,4 +294,34 @@ def upgrade(args):
         result["spec"] = build_upgrade_spec(target, args.source)
         return result
     result.update(perform_upgrade(target, source=args.source))
+    return result
+
+
+def _upgrade_from_artifacts(args, result):
+    """Dev Hosts expose four static files and no version manifest."""
+    if args.version is not None:
+        raise ValueError("Host has no client bundle manifest; omit --version or use --source")
+    runtime = fetch_runtime(args.url, args.token)
+    if runtime.get("client_artifacts_hosted") is False:
+        raise ValueError(
+            "Host does not host client artifacts; deploy the client release directory "
+            "or rerun its install.sh")
+    remote_sha = fetch_sha256(args.url, args.token)
+    local = Path(sys.argv[0]).resolve()
+    if local.suffix != ".pyz":
+        raise ValueError(
+            "Host serves client.pyz but this is not a zipapp install; "
+            "rerun the Host install.sh or pass --version/--source")
+    current_sha = hashlib.sha256(local.read_bytes()).hexdigest()
+    update = current_sha != remote_sha
+    result.update(spec=f"sha256:{remote_sha[:12]}", update_available=update,
+                  current_sha256=current_sha, remote_sha256=remote_sha)
+    if args.check or not update:
+        return result
+    archive = download_archive(args.url, args.token, remote_sha)
+    result["path"] = install_bundle(archive)
+    result["installed_version"] = None
+    result["restart_required"] = not getattr(args, "restart", False)
+    if getattr(args, "restart", False):
+        result["restarted"] = restart_service(result["path"])
     return result

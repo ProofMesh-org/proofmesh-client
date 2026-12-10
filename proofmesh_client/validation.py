@@ -1,10 +1,6 @@
 """Input validation shared by onboarding, adapters and the stdio proxy."""
 
-import re
 from urllib.parse import urlsplit
-
-WORKER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
-IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 def validate_host_url(url, *, secure_for=None):

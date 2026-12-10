@@ -23,7 +23,7 @@ irm https://proofmesh.goldbach.tech/install.ps1 | iex
 ```
 
 安装器下载 `client.pyz` 与 SHA-256，校验通过后运行安装向导。向导完成
-GitHub 设备授权，按角色注册 MCP、后台 Prover 或可选 Verifier。
+GitHub 设备授权，按角色注册 MCP 或后台 Prover。
 
 ## 命令
 
@@ -31,15 +31,16 @@ GitHub 设备授权，按角色注册 MCP、后台 Prover 或可选 Verifier。
 proofmesh-client clients                 # 列出已收录的 Agent 客户端
 proofmesh-client connect --client codex  # 打印 MCP 注册片段
 proofmesh-client doctor --mcp-config ~/.codex/config.toml
+proofmesh-client doctor --url "$PROOFMESH_URL" --token "$PROOFMESH_TOKEN"
 proofmesh-client upgrade --url "$PROOFMESH_URL" --check
 proofmesh-client provide --url "$PROOFMESH_URL" --client codex --model gpt-5.4
 proofmesh-client status --url "$PROOFMESH_URL"
 ```
 
-只安装客户端时使用 `proofmesh-client` 和 `proofmesh-mcp-stdio`。Host 运维命令
-（`serve`、`verifier-worker`、`init-tokens` 等）仍由 Engine 仓的 `proofmesh`
-提供。远程 stdio 代理的 `--db` 模式会懒加载已安装的 Engine；缺少 Engine 时给
-出明确错误，绝不回退创建本地黑板。
+Client 只提供成员侧功能：远程 MCP、成员 CLI、Agent 配置、Prover runner、
+设备登录、安装与自更新。它不包含 Host、SQLite/PostgreSQL 黑板、Verifier
+或本地标准输出代理。Host 运维命令（`serve`、`verifier-worker`、`init-tokens`
+等）由 Engine 仓的 `proofmesh` 提供。`proofmesh-mcp-stdio` 只支持 `--url`。
 
 ## 构建发行包
 
@@ -54,8 +55,10 @@ python -m proofmesh_client.bundle dist
 - `client-catalog.json`（给 Host/Web 消费的适配目录）
 - `client-bundle.json`（版本、契约范围和文件摘要）
 
-Host 按 `client-bundle.json` 提供一组一致的制品，并保留旧路径
-`/install.sh`、`/install.ps1`、`/client.pyz`、`/client.pyz.sha256`。
+Host 的 `--client-artifacts-dir`（或同域静态发布目录）提供
+`/install.sh`、`/install.ps1`、`/client.pyz`、`/client.pyz.sha256` 四个稳定路径。
+`client-bundle.json` 是发布元数据；Host 若同时提供它，`upgrade` 用语义版本，
+否则按 `client.pyz.sha256` 做内容哈希热更新。
 
 ## 兼容边界
 
@@ -78,16 +81,20 @@ python -I dist/client.pyz --version
 ```
 
 仅使用 Python 3.11+ 标准库；pytest 只用于开发。测试使用 fake Host，不需要
-Lean、Docker 或真实团队凭据。可选的真实 Host 冒烟：
+Lean、Docker 或真实团队凭据。可选的真实 Host 冒烟（dev 分支需要 PostgreSQL）：
 
 ```sh
-PROOFMESH_ENGINE=../ProofMesh python -m pytest -q tests/test_e2e_engine.py
+PROOFMESH_ENGINE=../ProofMesh \
+PROOFMESH_E2E_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/proofmesh \
+python -m pytest -q tests/test_e2e_engine.py
 # 或
-python scripts/e2e_engine.py --engine ../ProofMesh
+python scripts/e2e_engine.py --engine ../ProofMesh \
+  --database-url postgresql://postgres:postgres@127.0.0.1:5432/proofmesh
 ```
 
 ## 迁移状态
 
-从 [ProofMesh](https://github.com/ProofMesh-org/ProofMesh) 的 `main@e38cc46`
-迁出客户端部分（#271、#272、#275）。Host 侧的 bundle 分发、Engine 的入口切分和
-Verifier Worker 制品仍在原仓推进；本仓不依赖它们即可独立构建和测试。
+从 [ProofMesh](https://github.com/ProofMesh-org/ProofMesh) 的 `dev` 分支
+（headless Engine）迁出成员客户端（#271、#272、#275）。Client 只通过
+HTTP/MCP 连接 Host，不导入 `proofmesh` 包，也不携带服务端代码；Host 从
+`--client-artifacts-dir` 或同域静态目录提供四个发行文件。
