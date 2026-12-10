@@ -176,3 +176,22 @@ def test_worker_and_components_cli(capsys, tmp_path, monkeypatch):
     status, output = _run(capsys, ["worker", "status", "--json"])
     assert status == 0
     assert json.loads(output.out)["workers"][0]["version"] == "1.0.0"
+
+
+def test_hash_upgrade_restart_failure_is_not_success(capsys, fake_host, tmp_path, monkeypatch):
+    dist = tmp_path / "dist"
+    bundle.build(dist)
+    host = fake_host
+    host.bundle = dist
+    host.manifest_available = False
+    installed = tmp_path / "client.pyz"
+    installed.write_bytes(b"old")
+    monkeypatch.setattr(sys, "argv", [str(installed)])
+    monkeypatch.setattr(updater, "restart_service", lambda path: False)
+    with host:
+        status, output = _run(capsys, ["upgrade", "--url", host.origin, "--restart", "--json"])
+    assert status == 1
+    document = json.loads(output.out)
+    assert document["ok"] is False
+    assert document["restart_required"] is True
+    assert "did not restart" in document["error"]
