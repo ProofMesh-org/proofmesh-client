@@ -128,6 +128,7 @@ def test_local_db_mode_is_not_shipped():
 
 
 def test_proxy_does_not_auto_release_a_pending_submission(fake_host):
+    fake_host.tool_results["submit_proof"] = {"pending": True, "job_id": "test-job"}
     with fake_host as host:
         proc = _proxy(host.origin, "--auto-release")
         _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -163,3 +164,36 @@ def test_proxy_reads_a_private_token_file(tmp_path, fake_host):
         finally:
             proc.stdin.close()
             proc.wait(timeout=10)
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_async_verification_and_exact_submit_retry(fake_host, ok):
+    args = {"node_id": "n1", "agent_id": "a1", "proof_body": "by trivial"}
+    submit = {**args, "lease_epoch": 3, "submission_id": "test-submit"}
+    fake_host.tool_results.update(verify_draft={"pending": True, "job_id": "draft"},
+                                  submit_proof={"pending": True, "job_id": "submit"})
+
+    with fake_host as host:
+        proc = _proxy(host.origin, "--max-calls", "2", "--auto-release")
+
+        def call(name, arguments):
+            return _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                "params": {"name": name, "arguments": arguments}})
+
+        try:
+            call("claim_node", {"agent_id": "a1"})
+            call("verify_draft", args)
+            assert call("submit_proof", submit)["error"]["code"] == -32010
+            host.tool_results["get_verification_job"] = {"pending": False, "result": {"ok": ok}}
+            call("get_verification_job", {"job_id": "draft"})
+            if ok:
+                assert "result" in call("submit_proof", submit)
+                call("get_verification_job", {"job_id": "submit"})
+                assert "result" in call("submit_proof", submit)
+                assert call("submit_proof", {**submit, "submission_id": "new"})["error"]["code"] == -32010
+            else:
+                assert call("submit_proof", submit)["error"]["code"] == -32010
+        finally:
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
+        assert any(m["params"]["name"] == "save_checkpoint" for m in host.mcp_calls) == (not ok)

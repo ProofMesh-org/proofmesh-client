@@ -52,3 +52,13 @@ def test_catalog_contains_adapters(tmp_path):
     assert len(document["clients"]) >= 50
     codex = next(item for item in document["clients"] if item["id"] == "codex")
     assert codex["transport"] == "command"
+
+
+def test_zipapp_planner_watch(tmp_path, fake_host):
+    bundle.build(tmp_path)
+    with fake_host as host:
+        result = subprocess.run([sys.executable, "-I", str(tmp_path / "client.pyz"), "planner-watch",
+                                 "--url", host.origin, "--task-id", "demo", "--once"],
+                                capture_output=True, text=True, check=True, timeout=10)
+        assert json.loads(result.stdout) == {"needs_replan_nodes": [], "pending_replan_proposals": []}
+        assert host.requests == [("GET", "/api/tasks/demo", None)]

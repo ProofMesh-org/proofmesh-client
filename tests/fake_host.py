@@ -24,6 +24,8 @@ class FakeHost:
         self.bundle = Path(bundle) if bundle is not None else None
         self.manifest_available = True
         self.mode = "ok"
+        self.tool_results = {}
+        self.get_results = {}
         self.requests = []
         self.mcp_calls = []
         self._server = None
@@ -60,6 +62,8 @@ class FakeHost:
                 path = urlsplit(self.path).path
                 with owner._lock:
                     owner.requests.append(("GET", path, None))
+                if self.path in owner.get_results:
+                    return self._send(*owner.get_results[self.path])
                 if path == "/api/health":
                     if not self._authorized():
                         return self._send(401, {"error": "credential required"})
@@ -90,6 +94,7 @@ class FakeHost:
                 if path == "/api/tasks/demo":
                     return self._send(200, {"task_id": "demo", "module_name": "Demo", "status": "ACTIVE",
                                             "backend": "mock", "merge_error": None, "paused_count": 0,
+                                            "pending_proposals": [],
                                             "nodes": [{"node_id": "n1", "status": "OPEN", "claimed_by": None,
                                                        "lease_expires_at": 0, "depends_on": []}]})
                 if path == "/api/cluster/live":
@@ -187,7 +192,10 @@ class FakeHost:
                 elif method == "tools/call":
                     params = message.get("params") or {}
                     name = params.get("name")
-                    if name == "claim_node":
+                    if name in owner.tool_results:
+                        reply = {"jsonrpc": "2.0", "id": message.get("id"), "result": {
+                            "content": [{"type": "text", "text": json.dumps(owner.tool_results[name])}]}}
+                    elif name == "claim_node":
                         payload = {"node_id": "n1", "lease_epoch": 3, "dispatched": True,
                                    "agent_id": (params.get("arguments") or {}).get("agent_id")}
                         reply = {"jsonrpc": "2.0", "id": message.get("id"),

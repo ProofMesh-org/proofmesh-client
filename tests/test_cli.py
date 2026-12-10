@@ -195,3 +195,60 @@ def test_hash_upgrade_restart_failure_is_not_success(capsys, fake_host, tmp_path
     assert document["ok"] is False
     assert document["restart_required"] is True
     assert "did not restart" in document["error"]
+
+
+def test_ready_catalogue_and_live_fallback(fake_host, capsys, monkeypatch):
+    monkeypatch.delenv("PROOFMESH_TOKEN", raising=False)
+    fake_host.get_results["/api/tasks?ready_only=true"] = (200, [])
+    fake_host.get_results["/api/cluster/live?public=0"] = (200, {"public": False})
+    with fake_host as host:
+        assert _run(capsys, ["status", "--ready-only", "--url", host.origin])[1].out.strip() == "No tasks"
+        status, output = _run(capsys, ["status", "demo", "--ready-only", "--url", host.origin])
+        assert status == 1 and "omit task_id" in output.err
+        argv = ["live", "--json", "--url", host.origin]
+        assert json.loads(_run(capsys, argv)[1].out) == {"public": False}
+        host.get_results["/api/cluster/live?public=0"] = (401, {"error": "credential required"})
+        assert "online" in json.loads(_run(capsys, argv)[1].out)
+
+
+def test_watch_changes_and_event_command(fake_host, capsys, monkeypatch):
+    overview = {"nodes": [{"node_id": "n", "status": "NEEDS_REPLAN", "version": 1}],
+                "pending_proposals": [{"task_id": "demo", "target_node_id": "n", "proposal_id": "p"}]}
+    fake_host.get_results["/api/tasks/demo"] = (200, overview)
+    events = []
+
+    def record(command, *, env, check):
+        assert command == ["notify", "--demo"]
+        events.append(json.loads(env["PROOFMESH_WATCH_EVENT_JSON"]))
+
+    polls = iter(range(3))
+
+    def tick(_):
+        poll = next(polls)
+        if poll == 1:
+            overview["nodes"][0]["version"] = 2
+        if poll == 2:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.time, "sleep", tick)
+    monkeypatch.setattr(cli.subprocess, "run", record)
+    with fake_host as host:
+        status, output = _run(capsys, ["planner-watch", "--changes-only", "--url", host.origin,
+                                       "--on-event-cmd", "notify --demo"])
+    assert status == 0 and events == [json.loads(line) for line in output.out.splitlines()]
+    assert [e["needs_replan_nodes"][0]["version"] for e in events] == [1, 2]
+    assert [e["pending_replan_proposals"] for e in events] == [overview["pending_proposals"], []]
+
+
+def test_member_command_spellings(fake_host, capsys):
+    fake_host.get_results.update({"/api/tasks/demo/notes": (200, {"notes": []}),
+                                  "/api/tasks/demo/proposals": (200, {"proposals": []})})
+    with fake_host as host:
+        for group in ("notes", "proposals"):
+            args = ["--task-id", "demo", "--url", host.origin, "--json"]
+            for command in ([group, "list"], [group + "-list"]):
+                status, output = _run(capsys, command + args)
+                assert status == 0 and json.loads(output.out) == {group: []}
+        for task in (["demo"], ["--task-id", "demo"]):
+            status, output = _run(capsys, ["credits", *task, "--url", host.origin])
+            assert status == 0 and output.out.strip() == "credits-md"

@@ -10,6 +10,8 @@ import base64
 import json
 import math
 import os
+import shlex
+import subprocess
 import sys
 import tempfile
 import time
@@ -69,13 +71,23 @@ def _needs_url(args):
 
 def status(args):
     _needs_url(args)
-    data = request_json(args, "/api/tasks" + ("/" + quote(args.task_id, safe="") if args.task_id else ""))
+    if args.task_id is not None and args.ready_only:
+        raise ValueError("--ready-only applies only to the task catalogue; omit task_id")
+    path = "/api/tasks"
+    if args.task_id is not None:
+        path += "/" + quote(args.task_id, safe="")
+    elif args.ready_only:
+        path += "?ready_only=true"
+    data = request_json(args, path)
     if args.task_id is None:
         if args.json:
             print_json(data)
             return 0
         for task in data:
             fields = [task["task_id"], task["module_name"], task["status"], task["backend"]]
+            if "priority" in task:
+                fields.extend([f"owner={task['owner_planner'] or '—'}", f"priority={task['priority']}",
+                               f"open={task['open_nodes']}", f"leased={task['leased_nodes']}"])
             if "paused_count" in task:
                 fields.append(f"paused_count={task['paused_count']}")
             print(*fields, sep="  ")
@@ -116,9 +128,69 @@ def status(args):
     return 0
 
 
+def planner_watch(args):
+    _needs_url(args)
+    if not math.isfinite(args.interval) or args.interval <= 0:
+        raise ValueError("interval must be positive")
+    command = args.on_event_cmd
+    if command:
+        command = shlex.split(command, posix=(os.name != "nt"))
+    previous = set()
+    while True:
+        current = set()
+        event = {"needs_replan_nodes": [], "pending_replan_proposals": []}
+        tasks = request_json(args, "/api/tasks") if not args.task_id else [{"task_id": args.task_id}]
+        for task in tasks:
+            if not task.get("needs_replan_nodes", 1) and not task.get("pending_replan_proposals", 1):
+                continue
+            overview = request_json(args, "/api/tasks/" + quote(task["task_id"], safe=""))
+            for node in overview["nodes"]:
+                if node["status"] != "NEEDS_REPLAN":
+                    continue
+                notice = dict(task_id=task["task_id"], node_id=node["node_id"])
+                if args.changes_only:
+                    notice["version"] = node["version"]
+                    key = (task["task_id"], node["node_id"], node["version"])
+                    current.add(key)
+                    if key in previous:
+                        continue
+                event["needs_replan_nodes"].append(notice)
+            for proposal in overview["pending_proposals"]:
+                key = (task["task_id"], proposal["proposal_id"])
+                if args.changes_only:
+                    current.add(key)
+                    if key in previous:
+                        continue
+                event["pending_replan_proposals"].append(
+                    {k: proposal[k] for k in ("task_id", "target_node_id", "proposal_id")})
+        previous = current
+        has_events = any(event.values())
+        if has_events or args.once:
+            print(json.dumps(event, ensure_ascii=False), flush=True)
+        if command and has_events:
+            env = {**os.environ, "PROOFMESH_WATCH_EVENT_JSON": json.dumps(event, ensure_ascii=False)}
+            subprocess.run(command, env=env, check=False)
+        if args.once:
+            return 0
+        try:
+            time.sleep(args.interval)
+        except KeyboardInterrupt:
+            return 0
+
+
 def live(args):
     _needs_url(args)
-    data = request_json(args, "/api/cluster/live")
+    path = "/api/cluster/live"
+    if args.token:
+        data = request_json(args, path)
+    else:
+        try:
+            data = request_json(args, path + "?public=0")
+        except HTTPError as exc:
+            if exc.code != 401:
+                raise
+            exc.close()
+            data = request_json(args, path)
     if args.json:
         print_json(data)
         return 0
@@ -288,7 +360,14 @@ def leaderboard(args):
 def verifiers(args):
     _needs_url(args)
     data = request_json(args, "/api/verifiers")
-    print_json(data)
+    if not args.text:
+        print_json(data)
+        return 0
+    print(f"Verifier pool ({data['verifier_mode']}, {data['backend']}), online: {data['online_workers']}")
+    print("  ".join(f"{name}={count}" for name, count in data["jobs"].items()))
+    for w in data["workers"]:
+        print(w["worker_id"], w["status"], w["backend"], f"{w['active_jobs']}/{w['max_concurrency']} slots",
+              "trusted" if w["trusted"] else "draft-only", f"completed={w['jobs_completed']}", f"failed={w['jobs_failed']}", sep="  ")
     return 0
 
 
@@ -311,9 +390,30 @@ def metacognition(args):
     _needs_url(args)
     path = "/api/tasks/" + quote(args.task_id, safe="") + "/metacognition"
     path += "?" + urlencode({"detail": args.detail})
-    data = request_json(args, path)
-    print_json(data)
-    return int(data.get("enabled") is False)
+    report = request_json(args, path)
+    if not args.text:
+        print_json(report)
+        return int(report.get("enabled") is False)
+    if report.get("enabled") is False or not report.get("available", True):
+        print(report.get("error") or "Metacognition unavailable", file=sys.stderr)
+        return 0
+    summary = report["summary"]
+    print(f"Metacognition {report['task_id']}: {summary['active']} active · {summary['open']} open · "
+          f"{summary['leased']} leased · {summary['closed']} closed · [meta] {summary['meta_coverage']:.0%} · "
+          f"pending {summary['pending_proposals']} · {summary['highest_severity']}")
+    for signal in report["global_signals"]:
+        print(f"  {signal['severity'].upper():5} {signal['code']}: {signal['detail']}")
+    for node in report["nodes"]:
+        for signal in node["signals"]:
+            print(f"  {signal['severity'].upper():5} {node['node_id']}: {signal['code']}: {signal['detail']}")
+    if report["recommended_actions"]:
+        print("Next actions:")
+        for action in report["recommended_actions"]:
+            nodes = " [" + ", ".join(action["nodes"]) + "]" if action["nodes"] else ""
+            print(f"  - {action['action']}{nodes}")
+    else:
+        print("No metacognitive signals")
+    return 0
 
 
 def reflect(args):
@@ -324,7 +424,40 @@ def reflect(args):
     if args.has_human_lead is not None:
         parameters["has_human_lead"] = "true" if args.has_human_lead else "false"
     path = "/api/tasks/" + quote(args.task_id, safe="") + "/reflect?" + urlencode(parameters)
-    print_json(request_json(args, path))
+    report = request_json(args, path)
+    if not args.text:
+        print_json(report)
+        return 0
+    if not report.get("available", True):
+        print(report.get("error") or "Reflector unavailable", file=sys.stderr)
+        return 0
+    feas = report["feasibility"]
+    target = f"{report['task_id']}/{report['node_id']}" if report.get("node_id") else report["task_id"]
+    dec = report.get("route_decision") or {}
+    rlevel = report.get("risk_level", "low")
+    auth = dec.get("decision_authority", "unknown")
+    sw = dec.get("switch_scope", "none")
+    print(f"Reflect {target}: feasibility={feas['level']} ({feas['score']}/100, confidence={feas['confidence']}) "
+          f"· risk={rlevel} · switch={sw} ({auth}) · action={report['recommended_action']}")
+    pre = report.get("pre_assessment")
+    if pre and pre.get("summary"):
+        print(f"  Pre-assessment [{pre.get('readiness')}]: {pre['summary']}")
+    pf = report.get("prover_feedback")
+    if pf and pf.get("observation_summary"):
+        print(f"  Prover feedback: {pf['observation_summary']}")
+    for risk in report["risks"]:
+        print(f"  {risk['severity'].upper():5} [{risk['category']}] {risk['node_id']} {risk['code']}: {risk['claim']}")
+        print(f"        check: {risk['minimal_check']}")
+    if report.get("hotspots"):
+        print("Hotspots:")
+        for spot in report["hotspots"]:
+            print(f"  - {spot['node_id']} (v{spot['version']}, {spot['status']}): "
+                  f"{spot['feasibility_level']} ({spot['feasibility_score']}/100) -> {spot['recommended_action']}")
+    if report["recommendations"]:
+        print("Recommendations:")
+        for rec in report["recommendations"]:
+            preserve = f" [preserve: {', '.join(rec['preserve_verified_nodes'])}]" if rec.get("preserve_verified_nodes") else ""
+            print(f"  - [{rec['priority']}] {rec['action']}: {rec['rationale']}{preserve}")
     return 0
 
 
@@ -523,6 +656,12 @@ def provide_command(args):
     return provider.provide(args)
 
 
+def task_argument(parser):
+    task = parser.add_mutually_exclusive_group(required=True)
+    task.add_argument("task_id", nargs="?", default=argparse.SUPPRESS)
+    task.add_argument("--task-id", dest="task_id")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="proofmesh-client", description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
@@ -605,7 +744,19 @@ def build_parser():
     p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
     p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
     p.add_argument("--json", action="store_true")
+    p.add_argument("--ready-only", action="store_true")
     p.set_defaults(run=status)
+
+    p = commands.add_parser("planner-watch", help="watch for blocked nodes and pending replan proposals")
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--task-id")
+    p.add_argument("--interval", type=float, default=15)
+    p.add_argument("--once", action="store_true")
+    p.add_argument("--changes-only", action="store_true")
+    p.add_argument("--on-event-cmd", help="pass event JSON to this executable via PROOFMESH_WATCH_EVENT_JSON")
+    p.add_argument("--json", action="store_true", help="emit JSON (default)")
+    p.set_defaults(run=planner_watch)
 
     p = commands.add_parser("live", help="read the public cluster snapshot")
     p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
@@ -652,7 +803,7 @@ def build_parser():
     p.set_defaults(run=search_toolkit)
 
     p = commands.add_parser("credits", help="read a task's contribution markdown")
-    p.add_argument("--task-id", required=True)
+    task_argument(p)
     p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
     p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
     p.add_argument("--json", action="store_true")
@@ -667,26 +818,30 @@ def build_parser():
     p = commands.add_parser("verifiers", help="read the Host verifier pool")
     p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
     p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
-    p.add_argument("--json", action="store_true")
+    output = p.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="emit JSON (default)")
+    output.add_argument("--text", action="store_true", help="print the human-readable report")
     p.set_defaults(run=verifiers)
 
     p = commands.add_parser("export-merged", help="download a task's merged Lean source")
-    p.add_argument("--task-id", required=True)
+    task_argument(p)
     p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
     p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
     p.add_argument("--out", type=Path)
     p.set_defaults(run=export_merged)
 
     p = commands.add_parser("metacognition", help="read the planner metacognition report")
-    p.add_argument("--task-id", required=True)
+    task_argument(p)
     p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
     p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
     p.add_argument("--detail", choices=("summary", "full"), default="full")
-    p.add_argument("--json", action="store_true")
+    output = p.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="emit JSON (default)")
+    output.add_argument("--text", action="store_true", help="print the human-readable report")
     p.set_defaults(run=metacognition)
 
     p = commands.add_parser("reflect", help="read a task route reflection")
-    p.add_argument("--task-id", required=True)
+    task_argument(p)
     p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
     p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
     p.add_argument("--node-id")
@@ -694,15 +849,19 @@ def build_parser():
     lead = p.add_mutually_exclusive_group()
     lead.add_argument("--human-lead", dest="has_human_lead", action="store_true", default=None)
     lead.add_argument("--autonomous", dest="has_human_lead", action="store_false")
+    output = p.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="emit JSON (default)")
+    output.add_argument("--text", action="store_true", help="print the human-readable report")
     p.set_defaults(run=reflect)
 
     p = commands.add_parser("red-team", help="read a deterministic proof-tree audit")
-    p.add_argument("--task-id", required=True)
+    task_argument(p)
     p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
     p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=red_team)
 
+    notes_actions = commands.add_parser("notes").add_subparsers(required=True)
     for action in ("list", "post"):
         p = commands.add_parser(f"notes-{action}", help=f"{action} task notes")
         p.add_argument("--task-id", required=True)
@@ -716,13 +875,16 @@ def build_parser():
             p.add_argument("--content", required=True)
         p.add_argument("--json", action="store_true")
         p.set_defaults(run=notes, action=action)
+        notes_actions.add_parser(action, parents=[p], add_help=False)
 
+    proposals_actions = commands.add_parser("proposals").add_subparsers(required=True)
     for action in ("list", "approve", "reject"):
         p = commands.add_parser(f"proposals-{action}", help=f"{action} replan proposals")
         p.add_argument("--task-id", required=True)
         p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
         p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
         p.add_argument("--status")
+        p.add_argument("--json", action="store_true")
         if action == "list":
             p.set_defaults(run=proposals, action=action)
         else:
@@ -732,6 +894,7 @@ def build_parser():
             p.add_argument("--small-case", default="")
             p.add_argument("--counterexample", default="")
             p.set_defaults(run=proposals, action=action)
+        proposals_actions.add_parser(action, parents=[p], add_help=False)
     return parser
 
 
