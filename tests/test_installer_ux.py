@@ -1,0 +1,346 @@
+"""INST-17 regression cases for the interactive installer."""
+
+import hashlib
+import json
+import os
+import re
+import types
+
+import pytest
+
+from proofmesh_client import client_setup, components
+from proofmesh_client.agent_discovery import Agent
+from proofmesh_client.clients import find
+from proofmesh_client.device_login import enrollment_token
+from fake_host import SETUP_TOKEN
+
+
+@pytest.fixture
+def sandbox(tmp_path, monkeypatch):
+    """Isolate HOME, APPDATA, XDG roots and client time from the real user."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    monkeypatch.delenv("PROOFMESH_LEAN_DIR", raising=False)
+    monkeypatch.setattr(client_setup.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(client_setup, "copy_to_clipboard", lambda text: True)
+    monkeypatch.setattr(client_setup, "open_browser", lambda url: True)
+    return types.SimpleNamespace(home=home, data=tmp_path / "data", tmp_path=tmp_path)
+
+
+def _agent(tmp_path, client_id="cursor", executable=None):
+    return Agent(find(client_id), client_id, tmp_path / (client_id + ".json"), executable)
+
+
+def _release(tmp_path):
+    release = tmp_path / "worker-release"
+    release.mkdir()
+    payload = b"fake-worker"
+    (release / "worker.pyz").write_bytes(payload)
+    manifest = {"schema": 1, "worker_version": "1.0.0", "artifact": "worker.pyz",
+                "argv": ["{python}", "-I", "{artifact}", "--url", "{host}",
+                         "--token-file", "{token_file}"],
+                "files": {"worker.pyz": {"sha256": hashlib.sha256(payload).hexdigest()}}}
+    (release / "worker-bundle.json").write_text(json.dumps(manifest))
+    return release
+
+
+def _docker_environment():
+    return {"docker": "/usr/bin/docker", "compose": True, "lake": None, "lean": None,
+            "bwrap": None}
+
+
+def _patch_install_writes(monkeypatch, capsys=None):
+    monkeypatch.setattr(client_setup, "install_runtime", lambda directory: None)
+    monkeypatch.setattr(client_setup, "register", lambda directory, config: "proofmesh-test")
+    monkeypatch.setattr(client_setup, "protect", lambda token: token)
+    monkeypatch.setattr(client_setup, "unprotect", lambda token: token)
+
+
+# INST-17 #1: --role verifier must never probe or write Agent configuration.
+def test_verifier_role_makes_zero_agent_calls(sandbox, fake_host, monkeypatch):
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("Verifier 分支调用了 Agent 探测或写入函数")
+
+    monkeypatch.setattr(client_setup.agent_discovery, "discover", forbidden)
+    for name in ("availability", "journal_dir", "journal_entries", "legacy_uninstall",
+                 "merge_registration", "rollback"):
+        monkeypatch.setattr(client_setup.agent_config, name, forbidden)
+    monkeypatch.setattr(client_setup, "probe_verifier_environment", _docker_environment)
+    from proofmesh_client import worker as worker_component
+    monkeypatch.setattr(worker_component, "register_user_unit", lambda *args, **kwargs: True)
+
+    release = _release(sandbox.tmp_path)
+    host = fake_host
+    host.roles = ["draft_verifier"]
+    with host:
+        status = client_setup.main(["install", host.origin, "--yes", "--role", "verifier",
+                                    "--worker-release", str(release), "--worker-name", "gpu-1"])
+    assert status == 0
+    assert calls == []
+    rows = components.load()["workers"]
+    assert any(row["name"] == "gpu-1" and row["role"] == "draft_verifier" for row in rows)
+    assert list(client_setup.profile_root().glob("*/profile.json")) == []
+
+
+# INST-17 #2: default installer output stays free of paths and protocol noise.
+def test_default_output_has_no_paths_or_protocol_noise(sandbox, fake_host, monkeypatch, capsys):
+    monkeypatch.setattr(client_setup.agent_discovery, "discover",
+                        lambda: [_agent(sandbox.tmp_path)])
+    _patch_install_writes(monkeypatch)
+    with fake_host as host:
+        status = client_setup.main(["install", host.origin, "--yes", "--role",
+                                    "interactive-prover"])
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert status == 0, output
+    for pattern in (r"[A-Za-z]:\\", r"/home/", r"/Users/", r"GET /api/"):
+        assert not re.search(pattern, output), output
+    assert "通过：" not in output
+    assert "Traceback" not in output
+
+
+# INST-17 #3: an empty role menu cancels with a non-zero code and no config.
+def test_empty_role_menu_exits_nonzero_without_writing(sandbox, fake_host, monkeypatch, capsys):
+    monkeypatch.setattr(client_setup, "_stdin_interactive", lambda: True)
+    monkeypatch.setattr(client_setup, "_readline", lambda prompt: "")
+
+    with fake_host as host:
+        status = client_setup.main(["install", host.origin])
+    captured = capsys.readouterr()
+    assert status != 0
+    assert "没有选择任何角色" in captured.err + captured.out
+    assert list(client_setup.profile_root().glob("*/profile.json")) == []
+    assert components.load()["clients"] == []
+
+
+# INST-17 #4: three invalid Lean directories print three ways out and stop asking.
+def test_three_invalid_lean_directories_stop_after_three_prompts(tmp_path, monkeypatch, capsys):
+    answers = iter(["bad-one", "bad-two", "bad-three"])
+    prompts = []
+
+    def readline(prompt):
+        prompts.append(prompt)
+        return next(answers)
+
+    monkeypatch.setattr(client_setup, "_readline", readline)
+    result = client_setup.ask_lean_directory(automatic=False)
+    output = capsys.readouterr().out
+    assert result is None
+    assert len(prompts) == 3
+    assert "已停止询问" in output
+    assert "Docker" in output
+    assert "Lean 安装步骤" in output and "elan" in output
+    assert "跳过" in output
+
+
+def test_verifier_step_is_skipped_after_three_lean_failures(monkeypatch, capsys):
+    answers = iter(["bad-one", "bad-two", "bad-three"])
+    monkeypatch.setattr(client_setup, "_readline", lambda prompt: next(answers))
+    direct_only = {"docker": None, "compose": False, "lake": "/usr/bin/lake",
+                   "lean": "/usr/bin/lean", "bwrap": "/usr/bin/bwrap"}
+    monkeypatch.setattr(client_setup, "probe_verifier_environment", lambda: direct_only)
+    result = client_setup.prepare_verifier(
+        automatic=False, grants=["draft_verifier"], mode_preference=None, lean_dir=None,
+        release="/tmp/release", name="verifier", role="draft_verifier", token_file=None)
+    output = capsys.readouterr().out
+    assert result is None
+    assert "已停止询问" in output
+    assert "跳过 Verifier" in output
+
+
+def test_verifier_skip_keeps_other_selected_roles(sandbox, fake_host, monkeypatch):
+    client_setup.agent_discovery.discover = lambda: [_agent(sandbox.tmp_path)]
+    _patch_install_writes(monkeypatch)
+    monkeypatch.setattr(client_setup, "_stdin_interactive", lambda: True)
+    monkeypatch.setattr(client_setup, "probe_verifier_environment",
+                        lambda: {"docker": None, "compose": False, "lake": "/usr/bin/lake",
+                                 "lean": "/usr/bin/lean", "bwrap": "/usr/bin/bwrap"})
+    monkeypatch.setattr(client_setup, "ask_lean_directory", lambda *, automatic: None)
+    answers = iter(["", "2,4", "", "1", "y"])
+    monkeypatch.setattr(client_setup, "_readline", lambda prompt: next(answers))
+    host = fake_host
+    host.roles = ["planner", "draft_verifier"]
+    with host:
+        status = client_setup.main(["install", host.origin])
+    assert status == 0
+    root = client_setup.profile_root()
+    profiles = [json.loads(path.read_text(encoding="utf-8"))
+                for path in root.glob("*/profile.json")]
+    assert [profile["role"] for profile in profiles] == ["planner"]
+    assert components.load()["workers"] == []
+
+
+# INST-17 #5: --yes never reads stdin, on every branch that can be selected.
+def test_yes_never_reads_stdin(sandbox, fake_host, monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("--yes 模式读取了 stdin")
+
+    monkeypatch.setattr("builtins.input", forbidden)
+    monkeypatch.setattr(client_setup, "_readline", forbidden)
+    monkeypatch.setattr(client_setup, "_password", forbidden)
+    _patch_install_writes(monkeypatch)
+    # The background Prover path asks systemd for its user environment; keep
+    # that probe offline and deterministic.
+    monkeypatch.setattr(client_setup.subprocess, "run",
+                        lambda *args, **kwargs: types.SimpleNamespace(returncode=0,
+                                                                      stdout="", stderr=""))
+    monkeypatch.setattr(client_setup, "probe_verifier_environment", _docker_environment)
+    from proofmesh_client import worker as worker_component
+    monkeypatch.setattr(worker_component, "register_user_unit", lambda *args, **kwargs: True)
+
+    planner_agent = _agent(sandbox.tmp_path, "cursor")
+    prover_agent = _agent(sandbox.tmp_path / "prover", "codex",
+                          "/usr/bin/codex.exe" if os.name == "nt" else "/usr/bin/codex")
+    (sandbox.tmp_path / "prover").mkdir()
+    release = _release(sandbox.tmp_path)
+    host = fake_host
+    with host:
+        host.roles = ["planner", "prover"]
+        monkeypatch.setattr(client_setup.agent_discovery, "discover", lambda: [planner_agent])
+        planner = client_setup.main(["install", host.origin, "--yes", "--role", "planner"])
+        interactive = client_setup.main(["install", host.origin, "--yes", "--role",
+                                         "interactive-prover"])
+        monkeypatch.setattr(client_setup.agent_discovery, "discover", lambda: [prover_agent])
+        prover = client_setup.main(["install", host.origin, "--yes", "--role", "prover",
+                                    "--model", "gpt-5.4", "--slots", "2"])
+        preview = client_setup.main(["install", host.origin, "--yes"])
+        host.roles = ["draft_verifier"]
+        verifier = client_setup.main(["install", host.origin, "--yes", "--role", "verifier"])
+        verifier_ok = client_setup.main(["install", host.origin, "--yes", "--role", "verifier",
+                                         "--worker-release", str(release),
+                                         "--worker-name", "gpu-9"])
+        verifier_default_name = client_setup.main(
+            ["install", host.origin, "--yes", "--role", "verifier",
+             "--worker-release", str(release)])
+    assert planner == 0
+    assert interactive == 0
+    assert prover == 0
+    assert preview == 2
+    assert verifier == 1  # missing --worker-release is an error, not a prompt
+    assert verifier_ok == 0
+    assert verifier_default_name == 0
+
+
+# INST-17 #6: --uninstall removes MCP entries and services, keeps the token,
+# and is safe to repeat.
+def test_uninstall_removes_mcp_and_service_keeps_token_and_is_idempotent(
+        sandbox, fake_host, monkeypatch, capsys):
+    from proofmesh_client import service
+    from proofmesh_client.agent_config import journal_dir, merge_registration
+
+    host = fake_host
+    home = sandbox.home
+    target = home / ".codex" / "config.toml"
+    target.parent.mkdir(parents=True)
+    agent = Agent(find("codex"), "codex", target)
+    unit_file = None
+    removed_tasks = []
+    with host:
+        root = client_setup.profile_root() / "agent-backups"
+        journal = journal_dir(root, host.origin)
+        merge_registration(agent, "proofmesh-test", ["python", "client.pyz"], journal)
+
+        directory = client_setup.profile_dir(host.origin, "m1", "prover")
+        directory.mkdir(parents=True)
+        token = enrollment_token(SETUP_TOKEN, "prover", "laptop")
+        (directory / "profile.json").write_text(json.dumps({
+            "host": host.origin, "role": "prover", "name": "laptop", "store": "file",
+            "credential": token, "client": "codex", "model": "gpt-5.4", "slots": 1,
+            "path": os.environ["PATH"],
+        }), encoding="utf-8")
+        service_unit = client_setup.service_name(directory) + (
+            "" if os.name == "nt" else ".service")
+        components.record_client(host.origin, "prover", directory, "2.15.0", service_unit)
+        if os.name != "nt":
+            unit_file = service.unit_dir() / (client_setup.service_name(directory) + ".service")
+            unit_file.parent.mkdir(parents=True, exist_ok=True)
+            unit_file.write_text("[Unit]\n", encoding="utf-8")
+            monkeypatch.setattr(service.subprocess, "run",
+                                lambda *args, **kwargs: types.SimpleNamespace(
+                                    returncode=0, stdout="", stderr=""))
+        else:
+            monkeypatch.setattr(client_setup, "powershell",
+                                lambda script, **kwargs: removed_tasks.append(
+                                    kwargs.get("env", {}).get("PM_TASK")) or "")
+        monkeypatch.setattr(client_setup.agent_discovery, "discover", lambda: [agent])
+
+        first = client_setup.main(["install", host.origin, "--uninstall"])
+        second = client_setup.main(["install", host.origin, "--uninstall"])
+    assert first == 0
+    assert second == 0
+    if target.exists():
+        assert "proofmesh-test" not in target.read_text(encoding="utf-8")
+    saved = json.loads((directory / "profile.json").read_text(encoding="utf-8"))
+    assert saved["credential"] == token
+    if unit_file is not None:
+        assert not unit_file.exists()
+    else:
+        assert service_unit in removed_tasks
+    assert all(item["host"] != host.origin for item in components.load()["clients"])
+    assert "设备凭据已保留" in capsys.readouterr().out
+
+
+def test_install_connects_and_authorizes_before_probing_agents(
+        sandbox, fake_host, monkeypatch):
+    order = []
+
+    def check_host(host):
+        order.append("connect")
+
+    def device_login(host, *, interactive=None):
+        order.append("authorize")
+        from proofmesh_client.provider import Connection
+        return Connection(host, SETUP_TOKEN)
+
+    def discover():
+        order.append("agents")
+        return [_agent(sandbox.tmp_path)]
+
+    monkeypatch.setattr(client_setup, "check_host", check_host)
+    monkeypatch.setattr(client_setup, "device_login", device_login)
+    monkeypatch.setattr(client_setup.agent_discovery, "discover", discover)
+    _patch_install_writes(monkeypatch)
+    with fake_host as host:
+        status = client_setup.main(["install", host.origin, "--yes", "--role", "planner"])
+    assert status == 0
+    assert order == ["connect", "authorize", "agents"]
+
+
+def test_select_supports_help_then_quit(capsys, monkeypatch):
+    answers = iter(["?", "q"])
+    monkeypatch.setattr(client_setup, "_readline", lambda prompt: next(answers))
+    with pytest.raises(client_setup.Cancelled):
+        client_setup.select("角色", [("planner", "Planner")], help_text="本步帮助文本")
+    assert "本步帮助文本" in capsys.readouterr().out
+
+
+def test_prompt_question_mark_reprints_help_for_plain_input(monkeypatch, capsys):
+    answers = iter(["?", "value"])
+    prompts = []
+
+    def readline(prompt):
+        prompts.append(prompt)
+        return next(answers)
+
+    monkeypatch.setattr(client_setup, "_readline", readline)
+    assert client_setup._prompt("模型 ID：", help_text="帮助内容") == "value"
+    assert len(prompts) == 2
+    assert "帮助内容" in capsys.readouterr().out
+
+
+def test_slots_prompt_accepts_default_and_rejects_out_of_range(monkeypatch, capsys):
+    answers = iter(["99", "?", ""])
+    monkeypatch.setattr(client_setup, "_readline", lambda prompt: next(answers))
+    assert client_setup._ask_slots(1) == 1
+    output = capsys.readouterr().out
+    assert "1–32" in output
+    assert "并发数决定" in output

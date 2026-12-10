@@ -9,7 +9,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 from proofmesh_client.device_login import enrollment_token
 
@@ -29,6 +29,7 @@ class FakeHost:
         self.get_results = {}
         self.requests = []
         self.mcp_calls = []
+        self.issued = {}
         self._server = None
         self._thread = None
         self._lock = threading.Lock()
@@ -68,8 +69,10 @@ class FakeHost:
                 if path == "/api/health":
                     if not self._authorized():
                         return self._send(401, {"error": "credential required"})
+                    bearer = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                    role = owner.issued.get(bearer, "prover")
                     return self._send(200, {"ok": True, "version": "2.15.0", "backend": "mock",
-                                            "verifier_mode": "remote", "role": "prover",
+                                            "verifier_mode": "remote", "role": role,
                                             "roles": ["planner", "prover"], "member_id": "m1"})
                 if path == "/client-bundle.json" and owner.bundle and owner.manifest_available:
                     return self._send(200, (owner.bundle / "client-bundle.json").read_bytes())
@@ -155,6 +158,8 @@ class FakeHost:
                     issued = {item["role"]: {"role": item["role"], "token":
                                              enrollment_token(SETUP_TOKEN, item["role"], item["name"])}
                               for item in devices}
+                    with owner._lock:
+                        owner.issued.update({item["token"]: item["role"] for item in issued.values()})
                     if isinstance(body, dict) and "devices" not in body:
                         return self._send(201, issued[body["role"]])
                     return self._send(201, issued)
