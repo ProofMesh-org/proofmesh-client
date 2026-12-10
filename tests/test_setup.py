@@ -65,7 +65,7 @@ def test_profile_directory_is_stable_and_role_scoped(tmp_path, monkeypatch):
     assert first != other
 
 
-def test_full_install_registers_and_activates_a_profile(tmp_path, fake_host, monkeypatch):
+def test_full_install_registers_and_activates_a_profile(tmp_path, fake_host, monkeypatch, capsys):
     from proofmesh_client.agent_discovery import Agent
     from proofmesh_client.clients import find
 
@@ -90,9 +90,21 @@ def test_full_install_registers_and_activates_a_profile(tmp_path, fake_host, mon
     assert saved["role"] == "prover"
     assert saved["interactive"] is True
     assert saved["credential"] == enrollment_token(SETUP_TOKEN, saved["role"], saved["name"])
+    notice = capsys.readouterr().out
+    assert str(profiles[0].parent / "client.pyz") in notice
+    assert "重新运行安装脚本" in notice
     from proofmesh_client import components
     rows = components.describe()
     assert any(row["type"] == "client" and row["host"] == host.origin for row in rows)
+
+
+def test_missing_profile_explains_how_to_repair_mcp_registration(tmp_path, capsys, monkeypatch):
+    directory = tmp_path / "moved-profile"
+    monkeypatch.setattr("sys.argv", ["client.pyz", "mcp", str(directory)])
+    assert client_setup.main() == 1
+    error = capsys.readouterr().err
+    assert str(directory / "profile.json") in error
+    assert "重新运行安装脚本" in error
 
 
 def test_install_with_verifier_requires_worker_arguments(capsys, monkeypatch):
