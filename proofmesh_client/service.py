@@ -21,10 +21,19 @@ def systemd_quote(value):
 
 
 def systemd_path(value):
-    """Quote a single systemd path value such as WorkingDirectory=."""
-    if not value.isprintable():
+    """Format one systemd path value such as WorkingDirectory=.
+
+    WorkingDirectory= takes a single path and systemd does not strip quotes
+    there (systemd.exec(5)); quoting would make the first byte a quote instead
+    of ``/`` and the path would no longer be absolute. Only the specifier
+    escape applies, because the value is specifier-expanded (``%`` -> ``%%``).
+    """
+    text = os.fspath(value)
+    if not text.isprintable():
         raise ValueError("service path contains control characters")
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+    if not Path(text).is_absolute():
+        raise ValueError("service path must be absolute")
+    return text.replace("%", "%%")
 
 
 def unit_text(description, argv, working_directory=None):

@@ -402,7 +402,9 @@ def test_direct_verifier_unit_runs_in_selected_lean_project(how, sandbox, fake_h
         assert components.load()["workers"][0].get("project_dir") is None
     else:
         assert seen[0][1]["working_directory"] == str(project)
-        assert 'WorkingDirectory="' + str(project) + '"' in seen[0][0]
+        # WorkingDirectory= is a single unquoted path value (systemd.exec(5)).
+        assert "WorkingDirectory=" + str(project) + "\n" in seen[0][0]
+        assert 'WorkingDirectory="' not in seen[0][0]
 
 
 # Blocking: direct mode needs bwrap as well as lake; a lake-only host must not pick it.
@@ -469,3 +471,24 @@ def test_zero_at_mcp_client_menu_skips_registration_without_writes(
     assert "没有选择任何安装项" in capsys.readouterr().out
     assert _snapshot(*roots) == before
     assert components.load()["clients"] == []
+
+
+# Blocking: WorkingDirectory= takes one path and systemd does not strip quotes
+# (systemd.exec(5)); the value must be unquoted, unescaped and absolute, with
+# only the specifier escape (% -> %%) applied.
+@pytest.mark.parametrize("name, absolute", [
+    pytest.param("lean project", True, id="absolute"),
+    pytest.param("100%lean", True, id="percent-escaped"),
+    pytest.param('lean "quoted"', True, id="no-quote-escaping"),
+    pytest.param("relative/project", False, id="relative-rejected"),
+])
+def test_working_directory_is_a_single_unquoted_absolute_path(name, absolute, tmp_path):
+    project = tmp_path / name if absolute else Path(name)
+    if not absolute:
+        with pytest.raises(ValueError):
+            service.systemd_path(str(project))
+        return
+    text = str(project)
+    unit = service.unit_text("probe", ["/usr/bin/probe"], working_directory=text)
+    assert "WorkingDirectory=" + text.replace("%", "%%") + "\n" in unit
+    assert 'WorkingDirectory="' not in unit
