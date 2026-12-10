@@ -1,11 +1,13 @@
 """INST-17 regression cases for the interactive installer."""
 
+import ast
 import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import subprocess
 import tomllib
 import types
 
@@ -65,6 +67,19 @@ def _patch_install_writes(monkeypatch, capsys=None):
     monkeypatch.setattr(client_setup, "unprotect", lambda token: token)
 
 
+def _snapshot(*roots):
+    """Map every directory and file under the roots to a stable content digest."""
+    state = {}
+    for root in roots:
+        root = Path(root)
+        if not root.exists():
+            continue
+        for path in sorted(root.rglob("*")):
+            state[str(path)] = ("<dir>" if path.is_dir()
+                                else hashlib.sha256(path.read_bytes()).hexdigest())
+    return state
+
+
 # INST-17 #1: --role verifier must never probe or write Agent configuration.
 def test_verifier_role_makes_zero_agent_calls(sandbox, fake_host, monkeypatch):
     calls = []
@@ -92,6 +107,26 @@ def test_verifier_role_makes_zero_agent_calls(sandbox, fake_host, monkeypatch):
     rows = components.load()["workers"]
     assert any(row["name"] == "gpu-1" and row["role"] == "draft_verifier" for row in rows)
     assert list(client_setup.profile_root().glob("*/profile.json")) == []
+
+
+# INST-17 #1 defence in depth: the zero-Agent-call guarantee is guaranteed by
+# module-level handles, so a bare `from .agent_config import ...` or
+# `from .agent_discovery import discover` must never creep back in.  An AST
+# guard is chosen over a sys.setprofile import counter because it also inspects
+# imports on branches the covered flows never execute (errors, other roles).
+def test_client_setup_never_imports_agent_helpers_by_name():
+    source = Path(__file__).resolve().parents[1] / "proofmesh_client" / "client_setup.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    offenders = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or node.level != 1:
+            continue
+        if node.module == "agent_config":
+            offenders.append("from .agent_config import ...")
+        elif node.module == "agent_discovery":
+            offenders.extend(f"from .agent_discovery import {alias.name}"
+                             for alias in node.names if alias.name != "Agent")
+    assert offenders == [], offenders
 
 
 # INST-17 #2: default installer output stays free of paths and protocol noise.
@@ -135,24 +170,29 @@ def test_default_output_has_no_paths_or_protocol_noise(sandbox, fake_host, monke
 def test_empty_role_menu_exits_nonzero_without_writing(sandbox, fake_host, monkeypatch, capsys):
     monkeypatch.setattr(client_setup, "_stdin_interactive", lambda: True)
     monkeypatch.setattr(client_setup, "_readline", lambda prompt: "")
+    roots = (client_setup.profile_root(), Path(os.environ["XDG_CONFIG_HOME"]), sandbox.home)
+    before = _snapshot(*roots)
 
     with fake_host as host:
         status = client_setup.main(["install", host.origin])
     captured = capsys.readouterr()
     assert status != 0
     assert "没有选择任何角色" in captured.err + captured.out
+    assert _snapshot(*roots) == before
     assert list(client_setup.profile_root().glob("*/profile.json")) == []
     assert components.load()["clients"] == []
 
 
 # INST-17 #4: three invalid Lean directories print three ways out and stop asking.
 def test_three_invalid_lean_directories_stop_after_three_prompts(tmp_path, monkeypatch, capsys):
-    answers = iter(["bad-one", "bad-two", "bad-three"])
+    answers = ["bad-one", "bad-two", "bad-three", "would-be-fourth"]
     prompts = []
 
     def readline(prompt):
         prompts.append(prompt)
-        return next(answers)
+        # Always answer: an extra prompt must fail the length assertion instead
+        # of escaping the test as StopIteration.
+        return answers.pop(0) if answers else "endlessly-bad"
 
     monkeypatch.setattr(client_setup, "_readline", readline)
     result = client_setup.ask_lean_directory(automatic=False)
@@ -261,6 +301,10 @@ def test_yes_never_reads_stdin(sandbox, fake_host, monkeypatch):
     prover_agent = _agent(sandbox.tmp_path / "prover", "codex",
                           "/usr/bin/codex.exe" if os.name == "nt" else "/usr/bin/codex")
     (sandbox.tmp_path / "prover").mkdir()
+    lean = sandbox.tmp_path / "lean"
+    lean.mkdir()
+    (lean / "lean-toolchain").write_text("leanprover/lean4:v4.9.0\n", encoding="utf-8")
+    (lean / "lakefile.toml").write_text('name = "demo"\n', encoding="utf-8")
     release = _release(sandbox.tmp_path)
     host = fake_host
     with host:
@@ -281,6 +325,18 @@ def test_yes_never_reads_stdin(sandbox, fake_host, monkeypatch):
         verifier_default_name = client_setup.main(
             ["install", host.origin, "--yes", "--role", "verifier",
              "--worker-release", str(release)])
+        # --verifier-mode direct has its own probe and prompt path; keep it in
+        # the no-stdin contract as well.
+        monkeypatch.setattr(client_setup, "probe_verifier_environment",
+                            lambda: {"docker": None, "compose": False, "lake": "/usr/bin/lake",
+                                     "lean": "/usr/bin/lean", "bwrap": "/usr/bin/bwrap"})
+        verifier_direct = client_setup.main(
+            ["install", host.origin, "--yes", "--role", "verifier",
+             "--verifier-mode", "direct", "--lean-dir", str(lean),
+             "--worker-release", str(release), "--worker-name", "gpu-10"])
+        # --uninstall must not fall back to Agent discovery on the real home.
+        monkeypatch.setattr(client_setup.agent_discovery, "discover", lambda: [])
+        uninstall = client_setup.main(["install", host.origin, "--uninstall", "--yes"])
     assert planner == 0
     assert interactive == 0
     assert prover == 0
@@ -288,10 +344,30 @@ def test_yes_never_reads_stdin(sandbox, fake_host, monkeypatch):
     assert verifier == 1  # missing --worker-release is an error, not a prompt
     assert verifier_ok == 0
     assert verifier_default_name == 0
+    assert verifier_direct == 0
+    assert uninstall == 0
+
+
+# P2-6 product half: a dbus-less session must not hang the background Prover
+# probe; the child process needs a timeout.
+@pytest.mark.skipif(os.name == "nt", reason="systemd user probing is POSIX-only")
+def test_background_prover_systemd_probe_has_a_timeout(sandbox, monkeypatch):
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append(kwargs)
+        raise subprocess.TimeoutExpired(args[0], kwargs.get("timeout") or 0)
+
+    monkeypatch.setattr(client_setup.subprocess, "run", run)
+    with pytest.raises(ValueError) as excinfo:
+        client_setup.prepare_profile("https://team.example", {"member_id": "m1"}, "prover",
+                                     agents=None, providers=None, automatic=True)
+    assert "systemd" in str(excinfo.value)
+    assert calls and calls[0].get("timeout")
 
 
 # INST-17 #6: --uninstall removes MCP entries and services, keeps the token,
-# and is safe to repeat.
+# leaves unrelated MCP entries untouched, and is safe to repeat.
 def test_uninstall_removes_mcp_and_service_keeps_token_and_is_idempotent(
         sandbox, fake_host, monkeypatch, capsys):
     from proofmesh_client import service

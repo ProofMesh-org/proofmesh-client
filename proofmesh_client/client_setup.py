@@ -1141,7 +1141,7 @@ def prepare_profile(host, account, role, *, agents, providers, automatic, model=
     if role not in MCP_ROLES and os.name != "nt":
         try:
             subprocess.run(["systemctl", "--user", "show-environment"], check=True,
-                           stdout=subprocess.DEVNULL)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
         except (OSError, subprocess.SubprocessError) as exc:
             raise ValueError("后台 Prover 需要可用的 systemd 用户会话；"
                              "请先启用 systemd --user 后重试") from exc
