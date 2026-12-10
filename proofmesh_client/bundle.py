@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import json
-import os
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo

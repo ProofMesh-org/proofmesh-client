@@ -15,14 +15,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from . import components
 from .paths import data_root, worker_root
 from .service import register_user_unit, remove_user_unit, restart_user_unit, user_unit_status
-from .util import atomic_write
 from .validation import validate_host_url
 
 MANIFEST = "worker-bundle.json"
