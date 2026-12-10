@@ -124,3 +124,74 @@ def test_upgrade_requires_hosted_artifacts(capsys, fake_host):
         status, output = _run(capsys, ["upgrade", "--url", host.origin, "--json"])
     assert status == 1
     assert "does not host client artifacts" in output.err
+
+
+def test_upgrade_restart_failure_is_not_success(capsys, fake_host, tmp_path, monkeypatch):
+    dist = tmp_path / "dist"
+    bundle.build(dist)
+    manifest = json.loads((dist / "client-bundle.json").read_text())
+    manifest["client_version"] = "9.9.9"
+    (dist / "client-bundle.json").write_text(json.dumps(manifest))
+    host = fake_host
+    host.bundle = dist
+    installed = tmp_path / "client.pyz"
+    installed.write_bytes(b"old")
+    monkeypatch.setattr(sys, "argv", [str(installed)])
+    monkeypatch.setattr(updater, "restart_service", lambda path: False)
+    with host:
+        status, output = _run(capsys, ["upgrade", "--url", host.origin, "--restart", "--json"])
+    assert status == 1
+    document = json.loads(output.out)
+    assert document["ok"] is False
+    assert document["restart_required"] is True
+    assert "did not restart" in document["error"]
+
+
+def test_worker_and_components_cli(capsys, tmp_path, monkeypatch):
+    import hashlib
+    from proofmesh_client import worker as worker_component
+
+    monkeypatch.setenv("XDG_DATA_HOME" if __import__("os").name != "nt" else "LOCALAPPDATA",
+                       str(tmp_path / "data"))
+    monkeypatch.setattr(worker_component, "register_user_unit", lambda *args: True)
+    token = tmp_path / "token"
+    token.write_text("verifier-token\n")
+    __import__("os").chmod(token, 0o600)
+    release = tmp_path / "release"
+    release.mkdir()
+    payload = b"fake-worker"
+    (release / "worker.pyz").write_bytes(payload)
+    manifest = {"schema": 1, "worker_version": "1.0.0", "artifact": "worker.pyz",
+                "argv": ["{python}", "-I", "{artifact}", "--url", "{host}", "--token-file", "{token_file}"],
+                "files": {"worker.pyz": {"sha256": hashlib.sha256(payload).hexdigest()}}}
+    (release / "worker-bundle.json").write_text(json.dumps(manifest))
+    status, output = _run(capsys, ["worker", "install", "--release", str(release),
+                                   "--host", "https://team.example", "--name", "gpu-1",
+                                   "--token-file", str(token), "--json"])
+    assert status == 0, output.err
+    status, output = _run(capsys, ["components", "--json"])
+    assert status == 0
+    rows = json.loads(output.out)["components"]
+    assert any(row["type"] == "worker" and row["name"] == "gpu-1" for row in rows)
+    status, output = _run(capsys, ["worker", "status", "--json"])
+    assert status == 0
+    assert json.loads(output.out)["workers"][0]["version"] == "1.0.0"
+
+
+def test_hash_upgrade_restart_failure_is_not_success(capsys, fake_host, tmp_path, monkeypatch):
+    dist = tmp_path / "dist"
+    bundle.build(dist)
+    host = fake_host
+    host.bundle = dist
+    host.manifest_available = False
+    installed = tmp_path / "client.pyz"
+    installed.write_bytes(b"old")
+    monkeypatch.setattr(sys, "argv", [str(installed)])
+    monkeypatch.setattr(updater, "restart_service", lambda path: False)
+    with host:
+        status, output = _run(capsys, ["upgrade", "--url", host.origin, "--restart", "--json"])
+    assert status == 1
+    document = json.loads(output.out)
+    assert document["ok"] is False
+    assert document["restart_required"] is True
+    assert "did not restart" in document["error"]

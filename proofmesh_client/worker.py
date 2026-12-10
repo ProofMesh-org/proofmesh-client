@@ -1,0 +1,219 @@
+"""Optional Verifier Worker component manager.
+
+The Worker is an Engine artifact, not part of this package. The client only
+downloads a release descriptor, verifies the artifact, writes a private token
+file and registers an independent user service.
+"""
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+from . import components
+from .paths import data_root, worker_root
+from .service import register_user_unit, remove_user_unit, restart_user_unit, user_unit_status
+from .util import atomic_write
+from .validation import validate_host_url
+
+MANIFEST = "worker-bundle.json"
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
+ROLE = re.compile(r"(?:draft_verifier|trusted_verifier)")
+SHA256 = re.compile(r"[a-f0-9]{64}")
+
+
+def _source_is_url(source):
+    parts = urlsplit(str(source))
+    return parts.scheme in ("http", "https")
+
+
+def _read(source, path):
+    if _source_is_url(source):
+        request = Request(str(source).rstrip("/") + "/" + path)
+        with urlopen(request, timeout=30) as response:
+            return response.read()
+    return (Path(source) / path).read_bytes()
+
+
+def _manifest(source):
+    try:
+        value = json.loads(_read(source, MANIFEST))
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("worker release has no valid " + MANIFEST) from exc
+    if not isinstance(value, dict) or value.get("schema") != 1:
+        raise ValueError("unsupported worker bundle manifest")
+    for key in ("worker_version", "artifact", "argv"):
+        if key not in value:
+            raise ValueError(f"worker bundle manifest has no {key}")
+    artifact = value["artifact"]
+    if not isinstance(artifact, str) or Path(artifact).name != artifact or not artifact:
+        raise ValueError("worker artifact must be a plain file name")
+    files = value.get("files")
+    if not isinstance(files, dict) or not isinstance(files.get(artifact), dict):
+        raise ValueError("worker bundle manifest has no artifact entry")
+    entry = files[artifact]
+    if not isinstance(entry.get("sha256"), str) or not SHA256.fullmatch(entry["sha256"]):
+        raise ValueError("worker artifact has an invalid SHA-256")
+    if "size" in entry and (type(entry["size"]) is not int or entry["size"] < 0):
+        raise ValueError("worker artifact has an invalid size")
+    if not isinstance(value["argv"], list) or not value["argv"] or \
+            any(not isinstance(item, str) for item in value["argv"]):
+        raise ValueError("worker bundle manifest has an invalid argv")
+    return value
+
+
+def _artifact(source, manifest):
+    name = manifest["artifact"]
+    data = _read(source, name)
+    entry = manifest["files"][name]
+    if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+        raise ValueError("worker artifact checksum mismatch")
+    if "size" in entry and len(data) != entry["size"]:
+        raise ValueError("worker artifact size mismatch")
+    return data
+
+
+def _token(path):
+    path = Path(path).expanduser()
+    try:
+        with path.open("rb") as stream:
+            if os.name != "nt" and os.fstat(stream.fileno()).st_mode & 0o077:
+                raise ValueError(f"worker token file must be private (chmod 600 {path})")
+            value = stream.read().decode("utf-8").strip()
+    except OSError as exc:
+        raise ValueError(f"cannot read worker token file: {exc}") from exc
+    if not value:
+        raise ValueError("worker token file is empty")
+    return value
+
+
+def _argv(manifest, python, artifact, host, token_file):
+    values = {"python": python, "artifact": str(artifact), "host": host,
+              "token_file": str(token_file)}
+    try:
+        return [item.format(**values) for item in manifest["argv"]]
+    except (KeyError, ValueError) as exc:
+        raise ValueError("worker bundle argv uses an unknown placeholder") from exc
+
+
+def _write_private(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".proofmesh-worker-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _record(entry):
+    components.upsert_worker(entry)
+
+
+def install(release, host, name, role, token_file, *, python=None, service=True):
+    validate_host_url(host, secure_for="verifier enrollment")
+    if not NAME.fullmatch(name or ""):
+        raise ValueError("worker name must start with a letter/digit and use letters, digits, '.', '_' or '-'")
+    if not ROLE.fullmatch(role or ""):
+        raise ValueError("worker role must be draft_verifier or trusted_verifier")
+    token = _token(token_file)
+    manifest = _manifest(release)
+    data = _artifact(release, manifest)
+    directory = worker_root(host, name)
+    directory.mkdir(parents=True, exist_ok=True)
+    artifact = directory / manifest["artifact"]
+    _write_private(artifact, data)
+    token_path = directory / "token"
+    _write_private(token_path, token.encode("utf-8"))
+    os.chmod(token_path, 0o600) if os.name != "nt" else None
+    argv = _argv(manifest, python or sys.executable, artifact, host, token_path)
+    service_name = "proofmesh-worker-" + name if service else ""
+    entry = {
+        "name": name,
+        "role": role,
+        "host": host,
+        "version": manifest["worker_version"],
+        "artifact": str(artifact),
+        "sha256": manifest["files"][manifest["artifact"]]["sha256"],
+        "token_file": str(token_path),
+        "argv": argv,
+        "python": python or sys.executable,
+        "service": service_name,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if service:
+        try:
+            registered = register_user_unit(service_name, f"ProofMesh Worker {name}", argv)
+        except (OSError, subprocess.SubprocessError):
+            registered = False
+        if not registered:
+            entry["service"] = ""
+            entry["manual"] = True
+    _record(entry)
+    return entry
+
+
+def update(release, name=None):
+    entries = [item for item in components.load()["workers"] if name is None or item.get("name") == name]
+    if not entries:
+        raise ValueError("no matching Verifier Worker is installed")
+    results = []
+    for current in entries:
+        manifest = _manifest(release)
+        artifact = _artifact(release, manifest)
+        expected = manifest["files"][manifest["artifact"]]["sha256"]
+        if current.get("sha256") == expected:
+            results.append({**current, "updated": False})
+            continue
+        directory = Path(current["artifact"]).parent
+        target = directory / manifest["artifact"]
+        _write_private(target, artifact)
+        token_path = Path(current["token_file"])
+        argv = _argv(manifest, current.get("python", sys.executable), target,
+                     current["host"], token_path)
+        updated = {**current, "version": manifest["worker_version"], "artifact": str(target),
+                   "sha256": expected, "argv": argv,
+                   "updated_at": datetime.now(timezone.utc).isoformat()}
+        _record(updated)
+        restarted = restart_user_unit(current["service"]) if current.get("service") else False
+        updated.update(updated=True, restarted=restarted)
+        if current.get("service") and not restarted:
+            updated["ok"] = False
+            updated["error"] = "worker updated but its service did not restart; restart it manually"
+        results.append(updated)
+    return results
+
+
+def remove(name):
+    document = components.load()
+    current = next((item for item in document["workers"] if item.get("name") == name), None)
+    if current is None:
+        raise ValueError("Verifier Worker is not installed: " + name)
+    if current.get("service"):
+        remove_user_unit(current["service"])
+    directory = Path(current["artifact"]).parent
+    if directory.parent == data_root() / "worker" or data_root() / "worker" in directory.parents:
+        shutil.rmtree(directory, ignore_errors=True)
+    components.remove_worker(name)
+    return current
+
+
+def status(name=None):
+    rows = [row for row in components.describe() if row.get("type") == "worker"]
+    return [row for row in rows if name is None or row.get("name") == name]
+
+
+def unit_status(entry):
+    return user_unit_status(entry["service"]) if entry.get("service") else "manual"

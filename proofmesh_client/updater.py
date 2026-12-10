@@ -254,6 +254,23 @@ def install_bundle(archive, target=None):
     return str(target)
 
 
+def _finish_zipapp_update(result, args):
+    """Record restart state; an explicit --restart that fails is an update failure."""
+    path = result.get("path")
+    if getattr(args, "restart", False):
+        restarted = restart_service(path) if path else False
+        result["restarted"] = restarted
+        result["restart_required"] = not restarted
+        if not restarted:
+            result["ok"] = False
+            result["error"] = (
+                "client.pyz was updated but the profile service did not restart; "
+                "restart it manually or rerun without --restart")
+    else:
+        result["restart_required"] = True
+    return result
+
+
 def upgrade(args):
     """Hot-update a zipapp from Host artifacts, or install a pinned pip release."""
     result = dict(ok=True, previous_version=__version__, target_version=None, spec=None,
@@ -282,10 +299,7 @@ def upgrade(args):
         archive = download_bundle(args.url, manifest, args.token)
         result["installed_version"] = target
         result["path"] = install_bundle(archive)
-        result["restart_required"] = not getattr(args, "restart", False)
-        if getattr(args, "restart", False):
-            result["restarted"] = restart_service(result["path"])
-        return result
+        return _finish_zipapp_update(result, args)
     target = args.version
     if target is not None:
         target = normalize_version(target)
@@ -321,7 +335,4 @@ def _upgrade_from_artifacts(args, result):
     archive = download_archive(args.url, args.token, remote_sha)
     result["path"] = install_bundle(archive)
     result["installed_version"] = None
-    result["restart_required"] = not getattr(args, "restart", False)
-    if getattr(args, "restart", False):
-        result["restarted"] = restart_service(result["path"])
-    return result
+    return _finish_zipapp_update(result, args)

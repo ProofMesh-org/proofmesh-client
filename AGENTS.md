@@ -13,6 +13,9 @@
   和 `client-catalog.json` 必须从干净检出构建。Host 的
   `--client-artifacts-dir`/静态发布目录提供四个稳定路径；`client-bundle.json`
   可选，缺失时 Client 按 `client.pyz.sha256` 做内容哈希热更新。
+- 组件账本 `components.json` 只记录路径、版本、服务名和哈希，不记录明文 token。
+- Worker 是 Engine 制品；Client 只按 `worker-bundle.json` 下载/校验/注册独立服务，
+  不把 Worker 代码打进 `client.pyz`。
 - 测试只用 fake Host 和公开玩具题。禁止提交真实令牌、设备凭据、KProof、租约或
   未核验证明。
 
