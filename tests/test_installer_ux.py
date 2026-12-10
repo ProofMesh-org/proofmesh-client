@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import types
 
@@ -177,6 +178,43 @@ def test_verifier_skip_keeps_other_selected_roles(sandbox, fake_host, monkeypatc
                 for path in root.glob("*/profile.json")]
     assert [profile["role"] for profile in profiles] == ["planner"]
     assert components.load()["workers"] == []
+
+
+# P1-1: "skip the Verifier" in the wizard must not fall through to the legacy
+# --with-verifier installation with the same worker options.
+def test_skipping_verifier_does_not_install_worker(sandbox, fake_host, monkeypatch, capsys):
+    from proofmesh_client import service
+
+    monkeypatch.setattr(client_setup.agent_discovery, "discover",
+                        lambda: [_agent(sandbox.tmp_path)])
+    _patch_install_writes(monkeypatch)
+    monkeypatch.setattr(client_setup, "_stdin_interactive", lambda: True)
+    monkeypatch.setattr(client_setup, "probe_verifier_environment",
+                        lambda: {"docker": None, "compose": False, "lake": "/usr/bin/lake",
+                                 "lean": "/usr/bin/lean", "bwrap": "/usr/bin/bwrap"})
+    monkeypatch.setattr(client_setup, "ask_lean_directory", lambda *, automatic: None)
+    # Keep a would-be Worker registration off the real systemd user bus.
+    monkeypatch.setattr(service.subprocess, "run",
+                        lambda *args, **kwargs: types.SimpleNamespace(
+                            returncode=0, stdout="", stderr=""))
+    answers = ["", "2,4", "", "1", "y"]
+    monkeypatch.setattr(client_setup, "_readline", lambda prompt: answers.pop(0))
+    host = fake_host
+    host.roles = ["planner", "draft_verifier"]
+    with host:
+        status = client_setup.main(["install", host.origin, "--with-verifier",
+                                    "--worker-release", str(_release(sandbox.tmp_path)),
+                                    "--worker-name", "gpu-1"])
+    output = capsys.readouterr().out
+    assert status == 0, output
+    assert "已按跳过处理" in output
+    assert "已安装 Verifier Worker" not in output
+    assert components.load()["workers"] == []
+    units = Path(os.environ["XDG_CONFIG_HOME"]) / "systemd/user"
+    assert list(units.glob("proofmesh-worker-*.service")) == []
+    profiles = [json.loads(path.read_text(encoding="utf-8"))
+                for path in client_setup.profile_root().glob("*/profile.json")]
+    assert [profile["role"] for profile in profiles] == ["planner"]
 
 
 # INST-17 #5: --yes never reads stdin, on every branch that can be selected.

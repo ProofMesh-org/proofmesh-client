@@ -1021,10 +1021,13 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
                                     release=worker_release, name=worker_name,
                                     role=worker_role, token_file=worker_token_file)
         if verifier is None:
+            # Skipping the Verifier must never fall through to the legacy
+            # --with-verifier path with the same unset worker options.
+            with_verifier = False
             if not client_roles:
                 print("已跳过 Verifier 部署，本次没有安装任何内容，未写入配置。")
                 return 2
-            print("已跳过 Verifier 部署，继续安装所选其它角色。")
+            print("已跳过 Verifier 部署，已按跳过处理，未安装 Worker；继续安装所选其它角色。")
 
     profiles = [prepare_profile(host, account, item,
                                 agents=selected if item in MCP_ROLES else None,
@@ -1082,7 +1085,7 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
                                        token_file=verifier["token_file"])
         print(f"已安装 Verifier Worker {entry['version']} · "
               f"{entry.get('service') or '手动启动'}（{verifier['mode']} 模式）", flush=True)
-    elif with_verifier:
+    elif with_verifier and not verifier_selected:
         entry = install_worker_release(host, setup, account, release=worker_release,
                                        name=worker_name, role=worker_role,
                                        token_file=worker_token_file)
