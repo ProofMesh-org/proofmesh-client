@@ -46,10 +46,12 @@ def _release(tmp_path):
     return release
 
 
-def _environment(*, docker=False, lean=False):
+def _environment(*, docker=False, lean=False, bwrap=None):
+    if bwrap is None:
+        bwrap = lean
     return {"docker": "/usr/bin/docker" if docker else None, "compose": docker,
             "lake": "/usr/bin/lake" if lean else None, "lean": "/usr/bin/lean" if lean else None,
-            "bwrap": "/usr/bin/bwrap" if lean else None}
+            "bwrap": "/usr/bin/bwrap" if bwrap else None}
 
 
 def _lean_project(root):
@@ -402,3 +404,27 @@ def test_direct_verifier_unit_runs_in_selected_lean_project(how, sandbox, fake_h
         assert seen[0][1]["working_directory"] == str(project)
         assert 'WorkingDirectory="' + str(project) + '"' in seen[0][0]
 
+
+# Blocking: direct mode needs bwrap as well as lake; a lake-only host must not pick it.
+@pytest.mark.parametrize("bwrap, preference, expected", [
+    pytest.param(False, None, None, id="auto-no-bwrap"),
+    pytest.param(False, "direct", ValueError, id="explicit-no-bwrap"),
+    pytest.param(True, None, "direct", id="auto-with-bwrap"),
+])
+def test_direct_mode_requires_bwrap_as_well_as_lake(bwrap, preference, expected, sandbox,
+                                                    monkeypatch, capsys):
+    monkeypatch.setattr(client_setup, "probe_verifier_environment",
+                        lambda: _environment(lean=True, bwrap=bwrap))
+    arguments = dict(automatic=True, grants=["draft_verifier"], mode_preference=preference,
+                     lean_dir=str(_lean_project(sandbox.tmp_path)),
+                     release=str(_release(sandbox.tmp_path)), name="gpu-1",
+                     role="draft_verifier", token_file=None)
+    if expected is ValueError:
+        with pytest.raises(ValueError) as excinfo:
+            client_setup.prepare_verifier(**arguments)
+        assert "bwrap" in str(excinfo.value)
+    else:
+        assert (client_setup.prepare_verifier(**arguments) or {}).get("mode") == expected
+    if expected != "direct":
+        output = capsys.readouterr().out
+        assert "Docker" in output and "Lean 安装步骤" in output and "跳过 Verifier" in output

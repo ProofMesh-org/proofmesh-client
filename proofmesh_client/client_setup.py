@@ -852,9 +852,20 @@ def ask_lean_directory(*, automatic):
     return None
 
 
+def _direct_missing(environment):
+    """Direct mode needs a working lake/Lean toolchain *and* the bwrap sandbox."""
+    missing = []
+    if not environment.get("lake"):
+        missing.append("lake/Lean 工具链")
+    if not environment.get("bwrap"):
+        missing.append("bwrap 沙箱")
+    return missing
+
+
 def choose_verifier_mode(environment, *, automatic, preference=None):
     docker_ready = bool(environment.get("docker") and environment.get("compose"))
-    direct_ready = bool(environment.get("lake"))
+    missing = _direct_missing(environment)
+    direct_ready = not missing
     if preference == "docker":
         if not docker_ready:
             raise ValueError("本机没有可用的 Docker Compose；请先安装 Docker，"
@@ -862,15 +873,18 @@ def choose_verifier_mode(environment, *, automatic, preference=None):
         return "docker"
     if preference == "direct":
         if not direct_ready:
-            raise ValueError("本机没有可用的 lake/Lean 工具链；请先安装 Lean，"
-                             "或改用 --verifier-mode docker")
+            print("直接部署缺少：" + "、".join(missing) + "。")
+            _verifier_alternatives()
+            raise ValueError("本机无法直接部署（缺少 " + "、".join(missing)
+                             + "）；请按上面的三条出路操作")
         return "direct"
     if automatic:
         if docker_ready:
             return "docker"
         if direct_ready:
             return "direct"
-        print("本机既没有 Docker Compose，也没有 Lean 工具链。")
+        print("本机既没有 Docker Compose，也没有完整的直接部署环境"
+              "（直接部署缺少：" + "、".join(missing) + "）。")
         _verifier_alternatives()
         return None
     options = []
@@ -879,7 +893,8 @@ def choose_verifier_mode(environment, *, automatic, preference=None):
     if direct_ready:
         options.append(("direct", "直接部署（bwrap + 本地 Lean/Mathlib）"))
     if not options:
-        print("本机既没有 Docker Compose，也没有 Lean 工具链。")
+        print("本机既没有 Docker Compose，也没有完整的直接部署环境"
+              "（直接部署缺少：" + "、".join(missing) + "）。")
         _verifier_alternatives()
         return None
     if len(options) == 1:
