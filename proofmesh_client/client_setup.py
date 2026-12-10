@@ -33,7 +33,7 @@ from .device_login import available_roles, enroll_device, enrollment_token, work
 from .components import record_client
 from .paths import profile_root, worker_host_root
 from .provider import Connection
-from .service import remove_user_unit
+from .service import remove_user_unit, unit_dir
 
 ROLE_NAMES = {"prover": "Prover（后台证明服务）", "planner": "Planner（交互式 MCP）",
               "interactive_prover": "Prover（仅注册交互式 MCP，不启动后台服务）",
@@ -951,9 +951,22 @@ def prepare_verifier(*, automatic, grants, mode_preference, lean_dir, release, n
             "role": role, "token_file": token_file}
 
 
+def _registered_worker_unit(name):
+    """The user unit this run registered, or "" when the platform has none.
+
+    The unit name is derived from the Worker name and the file is only present
+    when register_user_unit() succeeded (a failed registration removes it), so
+    reporting does not have to read the token_file-bearing worker entry.
+    """
+    if os.name == "nt":
+        return ""
+    unit = "proofmesh-worker-" + name
+    return unit if (unit_dir() / (unit + ".service")).is_file() else ""
+
+
 def install_worker_release(host, setup, account, *, release, name, role, token_file,
                            project_dir=None):
-    from .worker import install as install_worker
+    from .worker import install as install_worker, release_manifest
     temporary = None
     try:
         if token_file is None:
@@ -967,8 +980,13 @@ def install_worker_release(host, setup, account, *, release, name, role, token_f
             os.chmod(path, 0o600)
             token_file = Path(path)
             temporary = token_file
-        return install_worker(str(release), host, str(name), role, token_file,
-                              project_dir=project_dir)
+        # Build the report from taint-free sources only. The dict returned by
+        # worker.install() carries token_file, so printing any of its fields would
+        # leak a value derived from the Worker device token (clear-text logging).
+        version = release_manifest(str(release))["worker_version"]
+        install_worker(str(release), host, str(name), role, token_file,
+                       project_dir=project_dir)
+        return {"version": version, "service": _registered_worker_unit(str(name))}
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -1153,13 +1171,13 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
                                        token_file=verifier["token_file"],
                                        project_dir=verifier["lean_dir"])
         print(f"已安装 Verifier Worker {entry['version']} · "
-              f"{entry.get('service') or '手动启动'}（{verifier['mode']} 模式）", flush=True)
+              f"{entry['service'] or '手动启动'}（{verifier['mode']} 模式）", flush=True)
     elif with_verifier and not verifier_selected:
         entry = install_worker_release(host, setup, account, release=worker_release,
                                        name=worker_name, role=worker_role,
                                        token_file=worker_token_file)
         print(f"已安装 Verifier Worker {entry['version']} · "
-              f"{entry.get('service') or '手动启动'}", flush=True)
+              f"{entry['service'] or '手动启动'}", flush=True)
     if profiles:
         print(f"已安装 ProofMesh 客户端 {__version__}。")
 

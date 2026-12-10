@@ -69,6 +69,11 @@ def _manifest(source):
     return value
 
 
+def release_manifest(source):
+    """Validate and return a release descriptor (directory or HTTPS base)."""
+    return _manifest(source)
+
+
 def _artifact(source, manifest):
     name = manifest["artifact"]
     data = _read(source, name)

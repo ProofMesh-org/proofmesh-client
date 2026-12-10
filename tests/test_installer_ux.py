@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import re
 import types
@@ -492,3 +493,17 @@ def test_working_directory_is_a_single_unquoted_absolute_path(name, absolute, tm
     unit = service.unit_text("probe", ["/usr/bin/probe"], working_directory=text)
     assert "WorkingDirectory=" + text.replace("%", "%%") + "\n" in unit
     assert 'WorkingDirectory="' not in unit
+
+
+# Blocking (CodeQL cleartext-logging): a failed registration must not record raw
+# systemctl output in the debug log; only the action name and exit code may go in.
+def test_register_failure_never_logs_raw_systemctl_output(sandbox, monkeypatch, caplog):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(sandbox.tmp_path / "config"))
+    monkeypatch.setattr(service.subprocess, "run",
+                        lambda *args, **kwargs: types.SimpleNamespace(
+                            returncode=1, stdout="raw-stdout", stderr="raw-stderr"))
+    with caplog.at_level(logging.DEBUG, logger=service.LOG.name):
+        assert service.register_user_unit("proofmesh-worker-gpu-1", "probe",
+                                          ["/usr/bin/probe"]) is False
+    assert "failed with exit code 1" in caplog.text
+    assert "raw-stdout" not in caplog.text and "raw-stderr" not in caplog.text

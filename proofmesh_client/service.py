@@ -63,14 +63,14 @@ def register_user_unit(name, description, argv, *, working_directory=None):
             result = subprocess.run(["systemctl", "--user", *args], capture_output=True,
                                     text=True, timeout=30, check=False)
         except (OSError, subprocess.SubprocessError) as exc:
-            detail = f"{type(exc).__name__}: {exc}"
+            # Log only the action and failure kind: raw systemctl output and
+            # exception text can contain paths and must not be logged.
+            LOG.debug("systemctl --user %s failed with %s", args[0], type(exc).__name__)
         else:
             if result.returncode == 0:
                 continue
-            detail = (result.stderr or result.stdout or "").strip() or (
-                f"exit code {result.returncode}")
-        # Raw systemctl output belongs in the debug log, not on the console.
-        LOG.debug("systemctl --user %s failed: %s", " ".join(args), detail)
+            LOG.debug("systemctl --user %s failed with exit code %s", args[0],
+                      result.returncode)
         print("未能注册用户服务（无 systemd 用户会话），已改为手动启动方式", file=sys.stderr)
         return False
     return True
