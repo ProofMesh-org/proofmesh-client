@@ -80,7 +80,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ProofMesh-org/ProofMesh
-          ref: 4e437dba8af3fcbc7b1a032003ec587ceebc6b74
+          ref: ff7e0eb2e5faaddbc4e914e8f45969ddd1ecc3f5
           path: engine
           persist-credentials: false
       - uses: actions/setup-python@v5
