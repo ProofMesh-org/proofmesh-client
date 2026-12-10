@@ -662,17 +662,19 @@ def choose_agents(agents, mode):
 
 
 def installed_profiles(host):
-    """Profiles belonging to this Host, with the service recorded for each."""
+    """Profiles belonging to this Host, with the service recorded for each.
+
+    Only the real service name recorded at install time is used. Interactive
+    profiles are stored as role "prover" with ``interactive: true`` but never
+    register a service, so guessing a unit name here would make --uninstall
+    call unregister_service() for a service that was never registered.
+    """
     host = host.rstrip("/")
     found = {}
     for item in components.load()["clients"]:
         if item.get("host") != host or not item.get("profile"):
             continue
-        directory = Path(item["profile"])
-        service = item.get("service") or ""
-        if not service and item.get("role") == "prover":
-            service = service_name(directory) + ("" if os.name == "nt" else ".service")
-        found[directory] = service
+        found[Path(item["profile"])] = item.get("service") or ""
     root = profile_root()
     try:
         children = sorted(root.iterdir())
@@ -685,12 +687,8 @@ def installed_profiles(host):
             config = json.loads((directory/"profile.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if config.get("host") != host:
-            continue
-        service = ""
-        if config.get("role") == "prover" and not config.get("interactive"):
-            service = service_name(directory) + ("" if os.name == "nt" else ".service")
-        found[directory] = service
+        if config.get("host") == host:
+            found[directory] = ""
     return found
 
 

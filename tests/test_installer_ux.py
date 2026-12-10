@@ -260,7 +260,7 @@ def test_yes_never_reads_stdin(branch, sandbox, fake_host, monkeypatch):
 
 # INST-17 #6 + P1-2: --uninstall removes MCP registration and services, keeps
 # device tokens, and is safe to repeat (including this Host's Worker unit).
-@pytest.mark.parametrize("kind", ["mcp", "worker"])
+@pytest.mark.parametrize("kind", ["mcp", "worker", "interactive"])
 def test_uninstall_removes_registration_keeps_token_and_is_idempotent(
         kind, sandbox, fake_host, monkeypatch, capsys):
     host = fake_host
@@ -273,8 +273,18 @@ def test_uninstall_removes_registration_keeps_token_and_is_idempotent(
     target.write_text(original, encoding="utf-8")
     agent = Agent(find("codex"), "codex", target)
     monkeypatch.setattr(client_setup.agent_discovery, "discover", lambda: [agent])
+    service_calls = []
+
+    def no_service(*args, **kwargs):
+        service_calls.append(args)
+        pytest.fail("interactive profile 没有服务，不应触发任何服务操作")
+
+    if kind == "interactive":
+        monkeypatch.setattr(client_setup, "unregister_service", no_service)
+        monkeypatch.setattr(client_setup, "remove_user_unit", no_service)
     with host:
-        assert client_setup.main(["install", host.origin, "--yes", "--role", "planner"]) == 0
+        role = "interactive-prover" if kind == "interactive" else "planner"
+        assert client_setup.main(["install", host.origin, "--yes", "--role", role]) == 0
         assert "proofmesh-" in target.read_text(encoding="utf-8")
         if kind == "worker":
             host.roles = ["draft_verifier"]
@@ -299,11 +309,7 @@ def test_uninstall_removes_registration_keeps_token_and_is_idempotent(
     # Only the proofmesh entry disappears; the other server and its formatting return.
     assert target.read_text(encoding="utf-8") == original
     assert token_file.read_text(encoding="utf-8") == token
-    if kind == "mcp":
-        assert all(item["host"] != host.origin for item in components.load()["clients"])
-        assert "设备凭据已保留" in first_output
-        assert "已撤销 Agent 配置：~/.codex/config.toml" in first_output  # home-relative path
-    else:
+    if kind == "worker":
         assert components.load()["workers"] == [] and components.load()["clients"] == []
         assert "Verifier Worker 的设备凭据与制品目录已保留" in first_output
         if os.name == "nt":
@@ -311,6 +317,15 @@ def test_uninstall_removes_registration_keeps_token_and_is_idempotent(
         else:
             assert "已移除 1 个 Verifier Worker 服务单元。" in first_output
             assert not unit_path.exists()
+    else:
+        assert components.load()["clients"] == []
+        assert "设备凭据已保留" in first_output
+        assert "已撤销 Agent 配置：~/.codex/config.toml" in first_output  # home-relative path
+    if kind == "interactive":
+        # installed_profiles() may only use the recorded service (none here);
+        # guessing a unit name would call unregister_service() for nothing.
+        assert service_calls == []
+        assert components.load()["workers"] == [] and "服务单元" not in first_output
     # The repeat run must not claim it removed anything it did not.
     assert "已移除" not in second_output
     assert "已撤销" not in second_output
