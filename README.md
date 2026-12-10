@@ -35,12 +35,24 @@ proofmesh-client doctor --url "$PROOFMESH_URL" --token "$PROOFMESH_TOKEN"
 proofmesh-client upgrade --url "$PROOFMESH_URL" --check
 proofmesh-client provide --url "$PROOFMESH_URL" --client codex --model gpt-5.4
 proofmesh-client status --url "$PROOFMESH_URL"
+proofmesh-client components            # 查看已安装的 client/worker 组件
+proofmesh-client worker install --release ./worker-release --host "$PROOFMESH_URL" \
+  --name gpu-1 --role draft_verifier --token-file ~/.config/proofmesh/verifier.token
 ```
 
 Client 只提供成员侧功能：远程 MCP、成员 CLI、Agent 配置、Prover runner、
 设备登录、安装与自更新。它不包含 Host、SQLite/PostgreSQL 黑板、Verifier
-或本地标准输出代理。Host 运维命令（`serve`、`verifier-worker`、`init-tokens`
+或本地 stdio 代理。Host 运维命令（`serve`、`verifier-worker`、`init-tokens`
 等）由 Engine 仓的 `proofmesh` 提供。`proofmesh-mcp-stdio` 只支持 `--url`。
+
+### 与 Verifier 同机部署
+
+Client 用一个 `components.json` 账本管理两种独立组件：
+
+- `client`：profile 的 `client.pyz`，每个 Prover/Planner 一条；
+- `worker`：从 Engine 发布的 `worker-bundle.json` + 制品安装的 Verifier Worker，独立 token、独立 systemd 任务。
+
+`worker` 的 release 目录/HTTPS 基址需要包含 `worker-bundle.json` 和制品；manifest 的 `argv` 支持 `{python}`、`{artifact}`、`{host}`、`{token_file}` 占位符。Client 只下载、校验、注册服务，不包含 Worker 代码。
 
 ## 构建发行包
 

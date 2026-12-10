@@ -17,6 +17,9 @@ Target: Engine `dev` (headless API, PostgreSQL Host). Tracking: Engine #271, #27
   serve `client-bundle.json` for semantic versions.
 - Contract fixtures and fake Host tests, including device token vectors and
   manifest-less hash updates.
+- `components.json` ledger and optional `worker` component manager: install/update/
+  remove a `worker-bundle.json` release as an independent systemd user service with
+  its own token file; the Worker executable stays an Engine artifact.
 
 ## Host integration (Engine dev)
 

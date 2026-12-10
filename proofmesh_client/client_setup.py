@@ -27,6 +27,8 @@ from .clients import find
 from .cli import main as cli_main
 from .util import atomic_write
 from .device_login import available_roles, enrollment_token
+from .components import record_client
+from .paths import profile_root
 from .provider import Connection
 
 ROLE_NAMES = {"prover": "Prover（后台证明服务）", "planner": "Planner（交互式 MCP）",
@@ -208,12 +210,6 @@ def protect(token):
 
 def unprotect(ciphertext):
     return _dpapi(bytes.fromhex(ciphertext), decrypt=True).decode("utf-16-le")
-
-
-def profile_root():
-    root = Path(os.environ["LOCALAPPDATA"]) if os.name == "nt" else Path(
-        os.getenv("XDG_DATA_HOME") or Path.home()/".local/share")
-    return root.absolute() / "ProofMesh"
 
 
 def profile_dir(host, member, role):
@@ -580,7 +576,11 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
                 if health["member_id"] != account["member_id"] or health["role"] != role:
                     raise ValueError("设备身份核对失败")
                 print(f"  通过：{role} 设备凭据有效，Host 健康状态正常。", flush=True)
-                print("已注册", ROLE_NAMES.get(role, "Prover"), register(profile.directory, profile.config))
+                registered = register(profile.directory, profile.config)
+                service = (registered if profile.config["role"] == "prover"
+                           and not profile.config.get("interactive") else None)
+                record_client(host, profile.config["role"], profile.directory, __version__, service)
+                print("已注册", ROLE_NAMES.get(role, "Prover"), registered)
             except HTTPError as exc:
                 status = exc.code
                 detail = _http_error_detail(exc)

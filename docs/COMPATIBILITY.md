@@ -47,12 +47,25 @@ Host 侧保留 `current` / `previous` 两组静态制品，切换只改指针，
 - 重新运行上一版本的 `install.sh`/`install.ps1`，或
 - 把上一组 `/client.pyz` 放回 profile 目录并重启服务。
 
+## 组件账本与同机 Worker
+
+`components.json` 记录 client profile 与可选 Worker 的版本、路径、服务名和制品哈希，
+不记录明文 token。Client 和 Worker 使用独立的 systemd 用户服务、独立 token 文件：
+
+- Client：`proofmesh-<profile-hash>.service`
+- Worker：`proofmesh-worker-<name>.service`
+
+Worker 是 Engine 发布的独立制品。`proofmesh-client worker install` 只读取
+`worker-bundle.json`、校验制品 SHA-256、写私有 token、注册服务；不把 Worker 代码
+打进 `client.pyz`。Worker 更新先替换制品再重启服务；重启失败时命令返回非零并保留
+`restart_required`，不会把旧进程继续运行报告成成功。
+
 ## 已知边界
 
 - Client 不提供 `--db` 本地模式，也不包含 Host、数据库、Verifier 或 Worker。
 - 裸 `proofmesh`、`proofmesh-engine-stdio` 和 `verifier-worker` 由 Engine 提供；
   Client 提供 `proofmesh-client` 与 `proofmesh-mcp-stdio`。
-- Verifier Worker 由 Engine 独立发行；Client 向导只安装 Prover/Planner 角色。
+- Verifier Worker 由 Engine 独立发行；Client 只提供可选的安装/更新/服务编排。
 - MCP 条目仍写入 Python 与 profile 的绝对路径（#227）；移动解释器或 profile 需要重新安装。
 - 静态 Caddy `file_server` 不会替换 `install.sh` 的 `__ORIGIN__`；安装脚本需由发布
   流程按 Host origin 预渲染，或由 Host 的 `--client-artifacts-dir` 提供。

@@ -89,3 +89,6 @@ def test_full_install_registers_and_activates_a_profile(tmp_path, fake_host, mon
     assert saved["role"] == "prover"
     assert saved["interactive"] is True
     assert saved["credential"] == enrollment_token(SETUP_TOKEN, saved["role"], saved["name"])
+    from proofmesh_client import components
+    rows = components.describe()
+    assert any(row["type"] == "client" and row["host"] == host.origin for row in rows)
