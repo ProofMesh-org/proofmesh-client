@@ -65,11 +65,33 @@ def _password(prompt):
     return getpass(prompt)
 
 
-def _prompt(message, *, help_text=None, secret=False):
-    reader = _password if secret else _readline
+def _prompt(message, *, help_text=None):
     while True:
         try:
-            raw = reader(message).strip()
+            raw = _readline(message).strip()
+        except EOFError:
+            raise Cancelled("输入已经结束，安装没有继续，也没有写入配置。") from None
+        if raw == "?":
+            print(help_text or f"当前步骤：{message}\n{PROMPT_FOOTER}")
+            continue
+        if raw == "q":
+            raise Cancelled("已取消安装，未写入任何配置。")
+        return raw
+
+
+def _secret_prompt(message, *, help_text=None):
+    """Read a value that must not echo (team invite code, member token).
+
+    Deliberately separate from `_prompt` instead of a `secret=` flag: a shared
+    return path makes *every* ordinary prompt look like it may carry a password
+    to static analysis, which then taints the worker name, model name and the
+    systemd unit we write from them.  The two functions keep the same `?`/`q`
+    contract by construction, and both call sites below are the only secret
+    reads in the installer.
+    """
+    while True:
+        try:
+            raw = _password(message).strip()
         except EOFError:
             raise Cancelled("输入已经结束，安装没有继续，也没有写入配置。") from None
         if raw == "?":
@@ -300,13 +322,13 @@ def member_account(setup):
             roles = select("申请的团队角色", [(role, label) for role, label in ROLE_NAMES.items()
                                          if role in ("prover", "planner")], multiple=True,
                            help_text="只选择你确实需要的角色；管理员可能按团队策略授予。")
-            data = dict(code=_prompt("邀请码：", secret=True, help_text=(
+            data = dict(code=_secret_prompt("邀请码：", help_text=(
                 "邀请码由团队管理员提供，输入时不回显。")),
                 member_id=_prompt("成员 ID：", help_text=(
                     "成员 ID 是团队内的稳定标识，可在团队邀请页或管理员处查到。")),
                 roles=roles)
         else:
-            data = {"token": _prompt("原具名成员 Token：", secret=True, help_text=(
+            data = {"token": _secret_prompt("原具名成员 Token：", help_text=(
                 "粘贴已发放的成员 Token，输入时不回显。"))}
         try:
             account = setup.request("/auth/github/account", data)
