@@ -10,9 +10,6 @@ import base64
 import json
 import math
 import os
-import re
-import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -27,9 +24,6 @@ from . import clients as client_adapters
 from . import provider, updater
 from .attribution import normalize_model_id
 from .http_transport import build_opener
-from .local_config import (PATH_KEYS, REPO_MARKERS, TOOLKIT_MARKERS, build_lean_env,
-                           discover_local_verifier_env, find_lake_in_dir, is_lean_project,
-                           load_verifier_config, mathlib_cache)
 from .stdio import NoRedirect
 from .util import atomic_write
 from .validation import validate_host_url
@@ -413,75 +407,38 @@ def connect(args):
 
 
 def doctor(args):
-    """Check the local runtime and optional MCP config; no local database is opened."""
-    config = load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
-    paths = discover_local_verifier_env(lean_project=args.lean_project, lean_bin=args.lean_bin,
-                                        goldbach_repo=args.goldbach_repo, toolkit_dir=args.toolkit_dir,
-                                        auto_discover=not args.no_auto_discover)
-    sources = paths["sources"]
+    """Check the local client and, optionally, the Host contract."""
     checks = {}
 
     def check(name, ok, detail):
         checks[name] = {"ok": bool(ok), "detail": str(detail)}
 
     check("python", sys.version_info >= (3, 11), sys.version.split()[0])
-    project = paths["lean_project"]
-    lean_bin = paths["lean_bin"]
-    env = build_lean_env(lean_bin)
-    lake = find_lake_in_dir(lean_bin) if lean_bin else shutil.which("lake")
-    if not lean_bin and lake:
-        sources["lean_bin"] = "env"
-    check("lean_bin", lake, lean_bin or (Path(lake).parent if lake else "not found"))
-    check("lake", lake, lake or "not found")
-    version, compiled = "lake not found", False
-    if lake:
-        try:
-            result = subprocess.run([lake, "env", "lean", "--version"], cwd=project, env=env,
-                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
-            version = result.stdout.strip() or f"exit {result.returncode}"
-            compiled = result.returncode == 0
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            version = str(exc)
-    check("lean_version", compiled, version)
-    pinned = compiled and re.search(r"\bversion 4\.36\.0(?=[, )]|$)", version)
-    check("pinned_4.36.0", pinned, "Lean 4.36.0")
-    cache = paths["mathlib_cache"]
-    check("mathlib_cache", cache, cache or "Mathlib.olean not found")
-    check("lean_project", project and is_lean_project(project), project or "not configured")
-    docker = shutil.which("docker")
-    check("docker", docker, docker or "not found")
-    image = args.l2_image or config.get("l2_image") or os.getenv("PROOFMESH_L2_IMAGE")
-    check("l2_image", image, image or "not configured")
-    for name, files in (("goldbach_repo", REPO_MARKERS), ("toolkit_dir", TOOLKIT_MARKERS)):
-        path = paths[name]
-        missing = [f for f in files if not path or not (path / f).is_file()]
-        check(name, not missing,
-              ("missing " + ", ".join(missing)) if path and missing else path or "not configured")
-    config_paths = {key: str(paths[key]) for key in PATH_KEYS if paths[key] is not None}
-    required = {key for key in config_paths if args.write_config or sources[key] in ("cli", "config")}
-    required.add("python")
-    if "lean_project" in required:
-        required.update(("pinned_4.36.0", "mathlib_cache"))
+    required = {"python"}
     if args.mcp_config:
         check("mcp_config", *mcp_config_health(args.mcp_config))
         required.add("mcp_config")
-    for name, source in sources.items():
-        checks[name]["source"] = source
+    if args.url:
+        try:
+            health = request_json(args, "/api/health")
+            check("host_health", health.get("ok") is True,
+                  f"ProofMesh {health.get('version', 'unknown')} · {health.get('api_mode', 'legacy')}")
+            runtime = request_json(args, "/api/runtime")
+            check("host_runtime", runtime.get("service") == "ProofMesh",
+                  f"api_mode={runtime.get('api_mode', 'legacy')} · "
+                  f"client_artifacts={runtime.get('client_artifacts_hosted', False)}")
+        except HTTPError as exc:
+            check("host_health", False, f"Host HTTP {exc.code}: {exc.reason}")
+        except (OSError, ValueError) as exc:
+            check("host_health", False, f"{type(exc).__name__}: {exc}")
+        required.add("host_health")
     ok = all(checks[name]["ok"] for name in required)
-    if ok and args.write_config:
-        template = {**config_paths, "token_env": "PROOFMESH_TOKEN"}
-        if image:
-            template["l2_image"] = image
-        path = args.write_config.expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write(path, json.dumps(template, indent=2) + "\n", replace=False)
     if args.json:
         print_json({"ok": ok, "checks": checks})
     else:
         for name, item in checks.items():
             status_text = "OK" if item["ok"] else ("FAIL" if name in required else "WARN")
-            source = f" [{item['source']}]" if "source" in item else ""
-            print(f"{status_text:4}  {name:16}{source}  {' '.join(item['detail'].splitlines())}")
+            print(f"{status_text:4}  {name:16}  {' '.join(item['detail'].splitlines())}")
     return 0 if ok else 1
 
 
@@ -496,6 +453,14 @@ def upgrade(args):
               f"Update available: {result['update_available']}")
         if result.get("installed_version"):
             print("Installed", result["installed_version"])
+        if result.get("current_sha256") and result.get("remote_sha256"):
+            print("Local", result["current_sha256"][:12], "Host", result["remote_sha256"][:12])
+        if result.get("path"):
+            print("Updated", result["path"])
+        if result.get("restart_required"):
+            print("Restart the profile service to use the new client.")
+        if result.get("restarted"):
+            print("Profile service restarted.")
         if result.get("error"):
             print(result["error"], file=sys.stderr)
     return 0 if result["ok"] else 1
@@ -527,15 +492,9 @@ def build_parser():
     p.add_argument("--force", action="store_true")
     p.set_defaults(run=connect)
 
-    p = commands.add_parser("doctor", help="inspect the local verifier environment")
-    p.add_argument("--config", type=Path)
-    p.add_argument("--no-auto-discover", action="store_true")
-    p.add_argument("--lean-project", type=Path)
-    p.add_argument("--lean-bin", type=Path)
-    p.add_argument("--goldbach-repo", type=Path)
-    p.add_argument("--toolkit-dir", type=Path)
-    p.add_argument("--l2-image")
-    p.add_argument("--write-config", type=Path)
+    p = commands.add_parser("doctor", help="inspect the local client and optionally the Host")
+    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
     p.add_argument("--mcp-config", type=Path)
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=doctor)
@@ -546,6 +505,8 @@ def build_parser():
     p.add_argument("--version")
     p.add_argument("--source")
     p.add_argument("--check", action="store_true")
+    p.add_argument("--restart", action="store_true",
+                   help="restart the per-profile user service after replacing client.pyz")
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=upgrade)
 

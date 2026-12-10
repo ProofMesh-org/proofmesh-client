@@ -8,6 +8,7 @@ the stdio proxy. No Lean, Docker or team credentials are used.
 import argparse
 import json
 import os
+import secrets
 import select
 import socket
 import subprocess
@@ -54,10 +55,13 @@ def exchange(proxy, message, timeout=15):
     return json.loads(line)
 
 
-def run(engine):
+def run(engine, database_url, engine_python=None):
     engine = Path(engine).expanduser().resolve()
     if not (engine / "proofmesh" / "server.py").is_file():
         raise SystemExit(f"{engine} is not a ProofMesh Engine checkout")
+    if not database_url:
+        raise SystemExit("set PROOFMESH_E2E_DATABASE_URL or pass --database-url (PostgreSQL)")
+    schema = "pm_e2e_" + secrets.token_hex(6)
     temporary = Path(tempfile.mkdtemp(prefix="proofmesh-client-e2e-"))
     tokens = temporary / "tokens.json"
     tokens.write_text(json.dumps({TOKEN: {"member_id": "m1", "role": "planner", "roles": ["planner"]}}),
@@ -68,10 +72,10 @@ def run(engine):
     log_path = temporary / "host.log"
     log = log_path.open("w", encoding="utf-8")
     host = subprocess.Popen(
-        [sys.executable, "-u", "-m", "proofmesh.server",
-         "--db", str(temporary / "db.sqlite3"), "--seed-demo", "--verifier-backend", "mock",
+        [engine_python or sys.executable, "-u", "-m", "proofmesh.server",
+         "--db", database_url, "--db-schema", schema, "--seed-demo", "--verifier-backend", "mock",
          "--host", "127.0.0.1", "--port", str(port), "--tokens-file", str(tokens),
-         "--no-public-dashboard", "--no-auto-discover"],
+         "--no-public-dashboard"],
         cwd=engine, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     proxy = None
     try:
@@ -111,10 +115,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", default=os.getenv("PROOFMESH_ENGINE"),
                         help="path to an Engine checkout (default: PROOFMESH_ENGINE)")
+    parser.add_argument("--database-url", default=os.getenv("PROOFMESH_E2E_DATABASE_URL"),
+                        help="PostgreSQL DSN (default: PROOFMESH_E2E_DATABASE_URL)")
+    parser.add_argument("--engine-python", default=os.getenv("PROOFMESH_E2E_PYTHON"),
+                        help="Python with psycopg for the Engine process")
     args = parser.parse_args(argv)
     if not args.engine:
         parser.error("pass --engine PATH or set PROOFMESH_ENGINE")
-    return run(args.engine)
+    if not args.database_url:
+        parser.error("pass --database-url or set PROOFMESH_E2E_DATABASE_URL")
+    return run(args.engine, args.database_url, args.engine_python)
 
 
 if __name__ == "__main__":
