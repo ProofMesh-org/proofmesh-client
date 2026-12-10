@@ -26,7 +26,7 @@ from .agent_discovery import Agent, discover
 from .clients import find
 from .cli import main as cli_main
 from .util import atomic_write
-from .device_login import available_roles, enrollment_token
+from .device_login import available_roles, enroll_device, enrollment_token, worker_roles
 from .components import record_client
 from .paths import profile_root
 from .provider import Connection
@@ -495,10 +495,11 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
     host = host.rstrip("/")
     if uninstall:
         return uninstall_agents(host)
-    worker_options = (worker_release, worker_name, worker_token_file)
+    worker_options = (worker_release, worker_name)
     if with_verifier and not all(worker_options):
-        raise ValueError("--with-verifier 需要 --worker-release、--worker-name 和 --worker-token-file")
-    if not with_verifier and any(worker_options):
+        raise ValueError("--with-verifier 需要 --worker-release 和 --worker-name；"
+                         "不传 --worker-token-file 时自动走 GitHub 设备授权")
+    if not with_verifier and any((*worker_options, worker_token_file)):
         raise ValueError("Verifier Worker 选项需要同时加 --with-verifier")
     print("团队 Host", host)
     if sys.platform == "darwin":
@@ -601,8 +602,25 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
             raise ValueError("以下角色注册失败，可单独重试：" + "；".join(failures))
     if with_verifier:
         from .worker import install as install_worker
-        entry = install_worker(str(worker_release), host, str(worker_name), worker_role,
-                               worker_token_file)
+        token_path = worker_token_file
+        temporary_token = None
+        try:
+            if token_path is None:
+                granted = worker_roles(account["roles"])
+                if worker_role not in granted:
+                    raise ValueError(f"当前成员没有 {worker_role} 权限；可用：{', '.join(granted) or '无'}")
+                token = enroll_device(setup, worker_role, str(worker_name))
+                fd, name = tempfile.mkstemp(prefix="proofmesh-worker-token-")
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(token)
+                os.chmod(name, 0o600)
+                token_path = Path(name)
+                temporary_token = token_path
+            entry = install_worker(str(worker_release), host, str(worker_name), worker_role,
+                                   token_path)
+        finally:
+            if temporary_token is not None:
+                temporary_token.unlink(missing_ok=True)
         print(f"已安装 Verifier Worker {entry['version']} · "
               f"{entry.get('service') or '手动启动'}", flush=True)
     print(f"已安装 ProofMesh 客户端 {__version__}。")
