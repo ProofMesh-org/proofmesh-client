@@ -907,6 +907,19 @@ def choose_verifier_mode(environment, *, automatic, preference=None):
         "lean-toolchain 的项目目录。"))
 
 
+def release_source(value):
+    """Normalize a Worker release location: an HTTPS base stays str, else Path.
+
+    argparse must not declare ``type=Path`` for this option: Path rewrites
+    ``https://host/base`` into ``https:/host/base`` (``https:\\host\\base`` on
+    Windows), which defeats worker._source_is_url().
+    """
+    text = str(value).strip()
+    if urlsplit(text).scheme in ("http", "https"):
+        return text
+    return Path(text).expanduser()
+
+
 def prepare_verifier(*, automatic, grants, mode_preference, lean_dir, release, name,
                      role, token_file):
     if role not in grants:
@@ -935,6 +948,7 @@ def prepare_verifier(*, automatic, grants, mode_preference, lean_dir, release, n
         release = _prompt("Verifier Worker 发布目录或 URL：", help_text=WORKER_RELEASE_HELP)
     if not str(release).strip():
         raise ValueError("Verifier Worker 发布目录不能为空")
+    release = release_source(release)
     if name is None:
         default = _worker_name_default()
         if automatic:
@@ -967,6 +981,7 @@ def _registered_worker_unit(name):
 def install_worker_release(host, setup, account, *, release, name, role, token_file,
                            project_dir=None):
     from .worker import install as install_worker, release_manifest
+    source = release_source(release)
     temporary = None
     try:
         if token_file is None:
@@ -983,9 +998,9 @@ def install_worker_release(host, setup, account, *, release, name, role, token_f
         # Build the report from taint-free sources only. The dict returned by
         # worker.install() carries token_file, so printing any of its fields would
         # leak a value derived from the Worker device token (clear-text logging).
-        version = release_manifest(str(release))["worker_version"]
-        install_worker(str(release), host, str(name), role, token_file,
-                       project_dir=project_dir)
+        version = release_manifest(source)["worker_version"]
+        install_worker(release=source, host=host, name=str(name), role=role,
+                       token_file=token_file, project_dir=project_dir)
         return {"version": version, "service": _registered_worker_unit(str(name))}
     finally:
         if temporary is not None:
@@ -1009,6 +1024,9 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
     if not with_verifier and role != "verifier" and any(
             (worker_release, worker_name, worker_token_file)):
         raise ValueError("Verifier Worker 选项需要同时加 --with-verifier")
+    if (verifier_mode or lean_dir) and role not in (None, "verifier"):
+        raise ValueError("--verifier-mode 和 --lean-dir 只决定 Verifier 的部署方式；"
+                         "请配合 --role verifier 使用，或在交互向导中选择 Verifier")
     print("团队 Host", host)
     if sys.platform == "darwin":
         print("提示：macOS 仅支持交互式 MCP（Planner / 交互式 Prover）；后台 Prover 需要 Linux 或 Windows。")
@@ -1064,6 +1082,10 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
 
     verifier_selected = "verifier" in roles
     client_roles = [item for item in roles if item in CLIENT_ROLES]
+    if not verifier_selected and (verifier_mode or lean_dir):
+        raise ValueError("--verifier-mode 和 --lean-dir 只在安装 Verifier 时生效；"
+                         "本次没有选择 Verifier，请改用 --role verifier、在向导中选择 "
+                         "Verifier，或去掉这两个选项")
     print("[3/4] 角色与本地探测", flush=True)
 
     # Agent probing happens only after a Prover/Planner role was selected.
@@ -1270,7 +1292,9 @@ def main(argv=None):
     parser.add_argument("--slots", type=int, default=1, metavar="N",
                         help="background Prover concurrency, 1-32 (default: 1)")
     parser.add_argument("--with-verifier", action="store_true", help="also install an Engine Verifier Worker")
-    parser.add_argument("--worker-release", type=Path, help="worker release directory")
+    parser.add_argument("--worker-release",
+                        help="worker release directory or HTTPS base URL "
+                             "(worker-bundle.json plus artifacts)")
     parser.add_argument("--worker-name", help="worker service name")
     parser.add_argument("--worker-role", choices=("draft_verifier", "trusted_verifier"),
                         default="draft_verifier")

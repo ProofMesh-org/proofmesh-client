@@ -223,6 +223,12 @@ _YES_BRANCHES = {
     "verifier-direct": (["--role", "verifier", "--verifier-mode", "direct", "--lean-dir",
                          "{lean}", "--worker-release", "{release}"], 0, ["draft_verifier"],
                         True),
+    # Verifier deployment options are meaningless for other roles; say so instead
+    # of silently ignoring them.
+    "verifier-mode-with-planner": (["--role", "planner", "--verifier-mode", "docker"], 1,
+                                   ["planner", "prover"], False),
+    "lean-dir-with-prover": (["--role", "prover", "--model", "gpt-5.4", "--lean-dir",
+                              "{lean}"], 1, ["planner", "prover"], False),
     "uninstall": (["--uninstall"], 0, [], False),
 }
 
@@ -532,3 +538,25 @@ def test_broken_systemctl_leaves_no_orphan_unit_and_never_raises(
         assert service.remove_user_unit("proofmesh-worker-gpu-1") is False
         assert client_setup.install(host.origin, uninstall=True) == 0
     assert [row.get("name") for row in components.load()["workers"]] == []
+
+
+# Blocking: --worker-release documents "directory or HTTPS base"; argparse must
+# keep the HTTPS base a string, otherwise it becomes the local path https:/base
+# and worker._source_is_url() no longer matches.
+@pytest.mark.parametrize("value, is_url", [
+    pytest.param("https://engine.example/releases/worker", True, id="https-base"),
+    pytest.param("worker-release", False, id="local-directory"),
+])
+def test_worker_release_keeps_https_base_and_local_directory(value, is_url, monkeypatch):
+    parsed = {}
+    monkeypatch.setattr(client_setup, "install",
+                        lambda host, **options: parsed.update(options) or 0)
+    assert client_setup.main(["install", "https://team.example", "--role", "verifier",
+                              "--worker-name", "gpu-1", "--worker-release", value]) == 0
+    assert parsed["worker_release"] == value
+    assert worker_component._source_is_url(parsed["worker_release"]) is is_url
+    source = client_setup.release_source(value)
+    if is_url:
+        assert source == value and isinstance(source, str)
+    else:
+        assert source == Path(value)
