@@ -42,16 +42,18 @@ def register_user_unit(name, description, argv):
 
 
 def remove_user_unit(name):
+    """Stop and remove one user unit; True only when a unit file existed."""
     if os.name == "nt":
         return False
     path = unit_dir() / (name + ".service")
+    existed = path.exists()
     for args in (["stop", path.name], ["disable", path.name]):
         subprocess.run(["systemctl", "--user", *args], check=False, timeout=30,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     path.unlink(missing_ok=True)
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, timeout=30,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return True
+    return existed
 
 
 def restart_user_unit(name):

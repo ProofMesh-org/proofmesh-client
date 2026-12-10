@@ -18,7 +18,11 @@ def components_path():
     return data_root() / "components.json"
 
 
-def worker_root(host, name):
+def worker_host_root(host):
     import hashlib
     key = hashlib.sha256(host.encode()).hexdigest()[:20]
-    return data_root() / "worker" / key / name
+    return data_root() / "worker" / key
+
+
+def worker_root(host, name):
+    return worker_host_root(host) / name

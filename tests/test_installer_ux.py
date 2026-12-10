@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import tomllib
 import types
 
 import pytest
@@ -279,6 +280,13 @@ def test_uninstall_removes_mcp_and_service_keeps_token_and_is_idempotent(
     home = sandbox.home
     target = home / ".codex" / "config.toml"
     target.parent.mkdir(parents=True)
+    original = ("# user settings are not ours to rewrite\n"
+                'model = "gpt-5.4"\n'
+                "\n"
+                "[mcp_servers.house-tools]\n"
+                'command = "python"\n'
+                'args = ["-m", "house_tools"]\n')
+    target.write_text(original, encoding="utf-8")
     agent = Agent(find("codex"), "codex", target)
     unit_file = None
     removed_tasks = []
@@ -306,17 +314,29 @@ def test_uninstall_removes_mcp_and_service_keeps_token_and_is_idempotent(
                                 lambda *args, **kwargs: types.SimpleNamespace(
                                     returncode=0, stdout="", stderr=""))
         else:
-            monkeypatch.setattr(client_setup, "powershell",
-                                lambda script, **kwargs: removed_tasks.append(
-                                    kwargs.get("env", {}).get("PM_TASK")) or "")
+            present = {"task": True}
+
+            def fake_powershell(script, **kwargs):
+                removed_tasks.append(kwargs.get("env", {}).get("PM_TASK"))
+                found, present["task"] = present["task"], False
+                return "True" if found else "False"
+
+            monkeypatch.setattr(client_setup, "powershell", fake_powershell)
         monkeypatch.setattr(client_setup.agent_discovery, "discover", lambda: [agent])
 
         first = client_setup.main(["install", host.origin, "--uninstall"])
+        first_output = capsys.readouterr().out
         second = client_setup.main(["install", host.origin, "--uninstall"])
+        second_output = capsys.readouterr().out
     assert first == 0
     assert second == 0
-    if target.exists():
-        assert "proofmesh-test" not in target.read_text(encoding="utf-8")
+    # Only the proofmesh entry disappears; the other server and the surrounding
+    # formatting come back byte for byte.
+    assert target.exists()
+    assert target.read_text(encoding="utf-8") == original
+    document = tomllib.loads(target.read_text(encoding="utf-8"))
+    assert document["mcp_servers"]["house-tools"] == {"command": "python",
+                                                      "args": ["-m", "house_tools"]}
     saved = json.loads((directory / "profile.json").read_text(encoding="utf-8"))
     assert saved["credential"] == token
     if unit_file is not None:
@@ -324,7 +344,63 @@ def test_uninstall_removes_mcp_and_service_keeps_token_and_is_idempotent(
     else:
         assert service_unit in removed_tasks
     assert all(item["host"] != host.origin for item in components.load()["clients"])
-    assert "设备凭据已保留" in capsys.readouterr().out
+    assert "设备凭据已保留" in first_output
+    # The repeat run must not claim it removed anything it did not.
+    assert "已移除" not in second_output
+    assert "已撤销" not in second_output
+    assert "设备凭据仍保留" in second_output
+
+
+# P1-2: --uninstall must revoke this Host's Verifier Worker unit and ledger
+# entry, while keeping the installed device token and artifacts.
+def test_uninstall_removes_worker_unit_and_keeps_token(sandbox, fake_host, monkeypatch, capsys):
+    from proofmesh_client import service
+
+    host = fake_host
+    host.roles = ["draft_verifier"]
+    release = _release(sandbox.tmp_path)
+    monkeypatch.setattr(client_setup.agent_discovery, "discover", lambda: [])
+    monkeypatch.setattr(client_setup, "probe_verifier_environment", _docker_environment)
+    monkeypatch.setattr(service.subprocess, "run",
+                        lambda *args, **kwargs: types.SimpleNamespace(
+                            returncode=0, stdout="", stderr=""))
+    unit_file = service.unit_dir() / "proofmesh-worker-gpu-1.service"
+    with host:
+        assert client_setup.main(["install", host.origin, "--yes", "--role", "verifier",
+                                  "--worker-release", str(release),
+                                  "--worker-name", "gpu-1"]) == 0
+        rows = components.load()["workers"]
+        if os.name == "nt":
+            # Windows Workers always start in manual mode: no scheduled task.
+            assert [(row["name"], row["service"], row.get("manual")) for row in rows] == [
+                ("gpu-1", "", True)]
+        else:
+            assert [(row["name"], row["service"]) for row in rows] == [
+                ("gpu-1", "proofmesh-worker-gpu-1")]
+        token = Path(rows[0]["token_file"])
+        assert token.exists()
+        assert unit_file.exists() == (os.name != "nt")
+        capsys.readouterr()
+
+        first = client_setup.main(["install", host.origin, "--uninstall", "--yes"])
+        first_output = capsys.readouterr().out
+        assert first == 0
+        if os.name == "nt":
+            assert "未注册服务单元" in first_output
+        else:
+            assert "已移除 1 个 Verifier Worker 服务单元。" in first_output
+        assert "Verifier Worker 的设备凭据与制品目录已保留" in first_output
+        assert "没有需要撤销的配置或服务" not in first_output
+        assert not unit_file.exists()
+        assert components.load()["workers"] == []
+        assert token.exists()  # INST-17 #6: uninstall keeps device credentials
+
+        second = client_setup.main(["install", host.origin, "--uninstall", "--yes"])
+        second_output = capsys.readouterr().out
+    assert second == 0
+    assert "已移除" not in second_output
+    assert "已撤销" not in second_output
+    assert "设备凭据仍保留" in second_output
 
 
 def test_install_connects_and_authorizes_before_probing_agents(

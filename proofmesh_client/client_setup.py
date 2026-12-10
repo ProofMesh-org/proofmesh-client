@@ -31,7 +31,7 @@ from .cli import main as cli_main
 from .util import atomic_write
 from .device_login import available_roles, enroll_device, enrollment_token, worker_roles
 from .components import record_client
-from .paths import profile_root
+from .paths import profile_root, worker_host_root
 from .provider import Connection
 from .service import remove_user_unit
 
@@ -404,15 +404,18 @@ def unregister_service(service):
     if os.name == "nt":
         env = dict(os.environ, PM_TASK=service)
         try:
-            powershell("""
+            output = powershell("""
 if (Get-ScheduledTask -TaskName $env:PM_TASK -ErrorAction SilentlyContinue) {
     Stop-ScheduledTask -TaskName $env:PM_TASK -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $env:PM_TASK -Confirm:$false
+    'True'
+} else {
+    'False'
 }
 """, env=env)
         except (OSError, subprocess.SubprocessError):
             return False
-        return True
+        return output.strip().lower() == "true"
     try:
         return remove_user_unit(service.removesuffix(".service"))
     except (OSError, subprocess.SubprocessError):
@@ -678,8 +681,19 @@ def installed_profiles(host):
     return found
 
 
+def _retained_worker_names(host):
+    """Worker names whose artifact/token directory survived a ledger cleanup."""
+    try:
+        return sorted(child.name for child in worker_host_root(host).iterdir() if child.is_dir())
+    except OSError:
+        return []
+
+
 def uninstall_agents(host):
+    host = host.rstrip("/")
     profiles = installed_profiles(host)
+    workers = [item for item in components.load()["workers"] if item.get("host") == host]
+    retained_workers = _retained_worker_names(host)
     root = profile_root() / "agent-backups"
     journal = agent_config.journal_dir(root, host)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -687,6 +701,11 @@ def uninstall_agents(host):
     for directory, service in sorted(profiles.items()):
         if service and unregister_service(service):
             services += 1
+    worker_services = 0
+    for item in workers:
+        service = item.get("service") or ""
+        if service and remove_user_unit(service):
+            worker_services += 1
     with installation_lock(root):
         protected_entries = agent_config.journal_entries(root)
         if journal.exists():
@@ -697,6 +716,8 @@ def uninstall_agents(host):
         removed, manual, skipped = agent_config.legacy_uninstall(
             agent_discovery.discover(), host, protected_paths, protected_entries)
     components.remove_clients(host)
+    for item in workers:
+        components.remove_worker(item["name"])
     for path in restored:
         print(f"已撤销 Agent 配置：{_display_path(path)}")
     for path, backup in conflicts:
@@ -712,9 +733,19 @@ def uninstall_agents(host):
               f"（{name or '未知条目'}；{reason}）", file=sys.stderr)
     if services:
         print(f"已移除 {services} 个客户端服务单元。")
-    if profiles:
-        print("设备凭据已保留；重新安装会沿用设备名并轮换凭据。")
-    if not (restored or conflicts or removed or manual or services or profiles):
+    if worker_services:
+        print(f"已移除 {worker_services} 个 Verifier Worker 服务单元。")
+    elif workers:
+        print(f"已移除 {len(workers)} 个 Verifier Worker 组件记录（未注册服务单元）。")
+    changed = bool(restored or conflicts or removed or manual or services or workers)
+    if changed:
+        if profiles:
+            print("设备凭据已保留；重新安装会沿用设备名并轮换凭据。")
+        if workers or retained_workers:
+            print("Verifier Worker 的设备凭据与制品目录已保留；重新部署会沿用设备名。")
+    elif profiles or retained_workers:
+        print("没有需要撤销的配置或服务；设备凭据仍保留，重新安装会沿用设备名。")
+    else:
         print("当前 Host 没有需要撤销的配置或服务。")
     return 1 if conflicts or manual else 0
 
