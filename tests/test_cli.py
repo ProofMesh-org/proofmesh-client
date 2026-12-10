@@ -271,3 +271,52 @@ def test_worker_enroll_writes_a_derived_device_token(capsys, fake_host, tmp_path
     assert token.read_text().strip() == enrollment_token(SETUP_TOKEN, "draft_verifier", "gpu-1")
     if __import__("os").name != "nt":
         assert token.stat().st_mode & 0o777 == 0o600
+
+
+def test_certificate_validates_digests_and_magic(capsys, fake_host, tmp_path):
+    import base64
+    import hashlib
+
+    lean_text = "theorem demo : True := by trivial\n"
+    kproof_bytes = cli.KPROOF_MAGIC + b"payload"
+    valid = {
+        "status": "READY",
+        "lean": lean_text,
+        "kproof": base64.b64encode(kproof_bytes).decode("ascii"),
+        "statement": "True",
+        "source_sha256": hashlib.sha256(lean_text.encode("utf-8")).hexdigest(),
+        "kproof_sha256": hashlib.sha256(kproof_bytes).hexdigest(),
+    }
+
+    with fake_host as host:
+        fake_host.get_results["/api/tasks/demo/certificate?download=1"] = (200, dict(valid))
+        out_ok = tmp_path / "cert-ok"
+        status, output = _run(capsys, ["certificate", "demo", "--url", host.origin, "--out-dir", str(out_ok)])
+        assert status == 0, output.err
+        assert (out_ok / "proof.lean").read_text(encoding="utf-8") == lean_text
+        assert (out_ok / "proof.kproof").read_bytes() == kproof_bytes
+        assert (out_ok / "statement.txt").read_text(encoding="utf-8") == "True"
+        assert (out_ok / "manifest.json").is_file()
+
+        bad_source = dict(valid, source_sha256="0" * 64)
+        fake_host.get_results["/api/tasks/demo/certificate?download=1"] = (200, bad_source)
+        out_bad_src = tmp_path / "cert-bad-src"
+        status, output = _run(capsys, ["certificate", "demo", "--url", host.origin, "--out-dir", str(out_bad_src)])
+        assert status == 1 and "certificate bundle digest or format mismatch" in output.err
+        assert not out_bad_src.exists()
+
+        bad_kproof = dict(valid, kproof_sha256="f" * 64)
+        fake_host.get_results["/api/tasks/demo/certificate?download=1"] = (200, bad_kproof)
+        out_bad_kp = tmp_path / "cert-bad-kp"
+        status, output = _run(capsys, ["certificate", "demo", "--url", host.origin, "--out-dir", str(out_bad_kp)])
+        assert status == 1 and "certificate bundle digest or format mismatch" in output.err
+        assert not out_bad_kp.exists()
+
+        no_magic = b"NOTKPRFpayload"
+        bad_magic = dict(valid, kproof=base64.b64encode(no_magic).decode("ascii"),
+                         kproof_sha256=hashlib.sha256(no_magic).hexdigest())
+        fake_host.get_results["/api/tasks/demo/certificate?download=1"] = (200, bad_magic)
+        out_bad_magic = tmp_path / "cert-bad-magic"
+        status, output = _run(capsys, ["certificate", "demo", "--url", host.origin, "--out-dir", str(out_bad_magic)])
+        assert status == 1 and "certificate bundle digest or format mismatch" in output.err
+        assert not out_bad_magic.exists()
