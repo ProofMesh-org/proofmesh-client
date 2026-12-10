@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -134,6 +135,26 @@ def test_worker_remove_deletes_files_and_entry(root, tmp_path):
     worker.remove("gpu-1")
     assert not Path(entry["artifact"]).parent.exists()
     assert components.load()["workers"] == []
+
+
+def test_worker_remove_keeps_the_worker_when_the_service_does_not_stop(root, tmp_path, monkeypatch):
+    """A Worker that does not stop must keep its artifacts and its ledger entry."""
+    token = tmp_path / "token"
+    token.write_text("verifier-token\n")
+    token.chmod(0o600)
+    source = release(tmp_path, "1.0.0")
+    entry = worker.install(source, "https://team.example", "gpu-1", "draft_verifier", token)
+    assert entry["service"]
+
+    def refuse(name):
+        raise subprocess.TimeoutExpired(cmd="systemctl", timeout=30)
+
+    monkeypatch.setattr(worker, "remove_user_unit", refuse)
+    with pytest.raises(subprocess.TimeoutExpired):
+        worker.remove("gpu-1")
+    assert Path(entry["artifact"]).exists()
+    assert Path(entry["token_file"]).exists()
+    assert any(row["type"] == "worker" and row["name"] == "gpu-1" for row in components.describe())
 
 
 def test_worker_install_accepts_tier_argv_without_image_args(root, tmp_path):

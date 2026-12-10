@@ -28,6 +28,7 @@ from .cli import main as cli_main
 from .util import atomic_write
 from .device_login import available_roles, enroll_device, enrollment_token, worker_roles
 from .components import record_client
+from .service import has_systemctl
 from .paths import profile_root
 from .provider import Connection
 
@@ -227,10 +228,15 @@ def command(directory, action):
     return [sys.executable, "-I", str(directory/"client.pyz"), action, str(directory)]
 
 
+def windows_host():
+    """Report whether this host registers background services as scheduled tasks."""
+    return os.name == "nt"
+
+
 def register_service(directory):
     name = "proofmesh-" + directory.name
     argv = command(directory, "run")
-    if os.name == "nt":
+    if windows_host():
         # Task names are machine-wide; the profile path includes the current user.
         name += "-" + hashlib.sha256(str(directory).encode()).hexdigest()[:8]
         env = dict(os.environ, PM_TASK=name, PM_EXE=argv[0], PM_ARGS=subprocess.list2cmdline(argv[1:]))
@@ -247,6 +253,10 @@ Start-Sleep -Seconds 2
 if ((Get-ScheduledTask -TaskName $env:PM_TASK).State -ne 'Running') { throw 'Task did not stay running' }
 """, env=env)
         return name
+    if not has_systemctl():
+        # macOS has no systemd user session, so a background service can never
+        # run there. Say so instead of failing on a missing systemctl binary.
+        raise ValueError("当前平台没有 systemd，无法注册后台 Prover 服务")
     units = Path(os.getenv("XDG_CONFIG_HOME") or Path.home()/".config")/"systemd/user"
     units.mkdir(parents=True, exist_ok=True)
     unit = name + ".service"
@@ -485,6 +495,18 @@ def uninstall_agents(host):
     return 1 if conflicts or manual else 0
 
 
+def background_supported(platform=None):
+    """Report whether this platform can host the background Prover service.
+
+    macOS only supports the interactive MCP roles; the background Prover needs
+    a systemd user session (Linux) or a scheduled task (Windows).
+    """
+    platform = sys.platform if platform is None else platform
+    if platform == "win32":
+        return True
+    return platform.startswith("linux") and has_systemctl()
+
+
 def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, role=None,
             with_verifier=False, worker_release=None, worker_name=None,
             worker_role="draft_verifier", worker_token_file=None):
@@ -502,8 +524,8 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
     if not with_verifier and any((*worker_options, worker_token_file)):
         raise ValueError("Verifier Worker 选项需要同时加 --with-verifier")
     print("团队 Host", host)
-    if sys.platform == "darwin":
-        print("提示：macOS 仅支持交互式 MCP（Planner / 交互式 Prover）；后台 Prover 需要 Linux 或 Windows。")
+    if not background_supported():
+        print("提示：当前平台仅支持交互式 MCP（Planner / 交互式 Prover）；后台 Prover 需要 Linux 或 Windows。")
     interactive = sys.stdin.isatty()
     agents = discover()
     selected = choose_agents(agents, clients)
@@ -519,7 +541,7 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
         key = {"codex": "codex", "claude-code": "claude"}.get(agent.client.id)
         if key and agent.executable and (os.name != "nt" or agent.executable.lower().endswith(".exe")):
             providers[key] = agent.executable
-    background = sys.platform.startswith("linux") or sys.platform == "win32"
+    background = background_supported()
     if role and not selected:
         return
     if not role and not selected and not (background and providers):
@@ -540,6 +562,8 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
     options = [(key, label) for key, label in ROLE_NAMES.items() if eligible[key]]
     if role:
         if not eligible[role]:
+            if role == "prover" and not background:
+                raise ValueError("当前平台不支持后台 Prover 服务，请改用 planner 或 interactive-prover")
             raise ValueError("当前成员没有所选角色的权限")
         roles = [role]
     else:
@@ -631,7 +655,9 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
 
 def prepare_profile(host, account, role, *, agents, providers, automatic):
     directory = profile_dir(host, account["member_id"], role)
-    if role not in ("planner", "interactive_prover") and os.name != "nt":
+    if role not in ("planner", "interactive_prover") and not windows_host():
+        if not has_systemctl():
+            raise ValueError("当前平台没有 systemd，无法安装后台 Prover 服务")
         subprocess.run(["systemctl", "--user", "show-environment"], check=True, stdout=subprocess.DEVNULL)
     device_file = directory/"profile.json"
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)

@@ -7,7 +7,18 @@ independent from the client process.
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
+
+
+def has_systemctl():
+    """Report whether this machine can drive a systemd user service.
+
+    macOS ships no systemd at all, so every systemctl call there raises
+    FileNotFoundError. Probing the binary keeps the callers from reading an
+    unsupported platform as a broken install.
+    """
+    return os.name != "nt" and shutil.which("systemctl") is not None
 
 
 def systemd_quote(value):
@@ -28,7 +39,9 @@ def unit_dir():
 
 def register_user_unit(name, description, argv):
     """Install and start a systemd --user unit; False where unsupported."""
-    if os.name == "nt":
+    if not has_systemctl():
+        # macOS has no systemd user session. Report "unsupported" instead of
+        # leaving behind a unit file that nothing can ever read.
         return False
     units = unit_dir()
     units.mkdir(parents=True, exist_ok=True)
@@ -42,9 +55,15 @@ def register_user_unit(name, description, argv):
 
 
 def remove_user_unit(name):
-    if os.name == "nt":
-        return False
+    """Stop and delete a systemd --user unit; True once the unit file is gone."""
     path = unit_dir() / (name + ".service")
+    if not has_systemctl():
+        # macOS has no systemd user session: drop a leftover unit file that
+        # nothing can run, without asking systemctl to do it.
+        path.unlink(missing_ok=True)
+        return True
+    # A unit that does not stop keeps its file: the caller then leaves the
+    # worker in place instead of dropping a still running process.
     for args in (["stop", path.name], ["disable", path.name]):
         subprocess.run(["systemctl", "--user", *args], check=False, timeout=30,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -55,7 +74,7 @@ def remove_user_unit(name):
 
 
 def restart_user_unit(name):
-    if os.name == "nt":
+    if not has_systemctl():
         return False
     try:
         result = subprocess.run(["systemctl", "--user", "restart", name + ".service"],
@@ -66,7 +85,7 @@ def restart_user_unit(name):
 
 
 def user_unit_status(name):
-    if os.name == "nt":
+    if not has_systemctl():
         return "manual"
     try:
         result = subprocess.run(["systemctl", "--user", "is-active", name + ".service"],
