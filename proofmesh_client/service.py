@@ -7,7 +7,18 @@ independent from the client process.
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
+
+
+def has_systemctl():
+    """Report whether this machine can drive a systemd user service.
+
+    macOS ships no systemd at all, so every systemctl call there raises
+    FileNotFoundError. Probing the binary keeps the callers from reading an
+    unsupported platform as a broken install.
+    """
+    return os.name != "nt" and shutil.which("systemctl") is not None
 
 
 def systemd_quote(value):
@@ -28,7 +39,9 @@ def unit_dir():
 
 def register_user_unit(name, description, argv):
     """Install and start a systemd --user unit; False where unsupported."""
-    if os.name == "nt":
+    if not has_systemctl():
+        # macOS has no systemd user session. Report "unsupported" instead of
+        # leaving behind a unit file that nothing can ever read.
         return False
     units = unit_dir()
     units.mkdir(parents=True, exist_ok=True)
@@ -45,12 +58,22 @@ def remove_user_unit(name):
     if os.name == "nt":
         return False
     path = unit_dir() / (name + ".service")
-    for args in (["stop", path.name], ["disable", path.name]):
-        subprocess.run(["systemctl", "--user", *args], check=False, timeout=30,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if has_systemctl():
+        for args in (["stop", path.name], ["disable", path.name]):
+            try:
+                subprocess.run(["systemctl", "--user", *args], check=False, timeout=30,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                break
+    # The unit file goes even where systemd is gone, so a leftover from an
+    # earlier install does not survive on macOS.
     path.unlink(missing_ok=True)
-    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, timeout=30,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if has_systemctl():
+        try:
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, timeout=30,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            pass
     return True
 
 

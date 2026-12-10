@@ -25,6 +25,10 @@ jobs:
             python: '3.13'
           - os: windows-latest
             python: '3.12'
+          # macOS ships no systemd; run one Python version there so the
+          # interactive-only client paths stay covered (ProofMesh#255).
+          - os: macos-latest
+            python: '3.11'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
