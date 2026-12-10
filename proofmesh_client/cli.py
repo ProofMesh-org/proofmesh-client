@@ -7,6 +7,7 @@ Host implementation.
 
 import argparse
 import base64
+import hashlib
 import json
 import math
 import os
@@ -29,6 +30,8 @@ from .http_transport import build_opener
 from .stdio import NoRedirect
 from .util import atomic_write
 from .validation import validate_host_url
+
+KPROOF_MAGIC = b"KPRF\x01"
 
 
 def print_json(value):
@@ -240,6 +243,11 @@ def task_certificate(args):
         source = result.pop("lean").encode("utf-8")
         proof = base64.b64decode(result.pop("kproof"), validate=True)
         statement = result.pop("statement")
+        if (hashlib.sha256(source).hexdigest() != result.get("source_sha256")
+                or hashlib.sha256(proof).hexdigest() != result.get("kproof_sha256")
+                or not proof.startswith(KPROOF_MAGIC)
+                or len(proof) <= len(KPROOF_MAGIC)):
+            raise ValueError("certificate bundle digest or format mismatch")
         destination = args.out_dir
         if destination.exists() or destination.is_symlink():
             raise FileExistsError("certificate output directory already exists")
