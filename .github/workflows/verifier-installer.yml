@@ -36,6 +36,11 @@ jobs:
           python -m PyInstaller --onefile --paths . --name "${ASSET%.exe}" scripts/verifier_installer.py
           "dist/$ASSET" --version
           "dist/$ASSET" https://team.example --dry-run
+      - name: Enroll a participant and compile a Mathlib proof
+        if: matrix.asset == 'verifier-linux-amd64'
+        env:
+          PYTHONPATH: .
+        run: python scripts/verifier/smoke.py dist/verifier-linux-amd64
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}

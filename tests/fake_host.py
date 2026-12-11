@@ -30,6 +30,8 @@ class FakeHost:
         self.requests = []
         self.mcp_calls = []
         self.issued = {}
+        self.verification_job = None
+        self.verification_receipt = None
         self._server = None
         self._thread = None
         self._lock = threading.Lock()
@@ -145,6 +147,23 @@ class FakeHost:
                 path = urlsplit(self.path).path
                 with owner._lock:
                     owner.requests.append(("POST", path, body))
+                if path.startswith("/api/verifiers/"):
+                    token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                    if owner.issued.get(token) != "draft_verifier":
+                        return self._send(403, {"error": "expected an enrolled draft verifier"})
+                    if path.endswith("/heartbeat"):
+                        return self._send(200, {"selfcheck_challenge": None})
+                    if path.endswith("/builds/claim"):
+                        return self._send(200, {"build": None})
+                    if path.endswith("/jobs/claim"):
+                        if body.get("only_own") is not True:
+                            return self._send(403, {"error": "draft claims require only_own"})
+                        with owner._lock:
+                            job, owner.verification_job = owner.verification_job, None
+                        return self._send(200, {"job": job})
+                    if path == "/api/verifiers/jobs/participant-fixture/complete":
+                        owner.verification_receipt = body["result"]
+                        return self._send(200, {"ok": True})
                 if path == "/auth/github/device/start":
                     return self._send(200, {"device_code": "dev", "user_code": "ABCD-1234",
                                             "expires_in": 900, "interval": 1})
