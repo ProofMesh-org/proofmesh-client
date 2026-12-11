@@ -108,7 +108,8 @@ def install(release, host, name, role, token_file, *, image, manifest=None, over
         return _install(release, host, name, role, token_file, image, manifest, override, previous)
 
 
-def _install(release, host, name, role, token_file, image, manifest, override, previous):
+def _install(release, host, name, role, token_file, image, manifest, override, previous,
+             *, preserve_config=False):
     from .worker import _artifact, read_token_file, release_manifest
 
     manifest = manifest or (release_manifest(release) if release is not None else None)
@@ -127,6 +128,11 @@ def _install(release, host, name, role, token_file, image, manifest, override, p
         artifact.chmod(0o644)
     tier = tier_of(manifest) if manifest else "basic"
     argv = container_argv(manifest, host, tier) if manifest else None
+    version = manifest["worker_version"] if manifest else IMAGE
+    if preserve_config:
+        tier = previous.get("tier", "basic")
+        version = previous["version"]
+        argv = _installed_argv(file, previous)
     token_path = directory / TOKEN_NAME
     with tempfile.TemporaryDirectory(dir=directory) as staging:
         candidate_token = Path(staging) / TOKEN_NAME
@@ -137,7 +143,7 @@ def _install(release, host, name, role, token_file, image, manifest, override, p
                         readiness=artifact is None and runtime_image.startswith(DEFAULT_REPOSITORY + "@"))
         os.replace(candidate_token, token_path)
     entry = {"name": name, "role": role, "host": host, "mode": "docker",
-             "version": manifest["worker_version"] if manifest else IMAGE,
+             "version": version,
              "project": project, "tier": tier, "image": image, "service": "",
              "compose_dir": str(directory), "compose_file": str(file),
              "bundle_override": artifact is not None, "token_file": str(token_path)}
@@ -166,7 +172,7 @@ def update(entry, release):
                             and image.startswith(DEFAULT_REPOSITORY + "@sha256:")):
                 image = prepare_image()
         updated = _install(release, entry["host"], name, entry["role"], entry["token_file"],
-                           image, manifest, override, entry)
+                           image, manifest, override, entry, preserve_config=manifest is None)
     return {**updated, "updated": True, "redeployed": True, "ok": True}
 
 
@@ -192,6 +198,22 @@ def _previous_document(file):
     return json.loads(text) if text.lstrip().startswith("{") else None
 
 
+def _installed_argv(file, entry):
+    document = _previous_document(file)
+    if document is not None:
+        service = next(iter(document["services"].values()))
+        # start() escapes dollar signs for Compose when it writes the new file.
+        return [item.replace("$$", "$") for item in service["command"]]
+
+    # Legacy YAML installations recorded the unescaped argv in the ledger.
+    argv = entry.get("argv")
+    if not argv:
+        raise ValueError("Cannot recover the installed Worker arguments; provide --release")
+    argv = argv.copy()
+    argv[argv.index("--token-file") + 1] = TOKEN_TARGET
+    return argv
+
+
 def start(host, file, token_path, image, role, artifact=None, *,
           previous=None, argv=None, readiness=True):
     document = _previous_document(file) if previous else None
@@ -209,9 +231,11 @@ def start(host, file, token_path, image, role, artifact=None, *,
              "--entrypoint", "cat", previous_image, TOKEN_TARGET], timeout=30)
     command = argv or ["--url", host, "--token-file", TOKEN_TARGET,
                        "--worker-id", project, "--tier", "basic", "--sandbox-external"]
-    command = [item.replace("$", "$$") for item in command
-               if item not in ("--only-own", "--admission")]
-    command.append("--admission" if role == "trusted_verifier" else "--only-own")
+    role_flags = ("--only-own", "--admission")
+    role_flag = "--admission" if role == "trusted_verifier" else "--only-own"
+    if [item for item in command if item in role_flags] != [role_flag]:
+        command = [item for item in command if item not in role_flags] + [role_flag]
+    command = [item.replace("$", "$$") for item in command]
     if "--worker-id" not in command:
         command.extend(["--worker-id", project])
     volumes = ["identity:/var/lib/proofmesh-device:ro"]

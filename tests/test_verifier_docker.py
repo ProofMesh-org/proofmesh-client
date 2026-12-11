@@ -485,6 +485,59 @@ def test_worker_update_redeploys_the_compose_project(home, fake_docker, fake_hos
     assert not compose_file.with_name("compose.next.json").exists()
 
 
+@pytest.mark.parametrize("legacy_yaml", [False, True])
+def test_update_without_release_preserves_installed_worker_config(home, fake_docker, legacy_yaml):
+    from proofmesh_client import cli
+    from proofmesh_client.paths import verifier_root
+
+    host = "https://team.example"
+    name = "heavy-worker"
+    role = "draft_verifier"
+    version = "1.2.3"
+    token = home / "device-token"
+    token.write_text(TOKEN_VALUE, encoding="utf-8")
+    token.chmod(0o600)
+    custom_args = ["--tier", "heavy", "--max-concurrency", "4",
+                   "--project-dir", "/project/$workspace"]
+    if legacy_yaml:
+        directory = verifier_root(name)
+        directory.mkdir(parents=True)
+        managed_token = directory / TOKEN_NAME
+        token.replace(managed_token)
+        file = directory / "compose.yml"
+        project = "proofmesh-verifier-heavy-worker"
+        argv = ["--url", host, "--token-file", "/run/proofmesh/token",
+                *custom_args, "--sandbox-external"]
+        file.write_text(f"name: {project}\nservices:\n  worker:\n"
+                        f"    command: {json.dumps(argv)}\n", encoding="utf-8")
+        entry = {"name": name, "mode": "docker", "host": host, "role": role,
+                 "image": HEAVY_IMAGE, "version": version, "tier": "heavy", "argv": argv,
+                 "project": project, "compose_file": str(file), "token_file": str(managed_token)}
+        components.upsert_worker(entry)
+    else:
+        source = release(home, runtime=image_runtime("heavy"), version=version,
+                         argv=["{python}", "-I", "{artifact}", *custom_args])
+        entry = docker_worker.install(source, host, name, role, token, image=HEAVY_IMAGE,
+                                     override=False)
+        file = Path(entry["compose_file"])
+        previous_command = compose_service(file.read_text(encoding="utf-8"))["command"]
+
+    assert cli.main(["worker", "update", "--name", name]) == 0
+    updated, = components.load()["workers"]
+    for key in ("tier", "version", "image", "project", "compose_file"):
+        assert updated[key] == entry[key]
+    service = compose_service(file.read_text(encoding="utf-8"))
+    assert service["image"] == HEAVY_IMAGE
+    if legacy_yaml:
+        assert service["command"] == [
+            "--url", host, "--token-file", TOKEN_TARGET,
+            "--tier", "heavy", "--max-concurrency", "4", "--project-dir", "/project/$$workspace",
+            "--sandbox-external", "--only-own", "--worker-id", project,
+        ]
+    else:
+        assert service["command"] == previous_command
+
+
 def newer_release(home):
     """A 1.1.0 hand-off that also changes the image reference."""
     return release(home, runtime={"backend": "lean", "tier": "basic",
