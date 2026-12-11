@@ -125,7 +125,32 @@ def test_profile_match_is_stable_and_warns(prompt_root, capsys):
         _write(prompt_root / name / "profile.json", json.dumps({"host": "https://host.example"}))
         _write(prompt_root / name / prompts.CONFIG_NAME, f'[common]\ntext = "{name}"\n')
     assert prompts.resolve(host="https://host.example").common.strip() == "aaa"
-    assert "2 profiles match" in capsys.readouterr().err
+    warning = capsys.readouterr().err
+    assert "2 profiles for" in warning
+    assert prompts.CONFIG_NAME in warning
+
+
+def test_profile_without_a_prompt_file_is_skipped(prompt_root, capsys):
+    _write(prompt_root / "aaa" / "profile.json", json.dumps({"host": "https://host.example"}))
+    _write(prompt_root / "zzz" / "profile.json", json.dumps({"host": "https://host.example"}))
+    _write(prompt_root / "zzz" / prompts.CONFIG_NAME,
+           '[common]\ntext = "PROFILE-Z"\n[tiers]\nS = "SECT-S-Z"\n')
+    _write(prompt_root / prompts.CONFIG_NAME, '[common]\ntext = "GLOBAL"\n')
+    config = prompts.resolve(host="https://host.example")
+    assert config.source == str(prompt_root / "zzz" / prompts.CONFIG_NAME)
+    assert config.common.strip() == "PROFILE-Z"
+    assert config.tiers["S"] == "SECT-S-Z"
+    assert capsys.readouterr().err == ""
+
+
+def test_profiles_without_prompt_files_fall_back_to_global(prompt_root, capsys):
+    for name in ("aaa", "bbb"):
+        _write(prompt_root / name / "profile.json", json.dumps({"host": "https://host.example"}))
+    _write(prompt_root / prompts.CONFIG_NAME, '[common]\ntext = "GLOBAL"\n')
+    config = prompts.resolve(host="https://host.example")
+    assert config.source == str(prompt_root / prompts.CONFIG_NAME)
+    assert config.common.strip() == "GLOBAL"
+    assert capsys.readouterr().err == ""
 
 
 def test_builtin_defaults_carry_each_tier(prompt_root):

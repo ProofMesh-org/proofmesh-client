@@ -113,7 +113,7 @@ def global_path():
 
 
 def profile_path(host):
-    """Return the prompt file of the profile whose Host matches ``host``, if any."""
+    """Return the prompt file of the matching profile that defines one, if any."""
     if not host:
         return None
     try:
@@ -136,13 +136,17 @@ def profile_path(host):
                 continue
         except ValueError:
             continue
-        matches.append(directory)
+        prompt_file = directory / CONFIG_NAME
+        # A matching profile without a prompt file must not hide a later one.
+        if not prompt_file.is_file():
+            continue
+        matches.append(prompt_file)
     if not matches:
         return None
     if len(matches) > 1:
-        print(f"Prover prompt: {len(matches)} profiles match {target}; "
-              f"using {matches[0].name}", file=sys.stderr)
-    return matches[0] / CONFIG_NAME
+        print(f"Prover prompt: {len(matches)} profiles for {target} provide {CONFIG_NAME}; "
+              f"using {matches[0].parent.name}", file=sys.stderr)
+    return matches[0]
 
 
 def resolve_path(explicit=None, host=None):
