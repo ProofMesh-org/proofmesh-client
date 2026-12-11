@@ -34,6 +34,38 @@ def root(tmp_path, monkeypatch):
     return tmp_path
 
 
+class FakeSystemctl:
+    """Record the exact ``systemctl --user`` argv and fail selected verbs.
+
+    It mirrors ``subprocess.run(..., check=True)``: a failing verb raises
+    CalledProcessError out of service.register_user_unit(), which is what the
+    restore path reacts to. ``active`` is the ``is-active`` answer, so a case can
+    model a unit a failed restart already stopped.
+    """
+
+    def __init__(self, fail=(), active="active"):
+        self.argv = []
+        self.fail = set(fail)
+        self.active = active
+
+    def __call__(self, argv, *, check=False, **_):
+        assert argv[:2] == ["systemctl", "--user"], argv
+        self.argv.append(list(argv))
+        verb = next((item for item in argv[2:] if not item.startswith("-")), "")
+        if verb == "is-active":
+            result = subprocess.CompletedProcess(
+                argv, 0 if self.active == "active" else 3, self.active + "\n", "")
+        else:
+            result = subprocess.CompletedProcess(argv, 1 if verb in self.fail else 0, "", "")
+        if check:
+            result.check_returncode()
+        return result
+
+    def verbs(self):
+        """The argv after ``--user``; the unit-less commands stay unit-less."""
+        return [argv[2:] for argv in self.argv]
+
+
 def test_worker_install_writes_private_token_and_ledger(root, tmp_path):
     token = tmp_path / "token"
     token.write_text("verifier-token\n")
@@ -239,6 +271,9 @@ def test_update_of_an_existing_service_that_cannot_restart_keeps_the_old_row(
     assert before["service"] == "proofmesh-worker-gpu-1"
 
     monkeypatch.setattr(worker, "register_user_unit", lambda *args, **kwargs: False)
+    # The restore path probes the unit before deciding whether it may start it;
+    # this case models "systemd cannot answer", where it must not restart.
+    monkeypatch.setattr(worker, "user_unit_status", lambda name: "unknown")
     with pytest.raises(ValueError) as failure:
         worker.install(release(tmp_path, "1.1.0", b"worker-v2"), "https://team.example",
                        "gpu-1", "draft_verifier", token)
@@ -248,9 +283,10 @@ def test_update_of_an_existing_service_that_cannot_restart_keeps_the_old_row(
     assert after == before
     assert after["service"] == "proofmesh-worker-gpu-1" and after.get("manual") is not True
     assert after["version"] == "1.0.0"
-    # The new artifact and token copy were written, so a retry or remove can use them.
-    assert Path(after["artifact"]).is_file()
-    assert Path(after["token_file"]).is_file()
+    # The old bytes are back on disk: the restored unit starts the version the
+    # surviving row describes, not the half-installed one.
+    assert Path(after["artifact"]).read_bytes() == b"worker-v1"
+    assert Path(after["token_file"]).read_text(encoding="utf-8") == "verifier-token"
 
 
 def test_first_install_that_cannot_register_still_records_a_manual_worker(
@@ -272,3 +308,227 @@ def test_first_install_that_cannot_register_still_records_a_manual_worker(
     retry = worker.install(source, "https://team.example", "gpu-1", "draft_verifier", token)
     assert retry["service"] == "" and retry["manual"] is True
     assert components.load()["workers"] == [retry]
+
+
+# Blocking (PR #17 round 4, zhu-chen 2026-12-11): a same-name reinstall wrote
+# the new artifact to its final path and the new token to the final token path
+# before it registered the unit. register_user_unit() restored the old unit
+# text on failure, but the bytes under it were the new release with the new
+# credential: the surviving ledger row described something else than what the
+# old unit would start. The cases below use a different artifact payload and a
+# different token on purpose, so "the files still exist" cannot pass.
+def _old_unit_path(entry):
+    return service.unit_dir() / (entry["service"] + ".service")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_failed_update_restores_the_old_artifact_token_and_unit(root, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    token_a = tmp_path / "token-a"
+    token_a.write_text("verifier-token-a\n")
+    token_a.chmod(0o600)
+    entry = worker.install(release(tmp_path, "1.0.0", b"worker-v1"), "https://team.example",
+                           "gpu-1", "draft_verifier", token_a)
+    assert Path(entry["artifact"]).read_bytes() == b"worker-v1"
+    # The unit the first install registered, as systemd would have it on disk.
+    unit_path = _old_unit_path(entry)
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    unit_path.write_bytes(service.unit_text("ProofMesh Worker gpu-1", entry["argv"]).encode())
+    old_unit = unit_path.read_bytes()
+    before = components.load()["workers"][0]
+
+    # A failed restart already stopped the old unit, so is-active reports failed.
+    fake = FakeSystemctl(fail=("restart",), active="failed")
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+    monkeypatch.setattr(service.subprocess, "run", fake)
+    monkeypatch.setattr(worker, "register_user_unit", service.register_user_unit)
+    restarts = []
+    monkeypatch.setattr(worker, "restart_user_unit",
+                        lambda name: restarts.append(name) or True)
+
+    token_b = tmp_path / "token-b"
+    token_b.write_text("verifier-token-b\n")
+    token_b.chmod(0o600)
+    with pytest.raises(ValueError) as failure:
+        worker.install(release(tmp_path, "1.1.0", b"worker-v2"), "https://team.example",
+                       "gpu-1", "draft_verifier", token_b)
+    assert "账本仍保留原来的服务记录" in str(failure.value)
+
+    # The ledger row survives field for field...
+    assert components.load()["workers"] == [before]
+    # ...and the bytes it points at are the old ones again: old artifact, old
+    # token, old unit text, and no rollback staging left behind.
+    managed = Path(entry["artifact"]).parent
+    assert Path(entry["artifact"]).read_bytes() == b"worker-v1"
+    assert Path(entry["token_file"]).read_text(encoding="utf-8") == "verifier-token-a"
+    if os.name != "nt":
+        assert Path(entry["token_file"]).stat().st_mode & 0o777 == 0o600
+    assert unit_path.read_bytes() == old_unit
+    assert sorted(item.name for item in managed.iterdir()) == ["token", "worker.pyz"]
+    # The failed run asked systemd for exactly these steps: is-enabled, then the
+    # three install steps (restart is the last one and it failed), then the
+    # restore of the old definition and its autostart link, then the probe that
+    # decides whether the stopped old unit has to be started again.
+    unit = entry["service"] + ".service"
+    assert fake.verbs() == [
+        ["is-enabled", unit],
+        ["daemon-reload"],
+        ["enable", unit],
+        ["restart", unit],
+        ["daemon-reload"],
+        ["disable", unit],
+        ["is-active", unit],
+    ]
+    # The failed restart had stopped the old unit, so it is started again now
+    # that the old bytes are back: the restored row is actually running again.
+    assert restarts == [entry["service"]]
+
+    # The surviving row is still actionable: remove stops the restored unit,
+    # deletes the unit file it names, and cleans the managed directory.
+    monkeypatch.setattr(worker, "remove_user_unit", service.remove_user_unit)
+    fake.fail = set()
+    fake.argv.clear()
+    worker.remove("gpu-1")
+    assert ["stop", entry["service"] + ".service"] in fake.verbs()
+    assert ["daemon-reload"] in fake.verbs()
+    assert not unit_path.exists()
+    assert not managed.exists()
+    assert components.load()["workers"] == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_first_install_failure_removes_what_this_run_created(root, tmp_path, monkeypatch):
+    """No ledger row: a failed run owns no files and no unit, so both are gone."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    fake = FakeSystemctl()
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+    monkeypatch.setattr(service.subprocess, "run", fake)
+    monkeypatch.setattr(worker, "register_user_unit", service.register_user_unit)
+    monkeypatch.setattr(worker, "remove_user_unit", service.remove_user_unit)
+
+    def cannot_record(entry):
+        raise OSError("cannot write the ledger")
+
+    monkeypatch.setattr(worker, "_record", cannot_record)
+    token = tmp_path / "token"
+    token.write_text("verifier-token\n")
+    token.chmod(0o600)
+    with pytest.raises(OSError, match="cannot write the ledger"):
+        worker.install(release(tmp_path, "1.0.0"), "https://team.example", "gpu-1",
+                       "draft_verifier", token)
+
+    # Nothing survives that a later remove could not find: no artifact, no token
+    # copy, no managed directory, no enabled unit, no ledger row.
+    assert not worker.worker_root("https://team.example", "gpu-1").exists()
+    units = service.unit_dir()
+    assert not units.exists() or not list(units.glob("proofmesh-worker-*"))
+    assert components.load()["workers"] == []
+    assert ["stop", "proofmesh-worker-gpu-1.service"] in fake.verbs()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_successful_update_publishes_the_new_bytes_and_cleans_the_backup(
+        root, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    token_a = tmp_path / "token-a"
+    token_a.write_text("verifier-token-a\n")
+    token_a.chmod(0o600)
+    worker.install(release(tmp_path, "1.0.0", b"worker-v1"), "https://team.example",
+                   "gpu-1", "draft_verifier", token_a)
+
+    fake = FakeSystemctl()
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+    monkeypatch.setattr(service.subprocess, "run", fake)
+    monkeypatch.setattr(worker, "register_user_unit", service.register_user_unit)
+    token_b = tmp_path / "token-b"
+    token_b.write_text("verifier-token-b\n")
+    token_b.chmod(0o600)
+    entry = worker.install(release(tmp_path, "1.1.0", b"worker-v2"), "https://team.example",
+                           "gpu-1", "draft_verifier", token_b)
+
+    assert Path(entry["artifact"]).read_bytes() == b"worker-v2"
+    assert Path(entry["token_file"]).read_text(encoding="utf-8") == "verifier-token-b"
+    assert components.load()["workers"] == [entry]
+    managed = Path(entry["artifact"]).parent
+    # The new bytes are live and the rollback snapshot is gone with the install.
+    assert sorted(item.name for item in managed.iterdir()) == ["token", "worker.pyz"]
+    # The unit now starts the new argv for the same artifact and token paths.
+    assert _old_unit_path(entry).read_bytes() == service.unit_text(
+        "ProofMesh Worker gpu-1", entry["argv"]).encode()
+
+
+# restart is the last install step, so a failed registration never leaves the
+# new definition started. The one exception is a failure *after* registration
+# (the ledger write): there the live process already runs the new bytes, so the
+# byte rollback needs one best-effort restart to bring it back to the old
+# release. A failed registration must not restart an old process that is still
+# running: systemd just rejected the new definition, and a second restart could
+# stop a service it cannot start again. A registration failure that already
+# stopped the unit (a failed restart) is the third case: the probe lets the
+# rollback start it again on the restored bytes.
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_update_that_fails_after_registration_restarts_the_restored_bytes(
+        root, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    token_a = tmp_path / "token-a"
+    token_a.write_text("verifier-token-a\n")
+    token_a.chmod(0o600)
+    entry = worker.install(release(tmp_path, "1.0.0", b"worker-v1"), "https://team.example",
+                           "gpu-1", "draft_verifier", token_a)
+
+    fake = FakeSystemctl()
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+    monkeypatch.setattr(service.subprocess, "run", fake)
+    monkeypatch.setattr(worker, "register_user_unit", service.register_user_unit)
+    restarts = []
+    monkeypatch.setattr(worker, "restart_user_unit",
+                        lambda name: restarts.append(name) or True)
+
+    def cannot_record(row):
+        raise OSError("cannot write the ledger")
+
+    monkeypatch.setattr(worker, "_record", cannot_record)
+    token_b = tmp_path / "token-b"
+    token_b.write_text("verifier-token-b\n")
+    token_b.chmod(0o600)
+    with pytest.raises(OSError, match="cannot write the ledger"):
+        worker.install(release(tmp_path, "1.1.0", b"worker-v2"), "https://team.example",
+                       "gpu-1", "draft_verifier", token_b)
+
+    # The registration had already run enable and restart, so the running
+    # process has to be restarted onto the bytes the old row describes.
+    assert restarts == [entry["service"]]
+    assert (["enable", entry["service"] + ".service"] in fake.verbs()
+            and ["restart", entry["service"] + ".service"] in fake.verbs())
+    assert Path(entry["artifact"]).read_bytes() == b"worker-v1"
+    assert Path(entry["token_file"]).read_text(encoding="utf-8") == "verifier-token-a"
+    assert components.load()["workers"] == [entry]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_failed_registration_does_not_restart_the_old_process(root, tmp_path, monkeypatch):
+    """A rejected definition is not restarted while the old process still runs."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    token_a = tmp_path / "token-a"
+    token_a.write_text("verifier-token-a\n")
+    token_a.chmod(0o600)
+    entry = worker.install(release(tmp_path, "1.0.0", b"worker-v1"), "https://team.example",
+                           "gpu-1", "draft_verifier", token_a)
+
+    restarts = []
+    monkeypatch.setattr(worker, "restart_user_unit",
+                        lambda name: restarts.append(name) or True)
+    # daemon-reload or enable failed: the old process was never stopped.
+    monkeypatch.setattr(worker, "user_unit_status", lambda name: "active")
+    monkeypatch.setattr(worker, "register_user_unit", lambda *args, **kwargs: False)
+    token_b = tmp_path / "token-b"
+    token_b.write_text("verifier-token-b\n")
+    token_b.chmod(0o600)
+    with pytest.raises(ValueError):
+        worker.install(release(tmp_path, "1.1.0", b"worker-v2"), "https://team.example",
+                       "gpu-1", "draft_verifier", token_b)
+
+    assert restarts == []
+    assert Path(entry["artifact"]).read_bytes() == b"worker-v1"
+    assert Path(entry["token_file"]).read_text(encoding="utf-8") == "verifier-token-a"
+    assert components.load()["workers"] == [entry]

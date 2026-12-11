@@ -1208,14 +1208,18 @@ def _install_worker_service(host, sandbox, monkeypatch, *, name="gpu-1"):
                                  token=token, row=row)
 
 
-def _reinstall_command(host, sandbox, state, *, name="gpu-1", release=None):
-    """The same install again, from a newer release, for the failure cases."""
+def _reinstall_command(host, sandbox, state, *, name="gpu-1", release=None, token=None):
+    """The same install again, from a newer release, for the failure cases.
+
+    ``token`` lets a case rotate the device credential: the managed token copy
+    then differs from the one the surviving ledger row describes.
+    """
     if release is None:
         release = _release(sandbox.tmp_path, name="worker-release-2", version="1.1.0",
                            payload=b"worker-v2")
     return ["install", host.origin, "--yes", "--role", "verifier", "--verifier-mode", "direct",
             "--lean-dir", str(state.project), "--worker-release", str(release),
-            "--worker-name", name, "--worker-token-file", str(state.token)]
+            "--worker-name", name, "--worker-token-file", str(token or state.token)]
 
 
 # Blocking (PR #17 round 3, zhu-chen 2026-12-11): a failed update of an
@@ -1232,9 +1236,15 @@ def test_installer_fails_an_update_that_cannot_register_and_keeps_the_service_ro
         state = _install_worker_service(host, sandbox, monkeypatch)
         capsys.readouterr()
         old_unit_bytes = state.unit_file.read_bytes()
+        old_artifact = Path(state.row["artifact"]).read_bytes()
+        # A rotated device credential: the managed token copy must be the old
+        # one again, because the restored unit still starts against the old Host.
+        rotated = sandbox.tmp_path / "worker-token-rotated"
+        rotated.write_text("verifier-token-rotated\n")
+        rotated.chmod(0o600)
         state.fake.fail = {"restart"}
 
-        status = client_setup.main(_reinstall_command(host, sandbox, state))
+        status = client_setup.main(_reinstall_command(host, sandbox, state, token=rotated))
 
         captured = capsys.readouterr()
         assert status == 1
@@ -1246,8 +1256,11 @@ def test_installer_fails_an_update_that_cannot_register_and_keeps_the_service_ro
         assert row == state.row
         assert row["service"] == state.unit and row.get("manual") is not True
         assert row["version"] == "1.0.0"
-        # The new artifact and token copy are on disk so a retry or remove works.
-        assert Path(row["artifact"]).is_file()
+        # The bytes under the restored unit are the ones the row describes: old
+        # artifact payload (the retry ships b"worker-v2") and old token, not the
+        # half-installed release.
+        assert old_artifact == b"fake-worker"
+        assert Path(row["artifact"]).read_bytes() == old_artifact
         assert Path(row["token_file"]).read_text(encoding="utf-8") == "verifier-token"
 
 
