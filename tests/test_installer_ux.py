@@ -749,3 +749,265 @@ def test_macos_verifier_worker_reports_a_manual_service(macos, sandbox, fake_hos
     assert worker["service"] == "" and worker["manual"] is True
     units = Path(os.environ["XDG_CONFIG_HOME"]) / "systemd/user"
     assert not units.exists()
+
+
+# Blocking (PR #17 review): replacing an existing systemd unit must not delete
+# the service definition the user already had. register_user_unit() snapshots
+# the old content and the is-enabled verdict before the atomic replace,
+# restores both after a failed daemon-reload/enable/restart, and only a first
+# install removes the unit it added. A failed update still returns False, so
+# the callers keep recording the Worker as manual.
+UNIT_NAME = "proofmesh-worker-gpu-1"
+OLD_UNIT = (b"[Unit]\nDescription=old worker \xe4\xb8\xad\xe6\x96\x87\n"
+            b"[Service]\nExecStart=/usr/bin/old-worker\n"
+            b"[Install]\nWantedBy=default.target\n")
+STATIC_UNIT = OLD_UNIT.replace(b"[Install]\nWantedBy=default.target\n", b"")
+
+
+class FakeSystemctl:
+    """Minimal systemctl --user stand-in that derives state like systemd does.
+
+    A symlinked unit is masked, a unit without [Install] is static, and the
+    default.target.wants link decides enabled vs disabled. enable/disable add
+    and remove that link, and is-enabled mirrors systemd 257's output and exit
+    codes (0 for enabled and static, 1 for disabled/masked, 4 for not-found).
+    """
+
+    def __init__(self, units, *, fail=()):
+        self.units = units
+        self.wants = units / "default.target.wants"
+        self.fail = set(fail)
+        self.calls = []
+
+    def state(self, unit):
+        path = self.units / unit
+        if path.is_symlink():
+            return "masked"
+        if not path.exists():
+            return "not-found"
+        if b"[Install]" not in path.read_bytes():
+            return "static"
+        return "enabled" if (self.wants / unit).exists() else "disabled"
+
+    def __call__(self, argv, **kwargs):
+        assert argv[:2] == ["systemctl", "--user"], argv
+        action, *rest = argv[2:]
+        unit = rest[0] if rest else ""
+        self.calls.append((action, unit))
+        if action in self.fail:
+            return types.SimpleNamespace(returncode=1, stdout="raw-stdout",
+                                         stderr="raw-stderr")
+        if action == "is-enabled":
+            state = self.state(unit)
+            return types.SimpleNamespace(
+                returncode=0 if state in ("enabled", "static")
+                else (4 if state == "not-found" else 1),
+                stdout=state + "\n", stderr="")
+        if action == "enable":
+            self.wants.mkdir(parents=True, exist_ok=True)
+            link = self.wants / unit
+            link.unlink(missing_ok=True)
+            os.symlink(self.units / unit, link)
+        elif action == "disable":
+            # systemd 257 ignores disable for a masked unit.
+            if not (self.units / unit).is_symlink():
+                (self.wants / unit).unlink(missing_ok=True)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
+def _unit_harness(sandbox, monkeypatch, *, enabled=False, fail=(), existing=OLD_UNIT):
+    """Put an old unit on disk and let the fake systemctl drive the update."""
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+    units = service.unit_dir()
+    path = units / (UNIT_NAME + ".service")
+    if existing is not None:
+        units.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(existing)
+    if enabled:
+        (units / "default.target.wants").mkdir(parents=True, exist_ok=True)
+        os.symlink(path, units / "default.target.wants" / path.name)
+    fake = FakeSystemctl(units, fail=fail)
+    monkeypatch.setattr(service.subprocess, "run", fake)
+    return path, fake
+
+
+def _unit_tree(units):
+    """Top-level unit file names; default.target.wants is a directory."""
+    return sorted(item.name for item in units.iterdir() if not item.is_dir())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_first_install_failure_removes_only_the_unit_this_run_added(sandbox, monkeypatch):
+    """A first install keeps #20's promise: a failed run leaves no orphan unit."""
+    path, fake = _unit_harness(sandbox, monkeypatch, fail=("restart",), existing=None)
+    assert service.register_user_unit(UNIT_NAME, "probe", ["/usr/bin/probe"]) is False
+    assert not path.exists()
+    # The atomic write leaves no temporary unit behind either, and the
+    # autostart link enable created goes with the unit it pointed at.
+    assert _unit_tree(service.unit_dir()) == []
+    assert fake.state(UNIT_NAME + ".service") == "not-found"
+    assert ("restart", UNIT_NAME + ".service") in fake.calls
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_update_failure_restores_the_old_definition_and_enablement(sandbox, monkeypatch):
+    unit = UNIT_NAME + ".service"
+    path, fake = _unit_harness(sandbox, monkeypatch, enabled=True, fail=("restart",))
+    assert service.register_user_unit(UNIT_NAME, "new worker", ["/usr/bin/new"]) is False
+    assert path.read_bytes() == OLD_UNIT           # byte for byte, not rewritten
+    assert fake.state(unit) == "enabled"           # the autostart link is back
+    assert sum(1 for action, target in fake.calls
+               if action == "enable" and target == unit) == 2  # install + restore
+    assert _unit_tree(service.unit_dir()) == [unit]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_update_failure_keeps_a_disabled_unit_disabled(sandbox, monkeypatch):
+    """The failed update enabled the new definition; the old one stays disabled."""
+    unit = UNIT_NAME + ".service"
+    path, fake = _unit_harness(sandbox, monkeypatch, fail=("restart",))
+    assert service.register_user_unit(UNIT_NAME, "new worker", ["/usr/bin/new"]) is False
+    assert path.read_bytes() == OLD_UNIT
+    assert fake.state(unit) == "disabled"
+    assert ("disable", unit) in fake.calls
+    # The verdict comes from systemd before the definition is replaced.
+    assert fake.calls[0] == ("is-enabled", unit)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_update_failure_at_daemon_reload_still_restores_the_old_unit(sandbox, monkeypatch):
+    unit = UNIT_NAME + ".service"
+    path, fake = _unit_harness(sandbox, monkeypatch, enabled=True,
+                               fail=("daemon-reload",))
+    assert service.register_user_unit(UNIT_NAME, "new worker", ["/usr/bin/new"]) is False
+    assert path.read_bytes() == OLD_UNIT
+    assert fake.state(unit) == "enabled"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_static_unit_is_not_treated_as_enabled(sandbox, monkeypatch):
+    """systemd 257 exits 0 for is-enabled=static; only enabled means enabled."""
+    unit = UNIT_NAME + ".service"
+    path, fake = _unit_harness(sandbox, monkeypatch, existing=STATIC_UNIT,
+                               fail=("restart",))
+    assert service.register_user_unit(UNIT_NAME, "new worker", ["/usr/bin/new"]) is False
+    assert path.read_bytes() == STATIC_UNIT
+    assert fake.state(unit) == "static"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_update_success_replaces_the_definition_and_restarts(sandbox, monkeypatch):
+    unit = UNIT_NAME + ".service"
+    path, fake = _unit_harness(sandbox, monkeypatch)
+    assert service.register_user_unit(UNIT_NAME, "new worker", ["/usr/bin/new"]) is True
+    assert path.read_bytes() == service.unit_text("new worker", ["/usr/bin/new"]).encode()
+    assert fake.state(unit) == "enabled"
+    assert ("restart", unit) in fake.calls
+    assert _unit_tree(service.unit_dir()) == [unit]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_update_failure_restores_a_masked_unit_as_a_mask(sandbox, monkeypatch):
+    """A mask is a symlink, not file content: restoring bytes would unmask it."""
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+    units = service.unit_dir()
+    units.mkdir(parents=True)
+    path = units / (UNIT_NAME + ".service")
+    os.symlink("/dev/null", path)
+    unit = UNIT_NAME + ".service"
+    fake = FakeSystemctl(units, fail=("restart",))
+    monkeypatch.setattr(service.subprocess, "run", fake)
+    assert service.register_user_unit(UNIT_NAME, "new worker", ["/usr/bin/new"]) is False
+    assert path.is_symlink() and os.readlink(path) == "/dev/null"
+    assert fake.state(unit) == "masked"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_failed_restore_is_best_effort_and_never_logs_paths(sandbox, monkeypatch, caplog):
+    """A restore that itself fails logs the action and kind, never the path."""
+    path, fake = _unit_harness(sandbox, monkeypatch, enabled=True, fail=("restart",))
+    real_replace = os.replace
+    replacements = []
+
+    def flaky_replace(source, target):
+        replacements.append(target)
+        if len(replacements) == 2:  # the install write, then the restore attempt
+            raise OSError("raw restore output " + str(target))
+        return real_replace(source, target)
+
+    monkeypatch.setattr(service.os, "replace", flaky_replace)
+    with caplog.at_level(logging.DEBUG, logger=service.LOG.name):
+        assert service.register_user_unit(UNIT_NAME, "new worker", ["/usr/bin/new"]) is False
+    assert len(replacements) == 2
+    assert "restore unit definition failed with OSError" in caplog.text
+    assert str(path) not in caplog.text and "raw restore output" not in caplog.text
+    # The new definition stays because the old bytes could not be written back;
+    # the caller still learns the registration failed (False above).
+    assert path.read_bytes() == service.unit_text("new worker", ["/usr/bin/new"]).encode()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_unanswerable_is_enabled_restores_the_definition_without_guessing(
+        sandbox, monkeypatch, caplog):
+    """If systemd cannot answer is-enabled, restore the file but not a guess."""
+    unit = UNIT_NAME + ".service"
+    path, fake = _unit_harness(sandbox, monkeypatch, enabled=True, fail=("restart",))
+
+    def no_is_enabled(argv, **kwargs):
+        if argv[2] == "is-enabled":
+            raise subprocess.TimeoutExpired(cmd="systemctl", timeout=10)
+        return fake(argv, **kwargs)
+
+    monkeypatch.setattr(service.subprocess, "run", no_is_enabled)
+    with caplog.at_level(logging.DEBUG, logger=service.LOG.name):
+        assert service.register_user_unit(UNIT_NAME, "new worker", ["/usr/bin/new"]) is False
+    assert path.read_bytes() == OLD_UNIT
+    # Which enablement the old unit had is unknown, so the restore changes
+    # nothing there instead of guessing (and possibly killing autostart).
+    assert ("disable", unit) not in fake.calls
+    assert "systemctl --user is-enabled failed with TimeoutExpired" in caplog.text
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_failed_update_keeps_the_worker_manual_and_the_old_unit(sandbox, monkeypatch):
+    """worker.install()'s ledger stays truthful after the old unit is restored."""
+    unit = UNIT_NAME + ".service"
+    path, fake = _unit_harness(sandbox, monkeypatch, enabled=True, fail=("restart",))
+    token = sandbox.tmp_path / "worker-token"
+    token.write_text("verifier-token\n")
+    token.chmod(0o600)
+    entry = worker_component.install(_release(sandbox.tmp_path), "https://team.example",
+                                     "gpu-1", "draft_verifier", token)
+    # register_user_unit() returned False, so nothing claims a service...
+    assert entry["service"] == "" and entry["manual"] is True
+    assert [row.get("service") for row in components.load()["workers"]] == [""]
+    # ...while the unit the user had is still there, enabled.
+    assert path.read_bytes() == OLD_UNIT
+    assert fake.state(unit) == "enabled"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_installer_reports_the_restored_unit_as_manual(sandbox, fake_host, monkeypatch,
+                                                       capsys):
+    """The installer message follows the ledger, not the restored file on disk."""
+    unit = UNIT_NAME + ".service"
+    path, fake = _unit_harness(sandbox, monkeypatch, enabled=True, fail=("restart",))
+    monkeypatch.setattr(client_setup, "has_systemctl", lambda: True)
+    monkeypatch.setattr(client_setup, "install_runtime", lambda directory: None)
+    monkeypatch.setattr(client_setup, "protect", lambda value: value)
+    monkeypatch.setattr(client_setup, "unprotect", lambda value: value)
+    monkeypatch.setattr(client_setup, "probe_verifier_environment",
+                        lambda: _environment(docker=True))
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        status = client_setup.main(["install", host.origin, "--yes", "--role", "verifier",
+                                    "--worker-release", str(_release(sandbox.tmp_path)),
+                                    "--worker-name", "gpu-1"])
+    captured = capsys.readouterr()
+    assert status == 0, captured.out + captured.err
+    worker = components.load()["workers"][0]
+    assert worker["service"] == "" and worker["manual"] is True
+    assert "手动启动" in captured.out
+    assert UNIT_NAME not in captured.out   # only the ledger decides the message
+    assert path.read_bytes() == OLD_UNIT
+    assert fake.state(unit) == "enabled"
