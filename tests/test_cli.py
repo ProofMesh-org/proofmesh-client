@@ -78,7 +78,7 @@ def test_upgrade_check_reads_host_bundle(capsys, fake_host, tmp_path):
         status, output = _run(capsys, ["upgrade", "--url", host.origin, "--check", "--json"])
         assert status == 0
         document = json.loads(output.out)
-        assert document["target_version"] == "2.15.0"
+        assert document["target_version"] == bundle.__version__
         assert document["update_available"] is False
 
 

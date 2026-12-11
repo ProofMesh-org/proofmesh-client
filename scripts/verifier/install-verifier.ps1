@@ -1,5 +1,5 @@
 #requires -Version 5.1
-param([Parameter(Mandatory)][string]$TeamUrl)
+param([Parameter(Mandatory)][string]$TeamUrl, [switch]$Status)
 $ErrorActionPreference = 'Stop'
 docker compose version | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Docker Compose v2 is required.' }
@@ -11,7 +11,9 @@ $file = Join-Path ([IO.Path]::GetTempPath()) ("proofmesh-verifier-" + [guid]::Ne
 try {
     $asset = "verifier-windows-" + $arch.ToLowerInvariant() + ".exe"
     Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/ProofMesh-org/proofmesh-client/releases/download/__TAG__/$asset" -OutFile $file
-    & $file $TeamUrl
+    $arguments = @($TeamUrl)
+    if ($Status) { $arguments += "--status" }
+    & $file @arguments
     if ($LASTEXITCODE -ne 0) { throw "Verifier setup exited with code $LASTEXITCODE." }
 } finally {
     if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }

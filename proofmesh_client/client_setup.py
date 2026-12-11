@@ -1043,11 +1043,12 @@ def install_worker_release(host, setup, account, *, release, name, role, token_f
         # worker.install() carries token_file, so printing any of its fields would
         # leak a value derived from the Worker device token (clear-text logging).
         version = release_manifest(source)["worker_version"] if source is not None else docker_worker.IMAGE
-        install_worker(release=source, host=host, name=str(name), role=role,
+        entry = install_worker(release=source, host=host, name=str(name), role=role,
                        token_file=token_file, project_dir=project_dir, image=image)
         if docker:
-            scope = ("团队 L1：已上报心跳，等待 Host 准入" if role == "trusted_verifier"
-                     else "仅本人草稿；团队 L1 需由管理员授予可信算力权限")
+            scope = docker_worker.host_status(entry)
+            if role == "draft_verifier":
+                scope += "；贡献团队 L1 请管理员授予可信算力权限"
             return {"version": version, "service": f"Docker Compose · {scope}"}
         return {"version": version, "service": _registered_worker_unit(str(name))}
     finally:

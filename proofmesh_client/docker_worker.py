@@ -1,5 +1,6 @@
 """Start independent participants using the Engine's published Goldbach image."""
 
+from pathlib import Path
 import json
 import subprocess
 import uuid
@@ -97,3 +98,24 @@ def status(file):
     except (OSError, subprocess.SubprocessError):
         return "unknown"
     return "running" if result.stdout.strip() else "stopped"
+
+def host_status(entry):
+    """Report the Host's own probe result for this device, never pool-wide capacity."""
+    from .provider import Connection
+
+    scope = "仅本人草稿" if entry["role"] == "draft_verifier" else "团队 L1 · 等待 Host 准入"
+    try:
+        worker_id = json.loads(Path(entry["compose_file"]).read_text(encoding="utf-8"))["name"]
+        token = Path(entry["token_file"]).read_text(encoding="utf-8").strip()
+        snapshot = Connection(entry["host"], token).request("/api/verifiers")
+        worker = next((row for row in snapshot.get("workers", []) if row.get("worker_id") == worker_id), None)
+        if worker is None:
+            return scope + " · Host 尚未列出本设备"
+        if worker.get("status") != "ONLINE":
+            return scope + " · Host 未报告在线"
+        probe = (worker.get("capability_health") or {}).get("L1_MATHLIB", "等待自检")
+        if entry["role"] == "trusted_verifier" and worker.get("trusted") and probe == "HEALTHY":
+            scope = "团队 L1 · Host 已确认可信身份和 Mathlib 自检"
+        return f"{scope} · Mathlib: {probe} · Host 累计完成 {worker.get('jobs_completed', 0)} 项"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return scope + " · Host 状态暂不可读"
