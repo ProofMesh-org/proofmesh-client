@@ -165,17 +165,22 @@ def _install_component(release, host, name, role, token_file, python, service, p
     if artifact is not None:
         _write_private(artifact, data)
     token_path = directory / "token"
-    _write_private(token_path, token.encode("utf-8"))
-    os.chmod(token_path, 0o600) if os.name != "nt" else None
     if image:
         if artifact is not None:
             artifact.chmod(0o644)  # Public release mounted read-only by the container UID.
-        file = docker_worker.start(host, directory, token_path, image, role, artifact)
+        # Keep the active token available for status checks and update retries.
+        with tempfile.TemporaryDirectory(dir=directory) as staging:
+            candidate_token = Path(staging) / "token"
+            _write_private(candidate_token, token.encode("utf-8"))
+            file = docker_worker.start(host, directory, candidate_token, image, role, artifact)
+            os.replace(candidate_token, token_path)
         entry = {"name": name, "role": role, "host": host, "version": manifest["worker_version"] if manifest else docker_worker.IMAGE,
                  "compose_file": str(file), "image": image, "bundle_override": bool(manifest), "artifact": str(artifact or file), "token_file": str(token_path),
                  "service": "", "updated_at": datetime.now(timezone.utc).isoformat()}
         _record(entry)
         return entry
+    _write_private(token_path, token.encode("utf-8"))
+    os.chmod(token_path, 0o600) if os.name != "nt" else None
     argv = _argv(manifest, python or sys.executable, artifact, host, token_path, project)
     service_name = "proofmesh-worker-" + name if service else ""
     entry = {

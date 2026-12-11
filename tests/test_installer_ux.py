@@ -684,6 +684,7 @@ def test_default_docker_install_reuses_local_identity_and_only_runs_verifier(tmp
     from proofmesh_client import docker_worker
 
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: b"fixture")
     token = tmp_path / "fixture-token"
     token.write_text("fixture")
     def installed(directory):
@@ -699,6 +700,7 @@ def test_default_docker_install_reuses_local_identity_and_only_runs_verifier(tmp
     service = first["services"]["verifier"]
     assert "depends_on" not in service and "ports" not in service
     assert "--url" in service["command"] and "https://team.example" in service["command"]
+    assert "--admission" in service["command"] and "--only-own" in service["command"]
     assert "healthcheck" in service
 
 
@@ -790,23 +792,44 @@ def test_macos_verifier_worker_reports_a_manual_service(macos, sandbox, fake_hos
     assert not units.exists()
 
 
-def test_failed_docker_update_restarts_previous_image(tmp_path, monkeypatch):
+def test_failed_docker_rotation_restarts_previous_image_with_previous_token(sandbox, monkeypatch):
     from proofmesh_client import docker_worker
-    token = tmp_path / "token"
-    token.write_text("fixture")
-    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: None)
-    file = docker_worker.start("https://team.example", tmp_path, token, "previous", "draft_verifier")
-    previous = file.read_bytes()
+    host = "https://team.example"
+    token = sandbox.tmp_path / "token"
+    token.write_text("previous-fixture")
+    token.chmod(0o600)
+    volume_tokens = {}
     starts = []
+
+    def bootstrap(argv, *, input, check):
+        volume = argv[argv.index("--mount") + 1].split(",")[1]
+        volume_tokens[volume] = input
+
+    def read_volume(argv):
+        volume = argv[argv.index("--mount") + 1].split(",")[1]
+        assert argv[argv.index("--mount") + 1].endswith(",readonly")
+        return volume_tokens[volume]
 
     def compose(config, action, *args):
         assert action == "up"
-        image = json.loads(config.read_text())["services"]["verifier"]["image"]
-        starts.append(image)
+        document = json.loads(config.read_text())
+        image = document["services"]["verifier"]["image"]
+        volume = "src=" + document["volumes"]["identity"]["name"]
+        starts.append((image, volume_tokens[volume]))
         if image == "candidate":
             raise subprocess.CalledProcessError(1, "compose")
 
+    monkeypatch.setattr(subprocess, "run", bootstrap)
+    monkeypatch.setattr(subprocess, "check_output", read_volume)
     monkeypatch.setattr(docker_worker, "compose", compose)
+    installed = worker_component.install(None, host, "demo", "draft_verifier", token, image="previous")
+    file = Path(installed["compose_file"])
+    previous = file.read_bytes()
+    token.write_text("candidate-fixture")
     with pytest.raises(ValueError, match="previous Compose service was restored"):
-        docker_worker.start("https://team.example", tmp_path, token, "candidate", "draft_verifier")
-    assert starts == ["candidate", "previous"] and file.read_bytes() == previous
+        worker_component.install(None, host, "demo", "draft_verifier", token, image="candidate")
+    assert starts == [("previous", b"previous-fixture"), ("candidate", b"candidate-fixture"),
+                      ("previous", b"previous-fixture")]
+    assert file.read_bytes() == previous
+    assert Path(installed["token_file"]).read_bytes() == b"previous-fixture"
+    assert components.load()["workers"] == [installed]

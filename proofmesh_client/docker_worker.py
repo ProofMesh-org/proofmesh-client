@@ -42,15 +42,11 @@ def start(host, directory, token_path, image, role, artifact=None):
     volumes = ["identity:/var/lib/proofmesh-device:ro"]
     file = directory / "compose.json"
     # Preserve this machine's identity across reinstalls and image updates.
-    if file.exists():
-        project = json.loads(file.read_text(encoding="utf-8"))["name"]
-    else:
-        project = "proofmesh-" + uuid.uuid4().hex
+    previous = json.loads(file.read_text(encoding="utf-8")) if file.exists() else None
+    project = previous["name"] if previous else "proofmesh-" + uuid.uuid4().hex
     command = ["--url", host.replace("$", "$$"), "--token-file", "/var/lib/proofmesh-device/token",
-               "--worker-id", project, "--tier", "basic", "--sandbox-external"]
-    if role == "trusted_verifier":
-        command.append("--admission")
-    else:
+               "--worker-id", project, "--tier", "basic", "--sandbox-external", "--admission"]
+    if role != "trusted_verifier":
         command.append("--only-own")
     service = {"image": image, "restart": "unless-stopped", "command": command,
                "volumes": volumes, "environment": {"HOME": "/tmp"}}
@@ -68,7 +64,6 @@ def start(host, directory, token_path, image, role, artifact=None):
     temp = directory / "compose.next.json"
     document = {"name": project, "services": {"verifier": service},
                 "volumes": {"identity": {"name": project + "_identity", "external": True}}}
-    temp.write_text(json.dumps(document), encoding="utf-8")
     # Docker Desktop and rootless Linux do not preserve POSIX permissions on all
     # host bind mounts. Initialize the private token as the image's unprivileged
     # user; only the bootstrap container mounts this volume read-write.
@@ -77,20 +72,39 @@ def start(host, directory, token_path, image, role, artifact=None):
                    "fd, path = tempfile.mkstemp(dir='/var/lib/proofmesh-device'); "
                    "f = os.fdopen(fd, 'wb'); f.write(sys.stdin.buffer.read()); f.close(); "
                    "os.replace(path, '/var/lib/proofmesh-device/token')")
-    subprocess.run(["docker", "run", "--rm", "-i", "--network", "none", "--mount",
-                    f"type=volume,src={identity},dst=/var/lib/proofmesh-device",
-                    "--entrypoint", "python3", image, "-c", write_token],
-                   input=token_path.read_bytes(), check=True)
+    mount_identity = f"type=volume,src={identity},dst=/var/lib/proofmesh-device"
+    docker = ["docker", "run", "--rm", "-i", "--network", "none", "--mount"]
+    candidate_token = token_path.read_bytes()
+    previous_token = None
+    if previous:
+        previous_image = previous["services"]["verifier"]["image"]
+        previous_token = subprocess.check_output(
+            [*docker, mount_identity + ",readonly", "--entrypoint", "cat", previous_image,
+             "/var/lib/proofmesh-device/token"])
+
+    def install_token(container_image, token):
+        subprocess.run([*docker, mount_identity, "--entrypoint", "python3",
+                        container_image, "-c", write_token], input=token, check=True)
+
+    temp.write_text(json.dumps(document), encoding="utf-8")
     try:
-        compose(temp, "up", "-d", "--force-recreate", "--wait", "--wait-timeout", "210")
-        temp.replace(file)
-    except (OSError, subprocess.CalledProcessError) as exc:
-        if file.exists():
-            compose(file, "up", "-d", "--force-recreate", "--wait", "--wait-timeout", "210")
-            raise ValueError("Verifier update failed; the previous Compose service was restored") from exc
-        compose(temp, "down")
-        raise ValueError("Verifier did not start or the Host did not acknowledge its heartbeat; "
-                         "check the team URL, network and device role before retrying") from exc
+        if candidate_token != previous_token:
+            install_token(image, candidate_token)
+        try:
+            compose(temp, "up", "-d", "--force-recreate", "--wait", "--wait-timeout", "210")
+            temp.replace(file)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            if previous:
+                try:
+                    if candidate_token != previous_token:
+                        install_token(previous_image, previous_token)
+                    compose(file, "up", "-d", "--force-recreate", "--wait", "--wait-timeout", "210")
+                except (OSError, subprocess.CalledProcessError) as rollback_error:
+                    raise ValueError("Verifier update failed and rollback did not restore a healthy service") from rollback_error
+                raise ValueError("Verifier update failed; the previous Compose service was restored") from exc
+            compose(temp, "down")
+            raise ValueError("Verifier did not start or the Host did not acknowledge its heartbeat; "
+                             "check the team URL, network and device role before retrying") from exc
     finally:
         temp.unlink(missing_ok=True)
     return file
