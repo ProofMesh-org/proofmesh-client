@@ -518,7 +518,7 @@ def test_working_directory_is_a_single_unquoted_absolute_path(name, absolute, tm
 
 # Blocking: a failed registration must not leave an orphan unit behind and must
 # not log raw systemctl output (CodeQL clear-text logging); --uninstall on a
-# host without systemctl (macOS) must not raise.
+# host without systemctl (macOS) must not raise, it must drop the leftover unit.
 @pytest.mark.parametrize("mode", ["register-fails", "systemctl-missing"])
 @pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
 def test_broken_systemctl_leaves_no_orphan_unit_and_never_raises(
@@ -547,11 +547,17 @@ def test_broken_systemctl_leaves_no_orphan_unit_and_never_raises(
                                          "draft_verifier", token)
         assert entry["service"] == "proofmesh-worker-gpu-1"
 
+        # macOS really has no systemctl binary, it does not have a broken one.
+        # #20 owns this semantic: remove_user_unit() returns True once the unit
+        # file is gone (it used to return False for "there was no file"), and a
+        # host without systemd never calls systemctl at all.
+        monkeypatch.setattr(service, "has_systemctl", lambda: False)
+
         def no_systemctl(*args, **kwargs):
-            raise FileNotFoundError("systemctl")
+            raise AssertionError("没有 systemctl 时不应调用 systemd")
 
         monkeypatch.setattr(service.subprocess, "run", no_systemctl)
-        assert service.remove_user_unit("proofmesh-worker-gpu-1") is False
+        assert service.remove_user_unit("proofmesh-worker-gpu-1") is True
         assert client_setup.install(host.origin, uninstall=True) == 0
     assert [row.get("name") for row in components.load()["workers"]] == []
 

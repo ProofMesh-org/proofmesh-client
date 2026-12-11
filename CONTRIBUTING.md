@@ -5,6 +5,18 @@
 Python 3.11+ 标准库是唯一运行时依赖。pytest 仅用于开发测试。不要引入第三方运行时
 依赖。
 
+## macOS 兼容性
+
+macOS 没有 systemd。任何后台服务相关的代码都要先经过
+`proofmesh_client.service.has_systemctl()` 探测，再决定是否调用 `systemctl`，
+不能假设 `systemctl` 存在，否则会抛 `FileNotFoundError`。
+
+- 后台 Prover 服务只在 Linux（systemd 用户会话）和 Windows（计划任务）可用；
+  macOS 只支持 planner 和 interactive_prover 这两个交互式 MCP 角色。
+- 无法注册后台服务时给出明确的错误信息，并且不要留下没人能读的 unit 文件。
+- 平台分支用注入的参数覆盖（例如让探测不到 `systemctl`）来写测试，
+  这样每个 CI 主机都能验证 macOS 行为，不必依赖真实的 macOS 机器。
+
 ## 本地验证
 
 ```sh

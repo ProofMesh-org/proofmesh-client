@@ -33,7 +33,7 @@ from .device_login import available_roles, enroll_device, enrollment_token, work
 from .components import record_client
 from .paths import profile_root, worker_host_root
 from .provider import Connection
-from .service import remove_user_unit, unit_dir
+from .service import has_systemctl, remove_user_unit, unit_dir
 
 ROLE_NAMES = {"prover": "Prover（后台证明服务）", "planner": "Planner（交互式 MCP）",
               "interactive_prover": "Prover（仅注册交互式 MCP，不启动后台服务）",
@@ -41,7 +41,6 @@ ROLE_NAMES = {"prover": "Prover（后台证明服务）", "planner": "Planner（
 ROLE_ORDER = ("prover", "planner", "interactive_prover", "verifier")
 CLIENT_ROLES = ("prover", "planner", "interactive_prover")
 MCP_ROLES = {"planner", "interactive_prover"}
-BACKGROUND_PLATFORMS = ("linux", "win32")
 DEVICE_URL = "https://github.com/login/device"
 PROMPT_FOOTER = "输入 ? 查看本步说明，q 取消安装。"
 
@@ -395,18 +394,17 @@ def command(directory, action):
     return [sys.executable, "-I", str(directory/"client.pyz"), action, str(directory)]
 
 
-def service_name(directory):
-    name = "proofmesh-" + directory.name
-    if os.name == "nt":
-        # Task names are machine-wide; the profile path includes the current user.
-        name += "-" + hashlib.sha256(str(directory).encode()).hexdigest()[:8]
-    return name
+def windows_host():
+    """Report whether this host registers background services as scheduled tasks."""
+    return os.name == "nt"
 
 
 def register_service(directory):
-    name = service_name(directory)
+    name = "proofmesh-" + directory.name
     argv = command(directory, "run")
-    if os.name == "nt":
+    if windows_host():
+        # Task names are machine-wide; the profile path includes the current user.
+        name += "-" + hashlib.sha256(str(directory).encode()).hexdigest()[:8]
         env = dict(os.environ, PM_TASK=name, PM_EXE=argv[0], PM_ARGS=subprocess.list2cmdline(argv[1:]))
         powershell("""
 $user=[Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -421,6 +419,10 @@ Start-Sleep -Seconds 2
 if ((Get-ScheduledTask -TaskName $env:PM_TASK).State -ne 'Running') { throw 'Task did not stay running' }
 """, env=env)
         return name
+    if not has_systemctl():
+        # macOS has no systemd user session, so a background service can never
+        # run there. Say so instead of failing on a missing systemctl binary.
+        raise ValueError("当前平台没有 systemd，无法注册后台 Prover 服务")
     units = Path(os.getenv("XDG_CONFIG_HOME") or Path.home()/".config")/"systemd/user"
     units.mkdir(parents=True, exist_ok=True)
     unit = name + ".service"
@@ -655,6 +657,15 @@ def activate_profiles(profiles, setup):
     return tokens
 
 
+def discover():
+    """Discover local MCP clients through the module attribute.
+
+    The indirection keeps the installer replaceable in tests without patching
+    a name that other modules import directly.
+    """
+    return agent_discovery.discover()
+
+
 def choose_agents(agents, mode):
     """Show local evidence and select only safe user-wide merge targets."""
     by_id = {agent.client.id: agent for agent in agents}
@@ -747,7 +758,7 @@ def uninstall_agents(host):
             restored, conflicts = [], []
         protected_paths = {path for path, _ in conflicts}
         removed, manual, skipped = agent_config.legacy_uninstall(
-            agent_discovery.discover(), host, protected_paths, protected_entries)
+            discover(), host, protected_paths, protected_entries)
     components.remove_clients(host)
     for item in workers:
         components.remove_worker(item["name"])
@@ -1027,6 +1038,18 @@ def install_worker_release(host, setup, account, *, release, name, role, token_f
             temporary.unlink(missing_ok=True)
 
 
+def background_supported(platform=None):
+    """Report whether this platform can host the background Prover service.
+
+    macOS only supports the interactive MCP roles; the background Prover needs
+    a systemd user session (Linux) or a scheduled task (Windows).
+    """
+    platform = sys.platform if platform is None else platform
+    if platform == "win32":
+        return True
+    return platform.startswith("linux") and has_systemctl()
+
+
 def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, role=None,
             with_verifier=False, worker_release=None, worker_name=None,
             worker_role="draft_verifier", worker_token_file=None, model=None, slots=1,
@@ -1048,8 +1071,8 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
         raise ValueError("--verifier-mode 和 --lean-dir 只决定 Verifier 的部署方式；"
                          "请配合 --role verifier 使用，或在交互向导中选择 Verifier")
     print("团队 Host", host)
-    if sys.platform == "darwin":
-        print("提示：macOS 仅支持交互式 MCP（Planner / 交互式 Prover）；后台 Prover 需要 Linux 或 Windows。")
+    if not background_supported():
+        print("提示：当前平台仅支持交互式 MCP（Planner / 交互式 Prover）；后台 Prover 需要 Linux 或 Windows。")
     interactive = _stdin_interactive()
     automatic = yes or not interactive
 
@@ -1058,7 +1081,7 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
         if role == "verifier":
             _print_environment_preview(probe_verifier_environment())
         else:
-            agents = agent_discovery.discover()
+            agents = discover()
             selected = choose_agents(agents, clients)
             print("预览 MCP 客户端：" + (", ".join(agent.client.id for agent in selected) or "无"))
         if dry_run:
@@ -1075,7 +1098,7 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
         raise ValueError("请先在团队邀请页绑定 GitHub 成员，或在终端运行向导")
     client_grants = set(available_roles(account["roles"]))
     verifier_grants = worker_roles(account["roles"])
-    background = sys.platform.startswith(BACKGROUND_PLATFORMS)
+    background = background_supported()
     eligible = {
         "prover": background and "prover" in client_grants,
         "planner": "planner" in client_grants,
@@ -1083,9 +1106,9 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
         "verifier": bool(verifier_grants),
     }
     if role:
-        if role == "prover" and not background:
-            raise ValueError("后台 Prover 仅支持 Linux 或 Windows；macOS 请选择 Planner 或交互式 Prover")
         if not eligible.get(role):
+            if role == "prover" and not background:
+                raise ValueError("当前平台不支持后台 Prover 服务，请改用 planner 或 interactive-prover")
             raise ValueError("当前成员没有所选角色的权限")
         roles = [role]
     else:
@@ -1113,7 +1136,7 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
     selected = []
     providers = {}
     if client_roles:
-        agents = agent_discovery.discover()
+        agents = discover()
         selected = choose_agents(agents, clients)
         for agent in agents:
             key = {"codex": "codex", "claude-code": "claude"}.get(agent.client.id)
@@ -1226,7 +1249,9 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
 
 def prepare_profile(host, account, role, *, agents, providers, automatic, model=None, slots=1):
     directory = profile_dir(host, account["member_id"], role)
-    if role not in MCP_ROLES and os.name != "nt":
+    if role not in MCP_ROLES and not windows_host():
+        if not has_systemctl():
+            raise ValueError("当前平台没有 systemd，无法安装后台 Prover 服务")
         try:
             subprocess.run(["systemctl", "--user", "show-environment"], check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
