@@ -110,3 +110,14 @@ def test_install_explains_that_macos_has_no_background_prover(fake_host, no_syst
     with fake_host as host:
         with pytest.raises(ValueError, match="不支持后台 Prover"):
             client_setup.install(host.origin, clients="auto", yes=True, role="prover")
+
+
+def test_restart_service_probes_the_platform_instead_of_a_missing_binary(no_systemd, monkeypatch):
+    """--restart must ask the probe first: macOS has no systemctl to call."""
+    from proofmesh_client import updater
+
+    def no_systemctl_call(*args, **kwargs):
+        pytest.fail("没有 systemctl 时不应调用 systemd")
+
+    monkeypatch.setattr(updater.subprocess, "run", no_systemctl_call)
+    assert updater.restart_service(no_systemd / "profile") is False
