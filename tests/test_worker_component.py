@@ -728,3 +728,33 @@ def test_rollback_of_an_update_stops_a_service_that_was_not_running_before(
     # rollback issues runs against the restored old definition.
     assert fake.observed("restart") == [reloads[0]]
     assert fake.observed("stop")[-1] == old_unit
+
+
+def test_legacy_container_rows_only_lose_their_ledger_entry(root, tmp_path):
+    """A row the removed installer Docker line wrote has no ``artifact`` path.
+
+    `worker remove` clears the row without touching the operator's compose
+    directory, `worker update` refuses with a pointer to the static asset
+    instead of KeyError-ing on ``artifact``, and `status` marks it ``legacy``
+    so the operator can tell where the row came from.
+    """
+    compose_dir = tmp_path / "config" / "proofmesh" / "verifier" / "gpu-1"
+    compose_dir.mkdir(parents=True)
+    (compose_dir / "compose.yml").write_text("services: {}\n", encoding="utf-8")
+    components.upsert_worker({
+        "name": "gpu-1", "role": "draft_verifier", "host": "https://team.example",
+        "version": "1.0.0", "mode": "docker", "image": "ghcr.io/x:participant-v1",
+        "tier": "basic", "argv": ["--url", "https://team.example"],
+        "project": "proofmesh-verifier-gpu-1", "compose_dir": str(compose_dir),
+        "compose_file": str(compose_dir / "compose.yml"),
+        "token_file": str(compose_dir / "token"), "service": "",
+        "updated_at": "2026-12-11T00:00:00+00:00",
+    })
+    assert [row["status"] for row in components.describe() if row["name"] == "gpu-1"] == ["legacy"]
+    results = worker.update(release(tmp_path, "1.0.1"), "gpu-1")
+    assert results[0]["ok"] is False and results[0]["updated"] is False
+    assert "deploy/verifier/compose.yml" in results[0]["error"]
+    assert components.load()["workers"][0]["version"] == "1.0.0"
+    worker.remove("gpu-1")
+    assert components.load()["workers"] == []
+    assert (compose_dir / "compose.yml").exists()
