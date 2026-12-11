@@ -118,10 +118,11 @@ Docker 模式消费的是**已发布的参与者镜像** `ghcr.io/proofmesh-org/
    `docker compose ps --format json` 直到 `running`，超时 120s；失败时 `down` 清掉本次
    创建的容器。容器日志不原样输出（可能含凭据），只给 `docker compose logs` 指引。
 6. **更新与回滚**：`worker update`（以及安装器对同名项目的重跑）先把候选配置写成同目录的
-   `compose.next.yml`，用同一 project 名执行
+   `compose.next.yml`（原子写 + 0600），**然后**才替换受管 token：候选文件写不进去时 token
+   原样未动，旧容器继续按原 `compose.yml` 运行，账本也不动。候选就绪后用同一 project 名执行
    `up -d --pull always --force-recreate` 并轮询到 `running`；成功后才用 `os.replace`
-   把它发布成 `compose.yml` 并更新账本。新旧配置挂的是**同一个宿主 token 文件**，所以
-   更新前先快照旧 token 字节；任一步失败先用快照写回旧 token、再用**旧 `compose.yml`**
+   把它发布成 `compose.yml` 并更新账本。新旧配置挂的是**同一个宿主 token 文件**，所以替换
+   前先快照旧 token 字节；候选起不来时先用快照写回旧 token、再用**旧 `compose.yml`**
    重新 `up -d` 还原旧服务，**不执行 `down`**，账本保持旧版本；只有首次安装失败才 `down`
    掉本次创建的容器。因此一次失败的更新既不会停掉正在运行的旧实例，也不会让磁盘上的
    配置抢先变成没跑起来的候选版本，更不会让还原后的旧容器读到新 Host 才认的凭据。

@@ -317,6 +317,37 @@ def _publish(planned):
     return compose_file
 
 
+def _write_candidate(planned):
+    """Write the update candidate next to the managed ``compose.yml``.
+
+    The preparing steps of a redeploy (this file and the private token copy both
+    live in the managed directory) must not leave the installation half
+    replaced. The candidate is written first because it is this run's own file:
+    a candidate that cannot be written or chmodded fails here, before the shared
+    token the *running* container mounts is touched. The returned path is what
+    ``_redeploy`` starts; only a successful start publishes it as ``compose.yml``.
+    """
+    compose_file = Path(planned["directory"]) / COMPOSE_NAME
+    candidate = compose_file.with_name(CANDIDATE_NAME)
+    try:
+        atomic_write(candidate, planned["text"])
+        if os.name != "nt":
+            os.chmod(candidate, 0o600)
+    except OSError as exc:
+        # atomic_write() cleans its own temp file; a chmod failure leaves the
+        # fresh candidate behind, and it must not survive a run that never
+        # started it.
+        try:
+            candidate.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise ComposeError(
+            f"无法准备更新用的候选 Compose 文件 {candidate}（{type(exc).__name__}）；"
+            "受管 token 还没有被替换，旧服务仍在按原来的 compose.yml 运行，账本未改动。"
+            "请检查受管目录的权限后重试") from exc
+    return candidate
+
+
 def write_project(*, name, host, manifest, token, image=None):
     """Write the managed project files for a first install and describe them.
 
@@ -528,22 +559,35 @@ def _restore_previous(entry):
     return True
 
 
-def _redeploy(previous, *, entry, planned, token_before):
+def _redeploy(previous, *, entry, planned, token, token_before):
     """Replace a running project with a candidate revision.
 
-    The candidate is started from ``compose.next.yml`` and only published as
-    ``compose.yml`` once its container runs. A failure restores the previous
-    token bytes first (both revisions bind the same host path), then re-raises
-    the old revision with ``up -d`` (never ``down``) and leaves the ledger
-    untouched, so the previously healthy service and its record survive a bad
-    update with the credential that record describes.
+    Two phases keep a failed update from leaving the installation half
+    replaced:
+
+    * the candidate is prepared first (``_write_candidate()``). It is this
+      run's own file, and failing here leaves the shared token file — the one
+      the *running* container mounts — completely untouched;
+    * only then is the token published and the candidate started. From that
+      point both revisions bind the same host token path, so a failure restores
+      the previous token bytes first, then re-raises the old revision with
+      ``up -d`` (never ``down``) and leaves the ledger untouched. A successful
+      start is the only path that publishes the candidate as ``compose.yml``.
     """
     compose_file = Path(planned["directory"]) / COMPOSE_NAME
-    candidate = compose_file.with_name(CANDIDATE_NAME)
-    atomic_write(candidate, planned["text"])
-    if os.name != "nt":
-        os.chmod(candidate, 0o600)
     project = planned["project"]
+    candidate = _write_candidate(planned)
+    try:
+        _publish_token(planned, token)
+    except BaseException as failure:
+        candidate.unlink(missing_ok=True)
+        if not _restore_token(Path(planned["token"]), token_before):
+            raise ComposeError(
+                "更新 Verifier Worker 失败：受管 token 文件没能恢复旧内容；"
+                f"旧服务仍在运行，但它挂载的 {planned['token']} 可能已被改动。"
+                f"请先恢复该文件的内容，再执行 docker compose -f "
+                f"{previous['compose_file']} -p {previous['project']} up -d") from failure
+        raise
     print(f"更新 Verifier 容器（Compose 项目 {project}）…", flush=True)
     try:
         _up(compose_file=candidate, project=project, force_recreate=True,
@@ -574,10 +618,12 @@ def _redeploy(previous, *, entry, planned, token_before):
 def install(*, release, host, name, role, token_file, image=None):
     """Deploy one Verifier Worker as a Compose project and record it.
 
-    A re-run over an installed project is an update: it snapshots the managed
-    token bytes before publishing the candidate's, because the old container and
-    the candidate mount the same host path. A failed candidate then gets the old
-    token back before the old revision is re-raised.
+    A re-run over an installed project is an update: the candidate Compose file
+    and the managed token are both prepared inside ``_redeploy()``, candidate
+    first, because the old container and the candidate mount the same host token
+    path. A failed candidate therefore never touches that credential, and a
+    failed candidate start gets the old token back before the old revision is
+    re-raised.
     """
     from .worker import read_token_file, release_manifest
 
@@ -591,13 +637,15 @@ def install(*, release, host, name, role, token_file, image=None):
                      if item.get("name") == name and item.get("mode") == "docker"), None)
     token_path = Path(planned["token"])
     token_before = _token_snapshot(token_path) if previous is not None else None
-    _publish_token(planned, token)
     if previous is not None:
         # A re-run of the installer over an installed project is an update: the
         # same candidate/rollback path keeps a failing revision from tearing
-        # down the running one.
-        _redeploy(previous, entry=entry, planned=planned, token_before=token_before)
+        # down the running one. _redeploy() prepares the candidate before it
+        # publishes this run's token bytes.
+        _redeploy(previous, entry=entry, planned=planned, token=token,
+                  token_before=token_before)
         return entry
+    _publish_token(planned, token)
     _publish(planned)
     _start(entry)
     components.upsert_worker(entry)
@@ -609,7 +657,10 @@ def update(entry, release):
 
     The image reference comes from the new hand-off when it declares one for the
     tier, otherwise the installed reference is kept. The project is always
-    re-raised with ``--pull always``: that is this mode's "restart".
+    re-raised with ``--pull always``: that is this mode's "restart". The
+    candidate is prepared before this run's token bytes are published, so a
+    candidate that cannot be written leaves the credential the running
+    container mounts exactly as it was.
     """
     from .worker import read_token_file, release_manifest
 
@@ -625,8 +676,7 @@ def update(entry, release):
                      manifest=manifest, written=_written(planned))
     token_path = Path(planned["token"])
     token_before = _token_snapshot(token_path)
-    _publish_token(planned, token)
-    _redeploy(entry, entry=updated, planned=planned, token_before=token_before)
+    _redeploy(entry, entry=updated, planned=planned, token=token, token_before=token_before)
     return {"name": updated["name"], "version": updated["version"],
             "updated": updated["version"] != entry.get("version")
                        or updated["image"] != entry.get("image"),

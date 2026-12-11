@@ -16,7 +16,8 @@ import pytest
 
 from proofmesh_client import client_setup, components, verifier_container
 from proofmesh_client.verifier_container import (
-    COMPOSE_NAME, DEFAULT_REPOSITORY, STABLE_TAG, TIER_IMAGE_KEYS, TOKEN_NAME, TOKEN_TARGET)
+    CANDIDATE_NAME, COMPOSE_NAME, DEFAULT_REPOSITORY, STABLE_TAG, TIER_IMAGE_KEYS, TOKEN_NAME,
+    TOKEN_TARGET)
 
 IMAGE = "ghcr.io/proofmesh-org/proofmesh-verifier@sha256:" + "a" * 64
 HEAVY_IMAGE = "ghcr.io/proofmesh-org/proofmesh-verifier@sha256:" + "b" * 64
@@ -764,6 +765,149 @@ def test_rollback_never_rebuilds_the_old_project_with_a_token_it_could_not_resto
     assert len(ups(fake_docker.states())) == 1
     assert [call for call in fake_docker.calls() if "down" in call] == []
     assert components.load()["workers"] == [entry]
+
+
+# Blocking (PR #17 round 5, zhu-chen 2026-12-11): a same-name reinstall (and
+# update()) published the rotated token *before* the candidate compose file was
+# written; the candidate write lived inside the redeploy's try, so an OSError
+# from it left the old compose.yml and the ledger in place while the shared
+# token file already held the new credential. Rebuilding the old container then
+# mounted a token the old Host never issued. The candidate is now prepared
+# first: a failure there never touches the token, and nothing is started or torn
+# down. The cases below fail both preparation steps (the atomic write and the
+# chmod) with two different tokens.
+def _refuse_candidate_write(monkeypatch):
+    """Make writing the candidate fail; returns a callable that restores it."""
+    real = verifier_container.atomic_write
+
+    def refuse(path, content, **kwargs):
+        if Path(path).name == CANDIDATE_NAME:
+            raise OSError("cannot write the candidate compose file")
+        return real(path, content, **kwargs)
+
+    monkeypatch.setattr(verifier_container, "atomic_write", refuse)
+    return lambda: monkeypatch.setattr(verifier_container, "atomic_write", real)
+
+
+def _refuse_candidate_chmod(monkeypatch):
+    """Make the candidate's chmod fail; returns a callable that restores it."""
+    real = verifier_container.os.chmod
+
+    def refuse(path, mode, **kwargs):
+        if Path(path).name == CANDIDATE_NAME:
+            raise OSError("cannot chmod the candidate compose file")
+        return real(path, mode, **kwargs)
+
+    monkeypatch.setattr(verifier_container.os, "chmod", refuse)
+    return lambda: monkeypatch.setattr(verifier_container.os, "chmod", real)
+
+
+FAILURE_MODES = {
+    "write": _refuse_candidate_write,
+    "chmod": _refuse_candidate_chmod,
+}
+
+
+@pytest.mark.parametrize("failure", sorted(FAILURE_MODES))
+def test_candidate_preparation_failure_leaves_the_token_and_old_project_alone(
+        failure, home, fake_docker, fake_host, capsys, monkeypatch):
+    monkeypatch.setenv("FAKE_DOCKER_PS", "running")
+    source = release(home, runtime=image_runtime())
+    first = device_token(home, "device-token-a", TOKEN_A)
+    rotated = device_token(home, "device-token-b", TOKEN_B)
+    managed = verifier_container.directory("gpu-1")
+    watched = managed / TOKEN_NAME
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        assert docker_install(host, token_file=first, release_dir=source) == 0
+        entry = components.load()["workers"][0]
+        old_compose = Path(entry["compose_file"]).read_bytes()
+        fake_docker.log.unlink()
+        capsys.readouterr()
+
+        restore = FAILURE_MODES[failure](monkeypatch)
+        status = docker_install(host, token_file=rotated, release_dir=source,
+                                image=HEAVY_IMAGE)
+
+        captured = capsys.readouterr()
+        assert status == 1
+        # The credential the old container mounts is still the old one, private:
+        # failing to prepare the candidate must never replace it.
+        assert watched.read_text(encoding="utf-8") == TOKEN_A
+        if os.name != "nt":
+            assert watched.stat().st_mode & 0o777 == 0o600
+        assert "无法准备更新用的候选 Compose 文件" in captured.err
+        assert "受管 token 还没有被替换" in captured.err
+        # The published revision and the ledger are untouched, and the candidate
+        # this run wrote (write mode) or chmodded (chmod mode) is gone again.
+        assert Path(entry["compose_file"]).read_bytes() == old_compose
+        assert components.load()["workers"] == [entry]
+        assert not (managed / CANDIDATE_NAME).exists()
+        # A failed preparation never reaches the old project.
+        calls = fake_docker.calls()
+        assert [call for call in calls if "up" in call or "down" in call] == []
+
+        # The token was not poisoned: the same reinstall succeeds once the
+        # candidate can be written, and the rotated credential lands then.
+        restore()
+        assert docker_install(host, token_file=rotated, release_dir=source,
+                              image=HEAVY_IMAGE) == 0
+        row = components.load()["workers"][0]
+        assert row["image"] == HEAVY_IMAGE and row["updated_at"] != entry["updated_at"]
+        assert watched.read_text(encoding="utf-8") == TOKEN_B
+        assert not (managed / CANDIDATE_NAME).exists()
+
+
+@pytest.mark.parametrize("failure", sorted(FAILURE_MODES))
+def test_update_candidate_preparation_failure_keeps_the_managed_token(
+        failure, home, fake_docker, fake_host, capsys, monkeypatch):
+    """`worker update` prepares the candidate before publishing the token too."""
+    from proofmesh_client import cli, worker
+
+    monkeypatch.setenv("FAKE_DOCKER_PS", "running")
+    source = release(home, runtime=image_runtime())
+    first = device_token(home, "device-token-a", TOKEN_A)
+    managed = verifier_container.directory("gpu-1")
+    watched = managed / TOKEN_NAME
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        assert docker_install(host, token_file=first, release_dir=source) == 0
+        entry = components.load()["workers"][0]
+        old_compose = Path(entry["compose_file"]).read_bytes()
+        fake_docker.log.unlink()
+        capsys.readouterr()
+        newer = newer_release(home)
+        # update() reads the token from the managed copy; model this run being
+        # handed the rotated device credential.
+        monkeypatch.setattr(worker, "read_token_file", lambda path: TOKEN_B)
+        restore = FAILURE_MODES[failure](monkeypatch)
+
+        status = cli.main(["worker", "update", "--release", str(newer),
+                           "--name", entry["name"], "--restart"])
+
+        captured = capsys.readouterr()
+        assert status == 1
+        # update() read a rotated credential for this run; it must not be on disk
+        # after a candidate that never got written.
+        assert watched.read_text(encoding="utf-8") == TOKEN_A
+        if os.name != "nt":
+            assert watched.stat().st_mode & 0o777 == 0o600
+        assert "无法准备更新用的候选 Compose 文件" in captured.err
+        assert "受管 token 还没有被替换" in captured.err
+        assert Path(entry["compose_file"]).read_bytes() == old_compose
+        assert components.load()["workers"] == [entry]
+        assert not (managed / CANDIDATE_NAME).exists()
+        calls = fake_docker.calls()
+        assert [call for call in calls if "up" in call or "down" in call] == []
+
+        # A retry with the same rotated credential works: the token change was
+        # never applied, so it is applied now instead of being half-written.
+        restore()
+        assert cli.main(["worker", "update", "--release", str(newer),
+                         "--name", entry["name"], "--restart"]) == 0
+        row = components.load()["workers"][0]
+        assert row["version"] == "1.1.0" and row["image"] != entry["image"]
+        assert watched.read_text(encoding="utf-8") == TOKEN_B
 
 
 def test_components_describe_names_the_compose_supervisor(home, fake_docker, fake_host,
