@@ -43,7 +43,10 @@ def main(executable):
                 time.sleep(1)
             result = host.verification_receipt or {}
             if not (result.get("ok") and result.get("compiler_checked")):
-                raise RuntimeError(f"Missing checked Lean receipt: {result}")
+                for config in root.rglob("compose.json"):
+                    subprocess.run([docker, "compose", "-f", str(config), "logs", "--tail", "25", "verifier"])
+                paths = sorted(set(path for method, path, _ in host.requests if method == "POST"))
+                raise RuntimeError(f"Missing checked Lean receipt: {result}; endpoints: {paths}")
             config, = root.rglob("compose.json")
             assert list(json.loads(config.read_text())["services"]) == ["verifier"]
             print("PASS: public image, device enrollment, single verifier, checked Mathlib L1 receipt.")

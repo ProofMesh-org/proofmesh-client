@@ -152,7 +152,11 @@ class FakeHost:
                     if owner.issued.get(token) != "draft_verifier":
                         return self._send(403, {"error": "expected an enrolled draft verifier"})
                     if path.endswith("/heartbeat"):
-                        return self._send(200, {"selfcheck_challenge": None})
+                        caps = body.get("capabilities", {})
+                        batch = caps.get("inventory_batch", {})
+                        check = (caps.get("selfcheck") or {}).get("result") or {}
+                        return self._send(200, {"selfcheck_accepted": check.get("id"),
+                                                "inventory_batch": batch.get("id")})
                     if path.endswith("/builds/claim"):
                         return self._send(200, {"build": None})
                     if path.endswith("/jobs/claim"):

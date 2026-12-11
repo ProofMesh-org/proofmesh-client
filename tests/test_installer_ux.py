@@ -788,3 +788,25 @@ def test_macos_verifier_worker_reports_a_manual_service(macos, sandbox, fake_hos
     assert worker["service"] == "" and worker["manual"] is True
     units = Path(os.environ["XDG_CONFIG_HOME"]) / "systemd/user"
     assert not units.exists()
+
+
+def test_failed_docker_update_restarts_previous_image(tmp_path, monkeypatch):
+    from proofmesh_client import docker_worker
+    token = tmp_path / "token"
+    token.write_text("fixture")
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: None)
+    file = docker_worker.start("https://team.example", tmp_path, token, "previous", "draft_verifier")
+    previous = file.read_bytes()
+    starts = []
+
+    def compose(config, action, *args):
+        assert action == "up"
+        image = json.loads(config.read_text())["services"]["verifier"]["image"]
+        starts.append(image)
+        if image == "candidate":
+            raise subprocess.CalledProcessError(1, "compose")
+
+    monkeypatch.setattr(docker_worker, "compose", compose)
+    with pytest.raises(ValueError, match="previous Compose service was restored"):
+        docker_worker.start("https://team.example", tmp_path, token, "candidate", "draft_verifier")
+    assert starts == ["candidate", "previous"] and file.read_bytes() == previous

@@ -1,5 +1,6 @@
 """Small filesystem helpers shared by the client entry points."""
 
+from contextlib import contextmanager
 import os
 import tempfile
 from pathlib import Path
@@ -20,3 +21,19 @@ def atomic_write(path, content, *, replace=True):
             os.link(temp, path)  # Atomic no-clobber, including concurrent invocations.
     finally:
         Path(temp).unlink(missing_ok=True)
+
+
+@contextmanager
+def installation_lock(directory):
+    with (directory/"install.lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError("此配置正在由另一个安装程序更新") from exc
+        yield

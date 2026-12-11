@@ -5,6 +5,7 @@ downloads a release descriptor, verifies the artifact, writes a private token
 file and registers an independent user service.
 """
 
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -21,6 +22,7 @@ from urllib.request import Request, urlopen
 from . import components, docker_worker
 from .paths import data_root, worker_root
 from .service import register_user_unit, remove_user_unit, restart_user_unit, user_unit_status
+from .util import installation_lock
 from .validation import validate_host_url
 
 MANIFEST = "worker-bundle.json"
@@ -143,15 +145,23 @@ def install(release, host, name, role, token_file, *, python=None, service=True,
     if not ROLE.fullmatch(role or ""):
         raise ValueError("worker role must be draft_verifier or trusted_verifier")
     project = project_directory(project_dir) if project_dir is not None else None
+    directory = worker_root(host, name)
+    directory.mkdir(parents=True, exist_ok=True)
+    with installation_lock(directory) if image else nullcontext():
+        return _install_component(release, host, name, role, token_file, python, service, project, image, directory)
+
+
+def _install_component(release, host, name, role, token_file, python, service, project, image, directory):
     existing = next((item for item in components.load()["workers"] if item["name"] == name), None)
     if existing and (existing["host"] != host or bool(existing.get("compose_file")) != bool(image)):
         raise ValueError("Worker name already used by a different host or deployment mode")
     token = _token(token_file)
     manifest = _manifest(release) if release is not None else None
     data = _artifact(release, manifest) if manifest else None
-    directory = worker_root(host, name)
-    directory.mkdir(parents=True, exist_ok=True)
     artifact = directory / manifest["artifact"] if manifest else None
+    if image and artifact is not None:
+        # Keep the previous Compose file's bind mount intact until the new revision is healthy.
+        artifact = directory / "releases" / manifest["files"][manifest["artifact"]]["sha256"] / artifact.name
     if artifact is not None:
         _write_private(artifact, data)
     token_path = directory / "token"

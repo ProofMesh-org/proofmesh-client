@@ -4,7 +4,7 @@ Exit codes: 0 installed or nothing left to do, 1 error, 2 cancelled or not
 installed (no configuration was written).
 """
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from dataclasses import dataclass
 from getpass import getpass
 import hashlib
@@ -28,7 +28,7 @@ from .agent_discovery import Agent
 from .validation import validate_host_url
 from .clients import find
 from .cli import main as cli_main
-from .util import atomic_write
+from .util import atomic_write, installation_lock
 from .device_login import available_roles, enroll_device, enrollment_token, worker_roles
 from .components import record_client
 from .paths import profile_root, worker_host_root
@@ -461,22 +461,6 @@ if (Get-ScheduledTask -TaskName $env:PM_TASK -ErrorAction SilentlyContinue) {
             return False
         return output.strip().lower() == "true"
     return remove_user_unit(service.removesuffix(".service"))
-
-
-@contextmanager
-def installation_lock(directory):
-    with (directory/"install.lock").open("a+b") as lock:
-        try:
-            if os.name == "nt":
-                import msvcrt
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise ValueError("此配置正在由另一个安装程序更新") from exc
-        yield
 
 
 def install_runtime(directory):

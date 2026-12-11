@@ -65,11 +65,10 @@ def start(host, directory, token_path, image, role, artifact=None):
     if artifact is not None:
         volumes.append(mount(artifact, "/run/proofmesh/worker.pyz"))
         service["entrypoint"] = ["python3", "-I", "/run/proofmesh/worker.pyz"]
-    temp = directory / "compose.json.next"
+    temp = directory / "compose.next.json"
     document = {"name": project, "services": {"verifier": service},
                 "volumes": {"identity": {"name": project + "_identity", "external": True}}}
     temp.write_text(json.dumps(document), encoding="utf-8")
-    temp.replace(file)
     # Docker Desktop and rootless Linux do not preserve POSIX permissions on all
     # host bind mounts. Initialize the private token as the image's unprivileged
     # user; only the bootstrap container mounts this volume read-write.
@@ -83,11 +82,17 @@ def start(host, directory, token_path, image, role, artifact=None):
                     "--entrypoint", "python3", image, "-c", write_token],
                    input=token_path.read_bytes(), check=True)
     try:
-        compose(file, "up", "-d", "--force-recreate", "--wait", "--wait-timeout", "210")
-    except subprocess.CalledProcessError as exc:
-        compose(file, "down")
+        compose(temp, "up", "-d", "--force-recreate", "--wait", "--wait-timeout", "210")
+        temp.replace(file)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        if file.exists():
+            compose(file, "up", "-d", "--force-recreate", "--wait", "--wait-timeout", "210")
+            raise ValueError("Verifier update failed; the previous Compose service was restored") from exc
+        compose(temp, "down")
         raise ValueError("Verifier did not start or the Host did not acknowledge its heartbeat; "
                          "check the team URL, network and device role before retrying") from exc
+    finally:
+        temp.unlink(missing_ok=True)
     return file
 
 
@@ -98,6 +103,7 @@ def status(file):
     except (OSError, subprocess.SubprocessError):
         return "unknown"
     return "running" if result.stdout.strip() else "stopped"
+
 
 def host_status(entry):
     """Report the Host's own probe result for this device, never pool-wide capacity."""
