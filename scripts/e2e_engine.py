@@ -46,15 +46,31 @@ def wait_health(port, process, log_path, timeout=30):
 
 
 def log_tail(path):
-    # Use an independent read position and share delete access on Windows,
-    # where NamedTemporaryFile has delete-on-close enabled.
-    def open_log(name, flags):
-        return os.open(name, flags | getattr(os, "O_TEMPORARY", 0))
-
-    with open(path, "rb", opener=open_log) as log:
+    with Path(path).open("rb") as log:
         end = log.seek(0, os.SEEK_END)
         log.seek(max(0, end - 2000))
         return log.read(2000).decode("utf-8", errors="replace")
+
+
+@contextmanager
+def process_log(path):
+    """Capture child output in a new scratch file and remove it on exit."""
+    log = path.open("xb")
+    try:
+        with log:
+            yield log
+    finally:
+        # On Windows a venv launcher can exit before its child closes its
+        # inherited log handle. Retry only this transient sharing violation.
+        deadline = time.monotonic() + 1
+        while True:
+            try:
+                path.unlink(missing_ok=True)
+                break
+            except PermissionError as error:
+                if getattr(error, "winerror", None) != 32 or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
 
 
 def wait_for_exit(process):
@@ -79,10 +95,14 @@ def read_responses(stdout, responses):
 def start_proxy(command):
     # Windows select() only supports sockets. A reader thread can wait on the
     # pipe while the test enforces its deadline, even for an unfinished line.
-    with tempfile.NamedTemporaryFile(prefix="proofmesh-proxy-") as log, subprocess.Popen(
-        command, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=log, encoding="utf-8", bufsize=1, start_new_session=True,
-    ) as proxy:
+    with (
+        tempfile.TemporaryDirectory(prefix="proofmesh-proxy-") as directory,
+        process_log(log_path := Path(directory) / "proxy.log") as log,
+        subprocess.Popen(
+            command, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=log, encoding="utf-8", bufsize=1, start_new_session=True,
+        ) as proxy,
+    ):
         responses = queue.Queue()
         reader = threading.Thread(target=read_responses, args=(proxy.stdout, responses), daemon=True)
         reader.start()
@@ -92,16 +112,24 @@ def start_proxy(command):
                 proxy.stdin.write(json.dumps(message) + "\n")
                 proxy.stdin.flush()
             except OSError as error:
-                raise RuntimeError("could not send client proxy request:\n" + log_tail(log.name)) from error
+                raise RuntimeError("could not send client proxy request:\n" + log_tail(log_path)) from error
+            deadline = time.monotonic() + timeout
             try:
                 line = responses.get(timeout=timeout)
             except queue.Empty:
-                raise RuntimeError("client proxy timed out:\n" + log_tail(log.name)) from None
+                raise RuntimeError("client proxy timed out:\n" + log_tail(log_path)) from None
             if line is None:
-                raise RuntimeError("client proxy closed:\n" + log_tail(log.name))
+                # stdout may close just before the process flushes stderr.
+                # Give it a short chance to exit within the request deadline.
+                with suppress(subprocess.TimeoutExpired):
+                    proxy.wait(timeout=max(0, min(1, deadline - time.monotonic())))
+                raise RuntimeError("client proxy closed:\n" + log_tail(log_path))
             if isinstance(line, Exception):
-                raise RuntimeError("could not read client proxy response:\n" + log_tail(log.name)) from line
-            return json.loads(line)
+                raise RuntimeError("could not read client proxy response:\n" + log_tail(log_path)) from line
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError as error:
+                raise RuntimeError("invalid JSON from client proxy:\n" + log_tail(log_path)) from error
 
         try:
             yield exchange
@@ -143,7 +171,8 @@ def run(engine, database_url, engine_python=None):
         if os.name != "nt":
             tokens.chmod(0o600)
         port = free_port()
-        with tempfile.NamedTemporaryFile(prefix="proofmesh-host-") as log, subprocess.Popen(
+        log_path = temporary / "host.log"
+        with process_log(log_path) as log, subprocess.Popen(
             [engine_python or sys.executable, "-u", "-m", "proofmesh.server",
              "--db", database_url, "--db-schema", schema, "--seed-demo", "--verifier-backend", "mock",
              "--host", "127.0.0.1", "--port", str(port), "--tokens-file", str(tokens),
@@ -151,7 +180,7 @@ def run(engine, database_url, engine_python=None):
             cwd=engine, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
         ) as host:
             try:
-                health = wait_health(port, host, log.name)
+                health = wait_health(port, host, log_path)
                 command = [sys.executable, "-u", "-m", "proofmesh_client.stdio",
                            "--url", f"http://127.0.0.1:{port}/mcp", "--token", TOKEN]
                 with start_proxy(command) as exchange:
