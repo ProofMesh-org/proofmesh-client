@@ -239,6 +239,14 @@ def update(release, name=None, *, restart=False):
 
 
 def remove(name):
+    """Stop and remove one Verifier Worker.
+
+    The service stop comes first and is the only step that may abort:
+    remove_user_unit() raises while the unit file survives, so a Worker that
+    does not stop keeps its artifact, token and ledger row for a retry. A unit
+    systemd has already forgotten (stop exits 5 with the file gone) counts as
+    removed and the cleanup continues.
+    """
     document = components.load()
     current = next((item for item in document["workers"] if item.get("name") == name), None)
     if current is None:

@@ -184,6 +184,30 @@ def test_worker_remove_reports_nonzero_stop_without_deleting_registration(root, 
     assert components.load()["workers"] == [entry]
 
 
+def test_worker_remove_continues_when_the_unit_is_already_gone(root, monkeypatch):
+    """stop exit 5 with the unit file deleted means "already gone", not failure."""
+    token = root / "token"
+    token.write_text("verifier-token\n")
+    token.chmod(0o600)
+    entry = worker.install(release(root, "1.0.0"), "https://team.example", "gpu-1",
+                           "draft_verifier", token)
+    assert not (root / f"{entry['service']}.service").exists()
+    monkeypatch.setattr(worker, "remove_user_unit", service.remove_user_unit)
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+    monkeypatch.setattr(service, "unit_dir", lambda: root)
+
+    def already_gone(command, *, check=False, **_):
+        result = subprocess.CompletedProcess(command, 5 if "stop" in command else 0)
+        if check:
+            result.check_returncode()
+        return result
+
+    monkeypatch.setattr(service.subprocess, "run", already_gone)
+    worker.remove("gpu-1")
+    assert not Path(entry["artifact"]).parent.exists()
+    assert components.load()["workers"] == []
+
+
 def test_worker_install_accepts_tier_argv_without_image_args(root, tmp_path):
     token = tmp_path / "token"
     token.write_text("verifier-token\n")

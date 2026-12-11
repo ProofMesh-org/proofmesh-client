@@ -437,11 +437,14 @@ if ((Get-ScheduledTask -TaskName $env:PM_TASK).State -ne 'Running') { throw 'Tas
 def unregister_service(service):
     """Stop and remove one client service; True once the service is gone.
 
-    Where systemd exists, a stop that cannot run (a timeout, or a systemctl
-    that disappeared) propagates: the caller must keep this profile and report
+    Where systemd exists, remove_user_unit() raises when the stop cannot run
+    (a timeout, or a systemctl that disappeared) or exits non-zero while the
+    unit file is still there, so the caller must keep this profile and report
     a still running service instead of deleting configuration for a live
-    process. Where no systemd exists at all (macOS), remove_user_unit() drops
-    the leftover unit file and the removal counts as done.
+    process. A unit systemd has already forgotten (stop exits 5) whose file is
+    gone is not a failure and counts as removed. Where no systemd exists at
+    all (macOS), remove_user_unit() drops the leftover unit file and the
+    removal counts as done.
     """
     if not service:
         return False
@@ -738,6 +741,15 @@ def _retained_worker_names(host):
 
 
 def uninstall_agents(host):
+    """Undo this Host's local configuration without touching device tokens.
+
+    Stopping the services is the only half that may abort: unregister_service()
+    and remove_user_unit() raise while a unit file survives or a stop cannot
+    run, so a service that will not stop keeps its profile, artifacts and
+    ledger row for a retry instead of being recorded as removed. Once every
+    service is gone, the rest (Agent config rollback, client and worker rows)
+    is cleanup that --uninstall can simply repeat.
+    """
     host = host.rstrip("/")
     profiles = installed_profiles(host)
     workers = [item for item in components.load()["workers"] if item.get("host") == host]
@@ -747,6 +759,8 @@ def uninstall_agents(host):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     services = 0
     for directory, service in sorted(profiles.items()):
+        # Raises (and aborts the uninstall) while the unit still exists, so a
+        # client service that will not stop keeps its profile and its row.
         if service and unregister_service(service):
             services += 1
     worker_services = 0
@@ -764,6 +778,9 @@ def uninstall_agents(host):
                 kept_containers.append((item.get("name") or "worker", str(exc)))
             continue
         service = item.get("service") or ""
+        # remove_user_unit() raises unless the unit is really gone (exit 5 with
+        # the file already deleted counts as gone), so a Worker that does not
+        # stop aborts here with its artifacts, token and ledger row intact.
         if service and remove_user_unit(service):
             worker_services += 1
     with installation_lock(root):

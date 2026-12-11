@@ -96,20 +96,38 @@ def _unit_enabled(unit):
     return (result.stdout or "").strip() in _ENABLED_STATES
 
 
-def _run_systemctl(*args):
-    """Run one ``systemctl --user`` subcommand; False when it did not succeed."""
+def _systemctl(*args):
+    """Run one ``systemctl --user`` subcommand and raise when the step fails.
+
+    Same shape as the ``systemctl()`` helper in remove_user_unit(): check=True
+    turns a non-zero exit into CalledProcessError, so register_user_unit() can
+    tell which install step failed and restore the previous unit instead of
+    guessing from a bool.
+    """
     try:
-        result = subprocess.run(["systemctl", "--user", *args], capture_output=True,
-                                text=True, timeout=30, check=False)
-    except (OSError, subprocess.SubprocessError) as exc:
-        # Log only the action and failure kind: raw systemctl output and
+        subprocess.run(["systemctl", "--user", *args], check=True, timeout=30,
+                       capture_output=True, text=True)
+    except subprocess.CalledProcessError as exc:
+        # Log only the action and the exit code: raw systemctl output and
         # exception text can contain paths and must not be logged.
+        LOG.debug("systemctl --user %s failed with exit code %s", args[0], exc.returncode)
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
         LOG.debug("systemctl --user %s failed with %s", args[0], type(exc).__name__)
+        raise
+
+
+def _try_systemctl(*args):
+    """Best-effort ``systemctl --user`` step; True when the step succeeded.
+
+    Only the restore path uses this: putting the old definition and its
+    autostart link back must never mask the failure that made it necessary.
+    """
+    try:
+        _systemctl(*args)
+    except (OSError, subprocess.SubprocessError):
         return False
-    if result.returncode == 0:
-        return True
-    LOG.debug("systemctl --user %s failed with exit code %s", args[0], result.returncode)
-    return False
+    return True
 
 
 def _restore_unit(path, snapshot):
@@ -134,12 +152,12 @@ def _restore_enablement(unit, enabled, enable_attempted):
     if enabled is True:
         # Recreate the link an earlier enable may not have touched; enable is
         # idempotent, and the previous definition is already back on disk.
-        _run_systemctl("enable", unit)
+        _try_systemctl("enable", unit)
     elif enabled is False and enable_attempted:
         # The run had already enabled the new definition; take the link back
         # down for a unit that was disabled. For a static or masked unit
         # disable is a no-op, which is exactly the state to restore.
-        _run_systemctl("disable", unit)
+        _try_systemctl("disable", unit)
 
 
 def register_user_unit(name, description, argv, *, working_directory=None):
@@ -170,29 +188,38 @@ def register_user_unit(name, description, argv, *, working_directory=None):
     finally:
         temporary.unlink(missing_ok=True)
     enable_attempted = False
-    for args in (["daemon-reload"], ["enable", path.name], ["restart", path.name]):
-        if args[0] == "enable":
+    failed_step = ""
+    for step in ("daemon-reload", "enable", "restart"):
+        if step == "enable":
             # Set before the call: a failed enable may still have created part
             # of the autostart link, and a disabled unit must not keep it.
             enable_attempted = True
-        if _run_systemctl(*args):
-            continue
+        try:
+            _systemctl(step, path.name)
+        except (OSError, subprocess.SubprocessError):
+            # The failing step is known here, and every step needs the same
+            # recovery: never trade a working queued service for a half
+            # applied update, and never leave an orphan unit behind.
+            failed_step = step
+            break
+    if failed_step:
         if previous is None:
             # Never leave an orphan unit behind: the ledger records the worker
             # as manual and --uninstall would otherwise never find this file.
             if enable_attempted:
                 # The failed run may already have created the autostart link;
                 # drop it while systemd can still resolve the unit.
-                _run_systemctl("disable", path.name)
+                _try_systemctl("disable", path.name)
             path.unlink(missing_ok=True)
         else:
             # An update must not trade a working service definition (and its
             # autostart entry) for a broken one: put the old unit back first,
             # then re-read it and bring its enablement back.
             _restore_unit(path, previous)
-            _run_systemctl("daemon-reload")
+            _try_systemctl("daemon-reload")
             _restore_enablement(path.name, enabled, enable_attempted)
-        print("未能注册用户服务（无 systemd 用户会话），已改为手动启动方式", file=sys.stderr)
+        print(f"未能注册用户服务（systemctl --user {failed_step} 失败），已改为手动启动方式",
+              file=sys.stderr)
         return False
     return True
 

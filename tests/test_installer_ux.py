@@ -70,9 +70,15 @@ def _patch_install_writes(monkeypatch, *, fake_services=True):
     monkeypatch.setattr(client_setup, "install_runtime", lambda directory: None)
     monkeypatch.setattr(client_setup, "protect", lambda token: token)
     monkeypatch.setattr(client_setup, "unprotect", lambda token: token)
-    monkeypatch.setattr(client_setup.subprocess, "run",
-                        lambda *args, **kwargs: types.SimpleNamespace(
-                            returncode=0, stdout="", stderr=""))
+    def ok_run(command, *, check=False, **_kwargs):
+        # Mirror subprocess.run(..., check=True): the client now asks systemctl
+        # to raise, so a stand-in that ignores check would hide failures.
+        result = subprocess.CompletedProcess(command, 0, "", "")
+        if check:
+            result.check_returncode()
+        return result
+
+    monkeypatch.setattr(client_setup.subprocess, "run", ok_run)
     if fake_services:
         monkeypatch.setattr(client_setup, "register",
                             lambda directory, config: "proofmesh-test")
@@ -545,9 +551,14 @@ def test_broken_systemctl_leaves_no_orphan_unit_and_never_raises(
         # "systemctl-missing" mode below covers macOS. Pin the probe so both
         # this and a runner without systemd exercise the same product branch.
         monkeypatch.setattr(service, "has_systemctl", lambda: True)
-        monkeypatch.setattr(service.subprocess, "run",
-                            lambda *args, **kwargs: types.SimpleNamespace(
-                                returncode=1, stdout="raw-stdout", stderr="raw-stderr"))
+
+        def failing_run(command, *, check=False, **_kwargs):
+            result = subprocess.CompletedProcess(command, 1, "raw-stdout", "raw-stderr")
+            if check:
+                result.check_returncode()
+            return result
+
+        monkeypatch.setattr(service.subprocess, "run", failing_run)
         with caplog.at_level(logging.DEBUG, logger=service.LOG.name):
             assert service.register_user_unit("proofmesh-worker-gpu-1", "probe",
                                               ["/usr/bin/probe"]) is False
@@ -584,7 +595,8 @@ def test_broken_systemctl_leaves_no_orphan_unit_and_never_raises(
 # Blocking: 83773c1 swallowed the `systemctl --user stop` timeout in
 # remove_user_unit(), so a live Worker still lost its unit file, its artifacts
 # and its ledger row while --uninstall reported success. #20 restores the raise
-# inside remove_user_unit() itself; these pin the callers that used to eat it.
+# for a stop that cannot run and #23 extends it to a non-zero stop that leaves
+# the unit file behind; these pin the callers that used to eat it.
 @pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
 def test_unregister_service_does_not_swallow_a_stop_timeout(sandbox, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(sandbox.tmp_path / "config"))
@@ -639,6 +651,79 @@ def test_uninstall_keeps_the_worker_when_the_stop_times_out(sandbox, fake_host, 
     assert Path(entry["artifact"]).exists()
     assert Path(entry["token_file"]).read_text(encoding="utf-8") == "verifier-token"
     assert [row.get("name") for row in components.load()["workers"]] == ["gpu-1"]
+
+
+# #23: remove_user_unit() raises on a non-zero stop instead of deleting a unit
+# the manager still runs, so --uninstall has to abort with the Worker intact.
+# Only "stop exited 5 and the file is already gone" means "already removed".
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_uninstall_keeps_the_worker_when_the_stop_exits_nonzero(sandbox, fake_host, monkeypatch,
+                                                               capsys):
+    """A non-zero stop aborts --uninstall; it never claims the unit is gone."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(sandbox.tmp_path / "config"))
+    monkeypatch.setattr(worker_component, "register_user_unit", lambda *args, **kwargs: True)
+    token = sandbox.tmp_path / "worker-token"
+    token.write_text("verifier-token\n")
+    token.chmod(0o600)
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        entry = worker_component.install(_release(sandbox.tmp_path), host.origin, "gpu-1",
+                                         "draft_verifier", token)
+        unit = service.unit_dir() / (entry["service"] + ".service")
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        unit.write_text("[Service]\n", encoding="utf-8")
+
+        def refuse(command, *, check=False, **_kwargs):
+            result = subprocess.CompletedProcess(command, 1)
+            if check:
+                result.check_returncode()
+            return result
+
+        monkeypatch.setattr(service, "has_systemctl", lambda: True)
+        monkeypatch.setattr(service.subprocess, "run", refuse)
+        capsys.readouterr()
+        assert client_setup.main(["install", host.origin, "--uninstall"]) == 1
+    captured = capsys.readouterr()
+    assert "exit status 1" in captured.err
+    assert "已移除" not in captured.out
+    assert unit.is_file()
+    assert Path(entry["artifact"]).exists()
+    assert Path(entry["token_file"]).read_text(encoding="utf-8") == "verifier-token"
+    assert [row.get("name") for row in components.load()["workers"]] == ["gpu-1"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_uninstall_treats_an_already_removed_unit_as_removed(sandbox, fake_host, monkeypatch,
+                                                             capsys):
+    """systemd already forgot the unit (stop exits 5, no file): removal succeeds."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(sandbox.tmp_path / "config"))
+    monkeypatch.setattr(worker_component, "register_user_unit", lambda *args, **kwargs: True)
+    token = sandbox.tmp_path / "worker-token"
+    token.write_text("verifier-token\n")
+    token.chmod(0o600)
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        entry = worker_component.install(_release(sandbox.tmp_path), host.origin, "gpu-1",
+                                         "draft_verifier", token)
+        unit = service.unit_dir() / (entry["service"] + ".service")
+        assert not unit.exists()
+        commands = []
+
+        def already_gone(command, *, check=False, **_kwargs):
+            commands.append(command)
+            result = subprocess.CompletedProcess(command, 5 if "stop" in command else 0)
+            if check:
+                result.check_returncode()
+            return result
+
+        monkeypatch.setattr(service, "has_systemctl", lambda: True)
+        monkeypatch.setattr(service.subprocess, "run", already_gone)
+        capsys.readouterr()
+        assert client_setup.main(["install", host.origin, "--uninstall"]) == 0
+    captured = capsys.readouterr()
+    assert "已移除 1 个 Verifier Worker 服务单元。" in captured.out
+    assert commands[0][2:] == ["stop", entry["service"] + ".service"]
+    assert components.load()["workers"] == []
 
 
 # Blocking: --worker-release documents "directory or HTTPS base"; argparse must
@@ -757,7 +842,10 @@ def test_macos_verifier_worker_reports_a_manual_service(macos, sandbox, fake_hos
 # the old content and the is-enabled verdict before the atomic replace,
 # restores both after a failed daemon-reload/enable/restart, and only a first
 # install removes the unit it added. A failed update still returns False, so
-# the callers keep recording the Worker as manual.
+# the callers keep recording the Worker as manual. Since #23 the install steps
+# run systemctl with check=True (the same shape as remove_user_unit()), so the
+# fake below raises CalledProcessError like the real call and the failure names
+# the step that broke.
 UNIT_NAME = "proofmesh-worker-gpu-1"
 OLD_UNIT = (b"[Unit]\nDescription=old worker \xe4\xb8\xad\xe6\x96\x87\n"
             b"[Service]\nExecStart=/usr/bin/old-worker\n"
@@ -772,6 +860,10 @@ class FakeSystemctl:
     default.target.wants link decides enabled vs disabled. enable/disable add
     and remove that link, and is-enabled mirrors systemd 257's output and exit
     codes (0 for enabled and static, 1 for disabled/masked, 4 for not-found).
+
+    The fake mirrors subprocess.run(..., check=True) as well: a failing verb
+    raises CalledProcessError out of the call, exactly like the real helper in
+    the client, so the restore path is exercised instead of bypassed.
     """
 
     def __init__(self, units, *, fail=()):
@@ -790,20 +882,23 @@ class FakeSystemctl:
             return "static"
         return "enabled" if (self.wants / unit).exists() else "disabled"
 
-    def __call__(self, argv, **kwargs):
+    def __call__(self, argv, *, check=False, **_kwargs):
         assert argv[:2] == ["systemctl", "--user"], argv
         action, *rest = argv[2:]
         unit = rest[0] if rest else ""
         self.calls.append((action, unit))
         if action in self.fail:
-            return types.SimpleNamespace(returncode=1, stdout="raw-stdout",
-                                         stderr="raw-stderr")
+            result = subprocess.CompletedProcess(argv, 1, "raw-stdout", "raw-stderr")
+            if check:
+                result.check_returncode()
+            return result
         if action == "is-enabled":
             state = self.state(unit)
-            return types.SimpleNamespace(
-                returncode=0 if state in ("enabled", "static")
-                else (4 if state == "not-found" else 1),
-                stdout=state + "\n", stderr="")
+            code = 0 if state in ("enabled", "static") else (4 if state == "not-found" else 1)
+            result = subprocess.CompletedProcess(argv, code, state + "\n", "")
+            if check:
+                result.check_returncode()
+            return result
         if action == "enable":
             self.wants.mkdir(parents=True, exist_ok=True)
             link = self.wants / unit
@@ -813,7 +908,7 @@ class FakeSystemctl:
             # systemd 257 ignores disable for a masked unit.
             if not (self.units / unit).is_symlink():
                 (self.wants / unit).unlink(missing_ok=True)
-        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, 0, "", "")
 
 
 def _unit_harness(sandbox, monkeypatch, *, enabled=False, fail=(), existing=OLD_UNIT):
@@ -838,7 +933,8 @@ def _unit_tree(units):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
-def test_first_install_failure_removes_only_the_unit_this_run_added(sandbox, monkeypatch):
+def test_first_install_failure_removes_only_the_unit_this_run_added(sandbox, monkeypatch,
+                                                                    capsys):
     """A first install keeps #20's promise: a failed run leaves no orphan unit."""
     path, fake = _unit_harness(sandbox, monkeypatch, fail=("restart",), existing=None)
     assert service.register_user_unit(UNIT_NAME, "probe", ["/usr/bin/probe"]) is False
@@ -848,6 +944,10 @@ def test_first_install_failure_removes_only_the_unit_this_run_added(sandbox, mon
     assert _unit_tree(service.unit_dir()) == []
     assert fake.state(UNIT_NAME + ".service") == "not-found"
     assert ("restart", UNIT_NAME + ".service") in fake.calls
+    # The message names the failing step (check=True tells the steps apart)
+    # so a bug report points at the daemon-reload/enable/restart that broke.
+    captured = capsys.readouterr()
+    assert "systemctl --user restart" in captured.err and "手动启动" in captured.err
 
 
 @pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
