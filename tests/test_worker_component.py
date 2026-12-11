@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from proofmesh_client import cli, components, worker
+from proofmesh_client import cli, components, service, worker
 
 
 def release(tmp_path, version, payload=b"worker-v1", argv=None):
@@ -155,6 +155,33 @@ def test_worker_remove_keeps_the_worker_when_the_service_does_not_stop(root, tmp
     assert Path(entry["artifact"]).exists()
     assert Path(entry["token_file"]).exists()
     assert any(row["type"] == "worker" and row["name"] == "gpu-1" for row in components.describe())
+
+
+def test_worker_remove_reports_nonzero_stop_without_deleting_registration(root, monkeypatch, capsys):
+    token = root / "token"
+    token.write_text("verifier-token\n")
+    token.chmod(0o600)
+    entry = worker.install(release(root, "1.0.0"), "https://team.example", "gpu-1",
+                           "draft_verifier", token)
+    unit = root / f"{entry['service']}.service"
+    unit.write_text("[Service]\n", encoding="utf-8")
+    monkeypatch.setattr(worker, "remove_user_unit", service.remove_user_unit)
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+    monkeypatch.setattr(service, "unit_dir", lambda: root)
+
+    def refuse(command, *, check=False, **_):
+        result = subprocess.CompletedProcess(command, 1)
+        if check:
+            result.check_returncode()
+        return result
+
+    monkeypatch.setattr(service.subprocess, "run", refuse)
+    assert cli.main(["worker", "remove", "--name", "gpu-1"]) == 1
+    output = capsys.readouterr()
+    assert "stop" in output.err and "exit status 1" in output.err
+    assert not output.out
+    assert unit.is_file() and Path(entry["artifact"]).is_file() and Path(entry["token_file"]).is_file()
+    assert components.load()["workers"] == [entry]
 
 
 def test_worker_install_accepts_tier_argv_without_image_args(root, tmp_path):
