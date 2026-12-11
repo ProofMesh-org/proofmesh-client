@@ -194,7 +194,11 @@ def test_skipping_verifier_installs_no_worker(worker_flags, sandbox, fake_host, 
     monkeypatch.setattr(client_setup, "probe_verifier_environment",
                         lambda: _environment(lean=True))
     monkeypatch.setattr(client_setup, "ask_lean_directory", lambda *, automatic: None)
-    answers = ["", "2,4", "", "1", "y"]
+    # The wizard numbers the roles this platform offers. Without a background
+    # Prover service (macOS) the Prover entry is gone, so every later number
+    # shifts down by one: pick Planner and Verifier by their real position.
+    picks = "2,4" if client_setup.background_supported() else "1,3"
+    answers = ["", picks, "", "1", "y"]
     monkeypatch.setattr(client_setup, "_readline", lambda prompt: answers.pop(0))
     argv = (["--with-verifier", "--worker-release", str(_release(sandbox.tmp_path)),
              "--worker-name", "gpu-1"] if worker_flags else [])
@@ -213,6 +217,8 @@ def test_skipping_verifier_installs_no_worker(worker_flags, sandbox, fake_host, 
 
 
 # INST-17 #5: --yes never reads stdin, on every branch that can be selected.
+# Exit codes are the installer's two documented outcomes: 2 means "installed
+# nothing, on purpose" (preview) and 1 means "refused or failed".
 _YES_BRANCHES = {
     "planner": (["--role", "planner"], 0, ["planner", "prover"], False),
     "prover": (["--role", "prover", "--model", "gpt-5.4", "--slots", "2"], 0,
@@ -245,6 +251,11 @@ def test_yes_never_reads_stdin(branch, sandbox, fake_host, monkeypatch):
     monkeypatch.setattr(client_setup, "_stdin_interactive", lambda: True)
     _patch_install_writes(monkeypatch)
     argv, expected, roles, direct = _YES_BRANCHES[branch]
+    if branch == "prover" and not client_setup.background_supported():
+        # No background service on this platform: #20 refuses the Prover role
+        # with a ValueError, so main() exits 1 ("refused") instead of 0 and
+        # never degrades to a foreground process.
+        expected = 1
     monkeypatch.setattr(client_setup, "probe_verifier_environment",
                         lambda: _environment(docker=not direct, lean=direct))
     paths = {"release": _release(sandbox.tmp_path), "lean": _lean_project(sandbox.tmp_path)}
@@ -295,7 +306,10 @@ def test_uninstall_removes_registration_keeps_token_and_is_idempotent(
                 ["install", host.origin, "--yes", "--role", "verifier", "--worker-release",
                  str(_release(sandbox.tmp_path)), "--worker-name", "gpu-1"]) == 0
             unit_path = service.unit_dir() / "proofmesh-worker-gpu-1.service"
-            assert unit_path.exists() == (os.name != "nt")
+            # A unit file exists only where systemctl can run it: Windows
+            # registers a scheduled task instead and macOS is POSIX without
+            # systemd (#20), so the probe decides and not os.name.
+            assert unit_path.exists() == service.has_systemctl()
             token_file = Path(components.load()["workers"][0]["token_file"])
         else:
             token_file = next(client_setup.profile_root().glob("*/profile.json"))
@@ -313,7 +327,7 @@ def test_uninstall_removes_registration_keeps_token_and_is_idempotent(
     if kind == "worker":
         assert components.load()["workers"] == [] and components.load()["clients"] == []
         assert "Verifier Worker 的设备凭据与制品目录已保留" in first_output
-        if os.name == "nt":
+        if not service.has_systemctl():
             assert "未注册服务单元" in first_output
         else:
             assert "已移除 1 个 Verifier Worker 服务单元。" in first_output
@@ -527,6 +541,10 @@ def test_broken_systemctl_leaves_no_orphan_unit_and_never_raises(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(sandbox.tmp_path / "config"))
     unit = service.unit_dir() / "proofmesh-worker-gpu-1.service"
     if mode == "register-fails":
+        # This mode models a POSIX host whose systemctl exists but fails; the
+        # "systemctl-missing" mode below covers macOS. Pin the probe so both
+        # this and a runner without systemd exercise the same product branch.
+        monkeypatch.setattr(service, "has_systemctl", lambda: True)
         monkeypatch.setattr(service.subprocess, "run",
                             lambda *args, **kwargs: types.SimpleNamespace(
                                 returncode=1, stdout="raw-stdout", stderr="raw-stderr"))
@@ -643,3 +661,4 @@ def test_worker_release_keeps_https_base_and_local_directory(value, is_url, monk
         assert source == value and isinstance(source, str)
     else:
         assert source == Path(value)
+
