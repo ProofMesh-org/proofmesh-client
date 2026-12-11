@@ -130,6 +130,47 @@ def test_remove_user_unit_accepts_an_already_removed_unit(no_systemd, monkeypatc
     assert called == ["stop", "daemon-reload"]
 
 
+def test_remove_user_unit_preserves_backup_if_the_restore_fails(no_systemd, monkeypatch):
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+    units = units_dir(no_systemd)
+    units.mkdir(parents=True)
+    unit = units / "proofmesh-worker-gpu-1.service"
+    definition = b"[Service]\nExecStart=/bin/false\n"
+    unit.write_bytes(definition)
+
+    def run(command, *, check=False, **_):
+        result = subprocess.CompletedProcess(command, int(command[2] == "daemon-reload"))
+        if check:
+            result.check_returncode()
+        return result
+
+    def cannot_restore(*_):
+        raise PermissionError("could not restore the unit")
+
+    monkeypatch.setattr(service.subprocess, "run", run)
+    monkeypatch.setattr(service.Path, "replace", cannot_restore)
+    with pytest.raises(PermissionError, match="could not restore the unit"):
+        service.remove_user_unit("proofmesh-worker-gpu-1")
+    backups = list(units.glob(".proofmesh-remove-*/" + unit.name))
+    assert len(backups) == 1 and backups[0].read_bytes() == definition
+
+
+def test_remove_user_unit_leaves_an_unexpected_directory_intact(no_systemd, monkeypatch):
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+    unit = units_dir(no_systemd) / "proofmesh-worker-gpu-1.service"
+    unit.mkdir(parents=True)
+    sentinel = unit / "keep"
+    sentinel.write_bytes(b"data")
+
+    def no_systemctl_call(*_, **__):
+        pytest.fail("should check the path before issuing any systemctl command")
+
+    monkeypatch.setattr(service.subprocess, "run", no_systemctl_call)
+    with pytest.raises(OSError, match="unexpected systemd unit file type"):
+        service.remove_user_unit("proofmesh-worker-gpu-1")
+    assert sentinel.read_bytes() == b"data"
+
+
 def test_register_service_refuses_without_systemd(no_systemd):
     """The background client service must report the platform limit."""
     with pytest.raises(ValueError, match="systemd"):

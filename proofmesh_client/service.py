@@ -7,7 +7,7 @@ independent from the client process.
 
 import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 import shutil
 import subprocess
 
@@ -63,6 +63,10 @@ def remove_user_unit(name):
         # nothing can run, without asking systemctl to do it.
         path.unlink(missing_ok=True)
         return True
+
+    if path.exists() and not (path.is_file() or path.is_symlink()):
+        raise OSError(f"unexpected systemd unit file type: {path}")
+
     def systemctl(*args):
         subprocess.run(["systemctl", "--user", *args], check=True, timeout=30,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -83,13 +87,21 @@ def remove_user_unit(name):
 
     # Keep the original file until the manager has reloaded the new state,
     # so another invocation can retry if the reload fails.
-    with TemporaryDirectory(prefix=".proofmesh-remove-", dir=path.parent) as directory:
-        backup = path.rename(Path(directory) / path.name)
+    directory = Path(mkdtemp(prefix=".proofmesh-remove-", dir=path.parent))
+    backup = directory / path.name
+    try:
+        path.rename(backup)
         try:
             systemctl("daemon-reload")
         except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
             backup.replace(path)
             raise
+        else:
+            backup.unlink()
+    finally:
+        # If restoring the file failed, leave the backup available.
+        if not os.path.lexists(backup):
+            directory.rmdir()
     return True
 
 
