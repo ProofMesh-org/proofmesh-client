@@ -14,13 +14,13 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from . import components
 from .paths import data_root, worker_root
 from .service import register_user_unit, remove_user_unit, restart_user_unit, user_unit_status
+from .util import write_private
 from .validation import validate_host_url
 
 MANIFEST = "worker-bundle.json"
@@ -74,6 +74,17 @@ def release_manifest(source):
     return _manifest(source)
 
 
+def release_artifact(source):
+    """Validate a release and return ``(manifest, artifact bytes)``."""
+    manifest = _manifest(source)
+    return manifest, _artifact(source, manifest)
+
+
+def read_token_file(path):
+    """Read and validate a private Worker device token file."""
+    return _token(path)
+
+
 def _artifact(source, manifest):
     name = manifest["artifact"]
     data = _read(source, name)
@@ -119,16 +130,7 @@ def project_directory(value):
 
 
 def _write_private(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".proofmesh-worker-")
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    write_private(path, data)
 
 
 def _record(entry):
