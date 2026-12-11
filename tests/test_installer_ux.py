@@ -72,6 +72,8 @@ def _patch_install_writes(monkeypatch, *, fake_services=True):
     monkeypatch.setattr(client_setup.subprocess, "run",
                         lambda *args, **kwargs: types.SimpleNamespace(
                             returncode=0, stdout="", stderr=""))
+    from proofmesh_client import docker_worker
+    monkeypatch.setattr(docker_worker, "prepare_image", lambda: "fixture@sha256:" + "a" * 64)
     if fake_services:
         monkeypatch.setattr(client_setup, "register",
                             lambda directory, config: "proofmesh-test")
@@ -218,7 +220,7 @@ _YES_BRANCHES = {
     "prover": (["--role", "prover", "--model", "gpt-5.4", "--slots", "2"], 0,
                ["planner", "prover"], False),
     "preview": ([], 2, ["planner", "prover"], False),
-    "verifier-error": (["--role", "verifier"], 1, ["draft_verifier"], False),
+    "verifier-default-image": (["--role", "verifier"], 0, ["draft_verifier"], False),
     "verifier": (["--role", "verifier", "--worker-release", "{release}"], 0,
                  ["draft_verifier"], False),
     "verifier-direct": (["--role", "verifier", "--verifier-mode", "direct", "--lean-dir",
@@ -295,7 +297,8 @@ def test_uninstall_removes_registration_keeps_token_and_is_idempotent(
                 ["install", host.origin, "--yes", "--role", "verifier", "--worker-release",
                  str(_release(sandbox.tmp_path)), "--worker-name", "gpu-1"]) == 0
             unit_path = service.unit_dir() / "proofmesh-worker-gpu-1.service"
-            assert unit_path.exists() == (os.name != "nt")
+            assert not unit_path.exists()
+            assert Path(components.load()["workers"][0]["compose_file"]).is_file()
             token_file = Path(components.load()["workers"][0]["token_file"])
         else:
             token_file = next(client_setup.profile_root().glob("*/profile.json"))
@@ -313,11 +316,7 @@ def test_uninstall_removes_registration_keeps_token_and_is_idempotent(
     if kind == "worker":
         assert components.load()["workers"] == [] and components.load()["clients"] == []
         assert "Verifier Worker 的设备凭据与制品目录已保留" in first_output
-        if os.name == "nt":
-            assert "未注册服务单元" in first_output
-        else:
-            assert "已移除 1 个 Verifier Worker 服务单元。" in first_output
-            assert not unit_path.exists()
+        assert not unit_path.exists()
     else:
         assert components.load()["clients"] == []
         assert "设备凭据已保留" in first_output
@@ -421,7 +420,14 @@ def test_direct_verifier_unit_runs_in_selected_lean_project(how, sandbox, fake_h
     with fake_host as host:
         assert client_setup.main(["install", host.origin, *argv]) == 0
     if how == "none":
-        assert "WorkingDirectory" not in seen[0][0] and "working_directory" not in seen[0][1]
+        assert not seen
+        entry = components.load()["workers"][0]
+        config = json.loads(Path(entry["compose_file"]).read_text())
+        assert set(config["services"]) == {"verifier"}
+        assert "depends_on" not in config["services"]["verifier"]
+        verifier = config["services"]["verifier"]
+        assert "--sandbox-external" in verifier["command"] and "--only-own" in verifier["command"]
+        assert verifier["image"] == "fixture@sha256:" + "a" * 64
         assert components.load()["workers"][0].get("project_dir") is None
     else:
         assert seen[0][1]["working_directory"] == str(project)
@@ -643,3 +649,16 @@ def test_worker_release_keeps_https_base_and_local_directory(value, is_url, monk
         assert source == value and isinstance(source, str)
     else:
         assert source == Path(value)
+
+
+def test_docker_probe_uses_pulled_digest_and_checks_grh_before_registration(monkeypatch):
+    from proofmesh_client import docker_worker
+
+    reference = docker_worker.IMAGE.split(":")[0] + "@sha256:" + "b" * 64
+    calls = []
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: json.dumps([reference]))
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)))
+    assert docker_worker.prepare_image() == reference
+    assert calls[0][0] == ["docker", "pull", docker_worker.IMAGE]
+    assert calls[1][0][-4:] == [reference, "env", "lean", "--stdin"]
+    assert "DirichletCharacter" in calls[1][1]["input"] and "GRH → GRH" in calls[1][1]["input"]

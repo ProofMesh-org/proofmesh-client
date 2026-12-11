@@ -77,7 +77,11 @@ def describe(root=None):
     for entry in document["clients"]:
         rows.append({**entry, "type": "client",
                      "status": user_unit_status(entry["service"]) if entry.get("service") else "none"})
+    from . import docker_worker
     for entry in document["workers"]:
+        if entry.get("compose_file"):
+            rows.append({**entry, "type": "worker", "status": docker_worker.status(entry["compose_file"])})
+            continue
         rows.append({**entry, "type": "worker",
                      "status": user_unit_status(entry["service"]) if entry.get("service") else "manual"})
     return rows

@@ -18,7 +18,7 @@ import tempfile
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from . import components
+from . import components, docker_worker
 from .paths import data_root, worker_root
 from .service import register_user_unit, remove_user_unit, restart_user_unit, user_unit_status
 from .validation import validate_host_url
@@ -136,23 +136,36 @@ def _record(entry):
 
 
 def install(release, host, name, role, token_file, *, python=None, service=True,
-            project_dir=None):
+            project_dir=None, image=None):
     validate_host_url(host, secure_for="verifier enrollment")
     if not NAME.fullmatch(name or ""):
         raise ValueError("worker name must start with a letter/digit and use letters, digits, '.', '_' or '-'")
     if not ROLE.fullmatch(role or ""):
         raise ValueError("worker role must be draft_verifier or trusted_verifier")
     project = project_directory(project_dir) if project_dir is not None else None
+    existing = next((item for item in components.load()["workers"] if item["name"] == name), None)
+    if existing and (existing["host"] != host or bool(existing.get("compose_file")) != bool(image)):
+        raise ValueError("Worker name already used by a different host or deployment mode")
     token = _token(token_file)
-    manifest = _manifest(release)
-    data = _artifact(release, manifest)
+    manifest = _manifest(release) if release is not None else None
+    data = _artifact(release, manifest) if manifest else None
     directory = worker_root(host, name)
     directory.mkdir(parents=True, exist_ok=True)
-    artifact = directory / manifest["artifact"]
-    _write_private(artifact, data)
+    artifact = directory / manifest["artifact"] if manifest else None
+    if artifact is not None:
+        _write_private(artifact, data)
     token_path = directory / "token"
     _write_private(token_path, token.encode("utf-8"))
     os.chmod(token_path, 0o600) if os.name != "nt" else None
+    if image:
+        if artifact is not None:
+            artifact.chmod(0o644)  # Public release mounted read-only by the container UID.
+        file = docker_worker.start(host, directory, token_path, image, role, artifact)
+        entry = {"name": name, "role": role, "host": host, "version": manifest["worker_version"] if manifest else docker_worker.IMAGE,
+                 "compose_file": str(file), "image": image, "bundle_override": bool(manifest), "artifact": str(artifact or file), "token_file": str(token_path),
+                 "service": "", "updated_at": datetime.now(timezone.utc).isoformat()}
+        _record(entry)
+        return entry
     argv = _argv(manifest, python or sys.executable, artifact, host, token_path, project)
     service_name = "proofmesh-worker-" + name if service else ""
     entry = {
@@ -191,6 +204,15 @@ def update(release, name=None):
         raise ValueError("no matching Verifier Worker is installed")
     results = []
     for current in entries:
+        if current.get("compose_file"):
+            image = docker_worker.prepare_image()
+            if release is None and current.get("bundle_override"):
+                raise ValueError("provide --release to update a custom Worker bundle")
+            entry = install(release, current["host"], current["name"], current["role"], current["token_file"], image=image)
+            results.append({**entry, "updated": True, "restarted": True})
+            continue
+        if release is None:
+            raise ValueError("provide --release to update a directly installed Worker")
         manifest = _manifest(release)
         artifact = _artifact(release, manifest)
         expected = manifest["files"][manifest["artifact"]]["sha256"]
@@ -234,6 +256,10 @@ def remove(name):
     current = next((item for item in document["workers"] if item.get("name") == name), None)
     if current is None:
         raise ValueError("Verifier Worker is not installed: " + name)
+    if current.get("compose_file"):
+        docker_worker.compose(current["compose_file"], "down")
+        identity = json.loads(Path(current["compose_file"]).read_text(encoding="utf-8"))["volumes"]["identity"]["name"]
+        subprocess.run(["docker", "volume", "rm", identity], check=True)
     if current.get("service"):
         remove_user_unit(current["service"])
     directory = Path(current["artifact"]).parent

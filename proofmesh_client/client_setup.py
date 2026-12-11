@@ -751,6 +751,11 @@ def uninstall_agents(host):
             services += 1
     worker_services = 0
     for item in workers:
+        if item.get("compose_file"):
+            from .docker_worker import compose
+            compose(item["compose_file"], "down")
+            worker_services += 1
+            continue
         service = item.get("service") or ""
         if service and remove_user_unit(service):
             worker_services += 1
@@ -976,14 +981,14 @@ def prepare_verifier(*, automatic, grants, mode_preference, lean_dir, release, n
             project = ask_lean_directory(automatic=automatic)
             if project is None:
                 return None
-    if release is None:
+    if deployment == "direct" and release is None:
         if automatic:
             raise ValueError("Verifier 部署需要 --worker-release（Engine 发布的 worker-bundle.json "
                              "目录或 HTTPS 基址）")
         release = _prompt("Verifier Worker 发布目录或 URL：", help_text=WORKER_RELEASE_HELP)
-    if not str(release).strip():
+    if release is not None and not str(release).strip():
         raise ValueError("Verifier Worker 发布目录不能为空")
-    release = release_source(release)
+    release = release_source(release) if release is not None else None
     if name is None:
         default = _worker_name_default()
         if automatic:
@@ -1014,9 +1019,11 @@ def _registered_worker_unit(name):
 
 
 def install_worker_release(host, setup, account, *, release, name, role, token_file,
-                           project_dir=None):
+                           project_dir=None, docker=False):
+    from . import docker_worker
     from .worker import install as install_worker, release_manifest
-    source = release_source(release)
+    image = docker_worker.prepare_image() if docker else None
+    source = release_source(release) if release is not None else None
     temporary = None
     try:
         if token_file is None:
@@ -1033,9 +1040,11 @@ def install_worker_release(host, setup, account, *, release, name, role, token_f
         # Build the report from taint-free sources only. The dict returned by
         # worker.install() carries token_file, so printing any of its fields would
         # leak a value derived from the Worker device token (clear-text logging).
-        version = release_manifest(source)["worker_version"]
+        version = release_manifest(source)["worker_version"] if source is not None else docker_worker.IMAGE
         install_worker(release=source, host=host, name=str(name), role=role,
-                       token_file=token_file, project_dir=project_dir)
+                       token_file=token_file, project_dir=project_dir, image=image)
+        if docker:
+            return {"version": version, "service": "Docker Compose（已启动，等待 Host 准入探针）"}
         return {"version": version, "service": _registered_worker_unit(str(name))}
     finally:
         if temporary is not None:
@@ -1238,7 +1247,7 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
         entry = install_worker_release(host, setup, account, release=verifier["release"],
                                        name=verifier["name"], role=verifier["role"],
                                        token_file=verifier["token_file"],
-                                       project_dir=verifier["lean_dir"])
+                                       project_dir=verifier["lean_dir"], docker=verifier["mode"] == "docker")
         print(f"已安装 Verifier Worker {entry['version']} · "
               f"{entry['service'] or '手动启动'}（{verifier['mode']} 模式）", flush=True)
     elif with_verifier and not verifier_selected:
@@ -1335,8 +1344,7 @@ def main(argv=None):
     operation.add_argument("--uninstall", action="store_true",
                            help="remove this Host's MCP registration and user services; keep device token")
     parser.add_argument("--role", choices=("planner", "interactive-prover", "prover", "verifier"),
-                        help="select exactly one role; prover needs --model, verifier needs "
-                             "--worker-release (use with --yes for a session without a terminal)")
+                        help="select one role; prover needs --model, direct verifier needs --worker-release")
     parser.add_argument("--model", help="background Prover model id (with --role prover)")
     parser.add_argument("--slots", type=int, default=1, metavar="N",
                         help="background Prover concurrency, 1-32 (default: 1)")

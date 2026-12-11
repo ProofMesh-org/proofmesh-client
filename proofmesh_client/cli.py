@@ -739,7 +739,7 @@ def build_parser():
     wp.add_argument("--json", action="store_true")
     wp.set_defaults(run=worker_command)
     wp = worker_actions.add_parser("update", help="update an installed worker release")
-    wp.add_argument("--release", required=True)
+    wp.add_argument("--release", help="required for direct Workers and custom bundle overrides")
     wp.add_argument("--name")
     wp.add_argument("--json", action="store_true")
     wp.set_defaults(run=worker_command)

@@ -4,7 +4,8 @@ param(
     [switch]$Yes,
     [switch]$DryRun,
     [switch]$Uninstall,
-    [string]$Role
+    [string]$Role,
+    [ValidateSet("docker", "direct")] [string]$VerifierMode
 )
 $ErrorActionPreference = 'Stop'
 $origin = '__ORIGIN__'
@@ -22,6 +23,7 @@ $setupArgs = @('--clients', $Clients)
 if ($Yes) { $setupArgs += '--yes' }
 if ($DryRun) { $setupArgs += '--dry-run' }
 if ($Uninstall) { $setupArgs += '--uninstall' }
+if ($VerifierMode) { $setupArgs += @('--verifier-mode', $VerifierMode) }
 if ($Role) { $setupArgs += @('--role', $Role) }
 try {
     Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 120 -Uri "$origin/client.pyz" -OutFile $archive
