@@ -324,27 +324,69 @@ def verifier_host():
         thread.join(timeout=10)
 
 
-def _probe(server, *, env=None):
-    """Run the composed healthcheck command with `PROOFMESH_URL` pointed locally."""
+# A probe that runs against loopback must never be routed through a proxy. The
+# variables urllib reads are `*_proxy`, and on Windows `getproxies()` falls back
+# to the WinINET *registry* when the environment declares none, so both the
+# variables and a `NO_PROXY=*` belt are needed.
+PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                   "http_proxy", "https_proxy", "all_proxy")
+
+
+def _probe_environment(url):
+    """A complete environment, minus proxies, pointed at the local test host.
+
+    Inheriting matters on Windows: a stripped environment drops SYSTEMROOT and
+    the rest of what a child process expects there. `NO_PROXY=*` is what keeps
+    `127.0.0.1` direct — it makes `getproxies_environment()` return `{'no': '*'}`,
+    so Windows never consults the registry proxy and `proxy_bypass()` says skip.
+    """
+    environment = os.environ.copy()
+    for name in PROXY_VARIABLES:
+        environment.pop(name, None)
+    environment["NO_PROXY"] = "*"
+    environment["no_proxy"] = "*"
+    environment["PROOFMESH_URL"] = url
+    environment["PROOFMESH_TOKEN"] = TOKEN
+    environment["PROOFMESH_WORKER_ID"] = "w1"
+    return environment
+
+
+def _healthcheck_argv(*, debug=False):
+    """The composed probe as a runnable argv.
+
+    The CMD wrapper is dropped and the script runs on this interpreter: the
+    probe is what is under test, and `python3` is not spelled that way on every
+    host this suite runs on (the image, where it is, is asserted by shape).
+    """
     test = _service()["healthcheck"]["test"]
     assert test[0] == "CMD" and test[1] == "python3", "the image is where python3 is guaranteed"
-    # Drop the healthcheck's CMD wrapper and run the script with this interpreter:
-    # the probe is what is under test, and `python3` is not spelled that way on
-    # every host this suite runs on.
-    argv = [sys.executable if item == "python3" else item for item in test[1:]]
-    environment = {"PATH": os.environ.get("PATH", ""),
-                   "PROOFMESH_URL": f"http://127.0.0.1:{server.server_address[1]}",
-                   "PROOFMESH_TOKEN": TOKEN, "PROOFMESH_WORKER_ID": "w1"}
-    environment.update(env or {})
-    return subprocess.run(argv, capture_output=True, text=True, timeout=60,
-                          env=environment)
+    script = test[3]
+    if debug:
+        # The probe silences uncaught exceptions so a container health log never
+        # prints anything derived from the token. A failing test wants the
+        # opposite: drop the hook so the re-run prints the real traceback.
+        assert script.count("sys.excepthook=lambda *a:None;") == 1, script
+        script = script.replace("sys.excepthook=lambda *a:None;", "")
+    return [sys.executable, test[2], script]
+
+
+def _probe(server, *, debug=False):
+    """Run the composed healthcheck command with `PROOFMESH_URL` pointed locally."""
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    return subprocess.run(_healthcheck_argv(debug=debug), capture_output=True, text=True,
+                          timeout=60, env=_probe_environment(url))
 
 
 def test_healthcheck_passes_only_when_this_worker_is_online(verifier_host):
     _Host.workers = [{"worker_id": "w0", "status": "OFFLINE"},
                      {"worker_id": "w1", "status": "ONLINE"}]
     result = _probe(verifier_host)
-    assert result.returncode == 0, result.stderr
+    if result.returncode != 0:
+        # The probe silences its traceback by design, so a failure here would
+        # otherwise be a bare exit code. Re-run with diagnostics on.
+        debug = _probe(verifier_host, debug=True)
+        assert result.returncode == 0, ("probe failed silently; diagnostic re-run:\n"
+                                        + (debug.stderr or debug.stdout))
     assert _Host.seen[-1][1] == "Bearer " + TOKEN
     assert _Host.seen[-1][0] == "/api/verifiers"
     assert TOKEN not in result.stdout + result.stderr
@@ -374,10 +416,7 @@ def test_healthcheck_fails_on_unauthorized(verifier_host):
 
 def test_healthcheck_fails_when_the_host_is_unreachable():
     # Nothing listens on the discard port; the probe must fail, not hang.
-    test = _service()["healthcheck"]["test"]
-    argv = [sys.executable if item == "python3" else item for item in test[1:]]
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=60, env={
-        "PATH": os.environ.get("PATH", ""), "PROOFMESH_URL": "http://127.0.0.1:9",
-        "PROOFMESH_TOKEN": TOKEN, "PROOFMESH_WORKER_ID": "w1"})
+    result = subprocess.run(_healthcheck_argv(), capture_output=True, text=True, timeout=60,
+                            env=_probe_environment("http://127.0.0.1:9"))
     assert result.returncode == 1
     assert TOKEN not in result.stdout + result.stderr
