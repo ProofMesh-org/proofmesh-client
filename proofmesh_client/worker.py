@@ -20,7 +20,9 @@ from urllib.request import Request, urlopen
 
 from . import components
 from .paths import data_root, worker_root
-from .service import register_user_unit, remove_user_unit, restart_user_unit, user_unit_status
+from .service import (
+    register_user_unit, remove_user_unit, restart_user_unit, restore_user_unit,
+    snapshot_user_unit, stop_user_unit, user_unit_status)
 from .util import write_private
 from .validation import validate_host_url
 
@@ -184,11 +186,19 @@ def install(release, host, name, role, token_file, *, python=None, service=True,
     service with the bytes its surviving ledger row describes; only a first
     install (no row) has nothing to restore and removes what it created.
 
-    ``restart`` is the last install step, so a failed registration never leaves
-    the new definition started; the only failure after registration is the
-    ledger write, and that case restarts once (best effort) so the live process
-    also runs the restored bytes. A failed restart step has already stopped the
-    old unit, so the rollback starts it again once the old bytes are back.
+    The unit definition is part of that state. ``restart`` is the last
+    registration step, so a failed registration has already restored the old
+    unit text (register_user_unit() does that) and never leaves the new
+    definition started. The only failure after registration is the ledger
+    write, and by then the unit on disk *is* the new definition (a renamed
+    artifact, a new WorkingDirectory); restarting it would start a release this
+    rollback just deleted. So the update path snapshots the unit before
+    registering, and that rollback puts the old definition and its enablement
+    back, reloads systemd, and only then restarts the service it was running
+    before (a unit that was *not* running before is stopped instead, which is
+    the state registration's own start replaced). A failed restart step has
+    already stopped the old unit, so the rollback starts it again once the old
+    bytes are back.
     """
     validate_host_url(host, secure_for="verifier enrollment")
     if not NAME.fullmatch(name or ""):
@@ -225,6 +235,7 @@ def install(release, host, name, role, token_file, *, python=None, service=True,
         created = [target for target in (artifact, token_path)
                    if not os.path.lexists(target)]
         registered = False
+        unit_before = None
         try:
             _write_private(artifact, data)
             _write_private(token_path, token.encode("utf-8"))
@@ -251,6 +262,15 @@ def install(release, host, name, role, token_file, *, python=None, service=True,
                 entry["project_dir"] = str(project)
             if service:
                 extra = {} if project is None else {"working_directory": str(project)}
+                if previous is not None and previous.get("service"):
+                    # The surviving row already names this unit, so registration
+                    # is about to replace the definition that row points at.
+                    # register_user_unit() forgets its own snapshot once it
+                    # succeeds, and the ledger write below is the one step after
+                    # it that can still fail: keep our own copy so the rollback
+                    # can put back the unit text (and the running state) the row
+                    # names instead of restarting this run's definition.
+                    unit_before = snapshot_user_unit(service_name)
                 try:
                     registered = register_user_unit(
                         service_name, f"ProofMesh Worker {name}", argv, **extra)
@@ -284,13 +304,34 @@ def install(release, host, name, role, token_file, *, python=None, service=True,
             if registered and service_name:
                 if owns_unit:
                     # register_user_unit() returned True, so the new definition
-                    # is installed, enabled and already restarted: the live
-                    # process runs the new bytes while the disk just went back
-                    # to the old release. The only step after registration is
-                    # the ledger write, so this is the one rollback that needs
-                    # one best-effort restart to make the running service match
-                    # the surviving row again.
-                    restart_user_unit(service_name)
+                    # is installed, enabled and its process already runs the new
+                    # bytes while the disk just went back to the old release.
+                    # The only step after registration is the ledger write, and
+                    # that is what failed. Restarting now would start this run's
+                    # definition (a renamed artifact, a new WorkingDirectory)
+                    # against bytes the rollback has already replaced, so the old
+                    # unit text and its enablement go back on disk and systemd
+                    # re-reads them first.
+                    if unit_before is not None and restore_user_unit(service_name, unit_before):
+                        if unit_before.get("active") is False:
+                            # It was not running before this run: registration
+                            # started it, so the pre-run state is a stop. Restart
+                            # would leave a process the row never described.
+                            stop_user_unit(service_name)
+                        else:
+                            # It was running (or systemd could not say, and a
+                            # restart of the restored definition is the safe
+                            # side): make the live process match the old row.
+                            restart_user_unit(service_name)
+                    else:
+                        # There was no unit file to restore (the row named one the
+                        # user removed) or the old definition could not be written
+                        # back. The unit on disk is still this run's definition,
+                        # so restarting it would start a release this rollback no
+                        # longer owns: drop the unit this run registered, exactly
+                        # like a first install does. The definition that could not
+                        # be restored is named in the error that follows.
+                        _discard_unit(service_name)
                 else:
                     # No surviving ledger row owns a unit (a first install, or a
                     # previous row that was already manual), so an enabled

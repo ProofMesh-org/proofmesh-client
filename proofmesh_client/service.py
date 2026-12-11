@@ -131,7 +131,7 @@ def _try_systemctl(*args):
 
 
 def _restore_unit(path, snapshot):
-    """Put the previous unit definition back; best effort and never raises."""
+    """Put the previous unit definition back; best effort, False when it failed."""
     kind, value = snapshot
     temporary = path.with_name("." + path.name + ".tmp")
     try:
@@ -143,8 +143,10 @@ def _restore_unit(path, snapshot):
         os.replace(temporary, path)
     except OSError as exc:
         LOG.debug("restore unit definition failed with %s", type(exc).__name__)
+        return False
     finally:
         temporary.unlink(missing_ok=True)
+    return True
 
 
 def _restore_enablement(unit, enabled, enable_attempted):
@@ -229,6 +231,76 @@ def register_user_unit(name, description, argv, *, working_directory=None):
     return True
 
 
+def snapshot_user_unit(name):
+    """Remember what replacing one user unit is about to destroy.
+
+    register_user_unit() keeps such a snapshot only for its own failure path: a
+    *successful* registration is exactly the point where its caller may still
+    have to undo the replacement, because a later step of the same operation
+    failed (the component ledger write, for example). This is that caller's
+    copy, taken before the unit file is replaced.
+
+    Besides the definition bytes (or the mask symlink) it records the two
+    systemd verdicts a rollback has to put back: whether an autostart link
+    existed and whether the unit was running. ``active`` is None when systemd
+    cannot answer, and the caller must not guess: stopping or starting a healthy
+    service on a guess can take it down for good.
+
+    Returns None when there is no unit file to restore (a first install, or a
+    unit the user removed by hand) and when it cannot be read. Failing the whole
+    operation over a missing rollback copy would trade a working install for a
+    theoretical rollback, and register_user_unit() takes its own snapshot right
+    after this one.
+    """
+    path = unit_dir() / (name + ".service")
+    try:
+        definition = _unit_snapshot(path)
+    except OSError as exc:
+        LOG.debug("snapshot unit definition failed with %s", type(exc).__name__)
+        return None
+    if definition is None:
+        return None
+    # Autostart first, then the running state, the same order the registration
+    # probes them: the two verdicts are independent and each may be unknown.
+    enabled = _unit_enabled(path.name)
+    status = user_unit_status(name)
+    if status == "active":
+        active = True
+    elif status in ("inactive", "failed"):
+        active = False
+    else:
+        # "unknown"/"manual": systemd could not be asked.
+        active = None
+    return {"definition": definition, "enabled": enabled, "active": active}
+
+
+def restore_user_unit(name, snapshot):
+    """Put a snapshot from snapshot_user_unit() back and re-read it.
+
+    The definition is replaced atomically (a masked unit stays a mask), then
+    ``daemon-reload`` makes the running manager read the restored file before
+    the caller touches the service, and the autostart link returns to the state
+    the snapshot recorded. This is only the definition-level half of a rollback:
+    the caller still decides whether the service is restarted (it was running
+    before this run) or stopped (this run started it).
+
+    Returns False when the definition could not be written back. The caller must
+    not restart anything then: the unit on disk is still the new definition, so
+    a restart would start exactly the release this restore failed to replace.
+    """
+    if snapshot is None:
+        return False
+    path = unit_dir() / (name + ".service")
+    if not _restore_unit(path, snapshot["definition"]):
+        return False
+    _try_systemctl("daemon-reload")
+    # The registration this restores replaced the unit and ran enable for it, so
+    # a unit that was disabled before this run must get the new autostart link
+    # taken back down (disable is a no-op for a static or masked unit).
+    _restore_enablement(path.name, snapshot.get("enabled"), True)
+    return True
+
+
 def remove_user_unit(name):
     """Stop and delete a systemd --user unit; raise if removal must be retried."""
     path = unit_dir() / (name + ".service")
@@ -288,6 +360,19 @@ def restart_user_unit(name):
     except (OSError, subprocess.SubprocessError):
         return False
     return result.returncode == 0
+
+
+def stop_user_unit(name):
+    """Stop one user unit without touching its definition; False if it refused.
+
+    The rollback uses this for a service that was *not* running before the
+    failed run: registration started it, so returning to the pre-run state is a
+    stop, not a restart onto either unit definition. Best effort by design, like
+    restart_user_unit().
+    """
+    if not has_systemctl():
+        return False
+    return _try_systemctl("stop", name + ".service")
 
 
 def user_unit_status(name):

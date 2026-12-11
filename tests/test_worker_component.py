@@ -9,17 +9,18 @@ import pytest
 from proofmesh_client import cli, components, service, worker
 
 
-def release(tmp_path, version, payload=b"worker-v1", argv=None):
-    directory = tmp_path / ("release-" + version)
+def release(tmp_path, version, payload=b"worker-v1", argv=None, *, artifact="worker.pyz",
+            name=None):
+    directory = tmp_path / (name or ("release-" + version))
     directory.mkdir()
-    artifact = directory / "worker.pyz"
-    artifact.write_bytes(payload)
+    artifact_path = directory / artifact
+    artifact_path.write_bytes(payload)
     manifest = {
         "schema": 1,
         "worker_version": version,
-        "artifact": "worker.pyz",
+        "artifact": artifact,
         "argv": argv or ["{python}", "-I", "{artifact}", "--url", "{host}", "--token-file", "{token_file}"],
-        "files": {"worker.pyz": {"sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)}},
+        "files": {artifact: {"sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)}},
     }
     (directory / "worker-bundle.json").write_text(json.dumps(manifest), encoding="utf-8")
     return directory
@@ -28,7 +29,7 @@ def release(tmp_path, version, payload=b"worker-v1", argv=None):
 @pytest.fixture
 def root(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME" if os.name != "nt" else "LOCALAPPDATA", str(tmp_path / "data"))
-    monkeypatch.setattr(worker, "register_user_unit", lambda *args: True)
+    monkeypatch.setattr(worker, "register_user_unit", lambda *args, **kwargs: True)
     monkeypatch.setattr(worker, "restart_user_unit", lambda name: True)
     monkeypatch.setattr(worker, "remove_user_unit", lambda name: True)
     return tmp_path
@@ -40,21 +41,34 @@ class FakeSystemctl:
     It mirrors ``subprocess.run(..., check=True)``: a failing verb raises
     CalledProcessError out of service.register_user_unit(), which is what the
     restore path reacts to. ``active`` is the ``is-active`` answer, so a case can
-    model a unit a failed restart already stopped.
+    model a unit a failed restart already stopped; ``enabled`` is the
+    ``is-enabled`` answer a rollback has to put back. ``watch`` is the unit file
+    whose bytes are recorded at each call, so a case can prove *which* definition
+    a given ``daemon-reload``/``restart`` was run against.
     """
 
-    def __init__(self, fail=(), active="active"):
+    def __init__(self, fail=(), active="active", enabled="disabled", watch=None):
         self.argv = []
         self.fail = set(fail)
         self.active = active
+        self.enabled = enabled
+        self.watch = None if watch is None else Path(watch)
+        self.seen = []
 
     def __call__(self, argv, *, check=False, **_):
         assert argv[:2] == ["systemctl", "--user"], argv
         self.argv.append(list(argv))
         verb = next((item for item in argv[2:] if not item.startswith("-")), "")
+        unit_bytes = None
+        if self.watch is not None and self.watch.exists():
+            unit_bytes = self.watch.read_bytes()
+        self.seen.append((list(argv[2:]), unit_bytes))
         if verb == "is-active":
             result = subprocess.CompletedProcess(
                 argv, 0 if self.active == "active" else 3, self.active + "\n", "")
+        elif verb == "is-enabled":
+            result = subprocess.CompletedProcess(
+                argv, 0 if self.enabled == "enabled" else 1, self.enabled + "\n", "")
         else:
             result = subprocess.CompletedProcess(argv, 1 if verb in self.fail else 0, "", "")
         if check:
@@ -64,6 +78,10 @@ class FakeSystemctl:
     def verbs(self):
         """The argv after ``--user``; the unit-less commands stay unit-less."""
         return [argv[2:] for argv in self.argv]
+
+    def observed(self, verb):
+        """The unit-file bytes recorded at each call of one verb, in order."""
+        return [unit for argv, unit in self.seen if argv[:1] == [verb]]
 
 
 def test_worker_install_writes_private_token_and_ledger(root, tmp_path):
@@ -262,6 +280,7 @@ def test_worker_install_accepts_tier_argv_without_image_args(root, tmp_path):
 # the old row and fail visibly instead.
 def test_update_of_an_existing_service_that_cannot_restart_keeps_the_old_row(
         root, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     token = tmp_path / "token"
     token.write_text("verifier-token\n")
     token.chmod(0o600)
@@ -365,12 +384,15 @@ def test_failed_update_restores_the_old_artifact_token_and_unit(root, tmp_path, 
         assert Path(entry["token_file"]).stat().st_mode & 0o777 == 0o600
     assert unit_path.read_bytes() == old_unit
     assert sorted(item.name for item in managed.iterdir()) == ["token", "worker.pyz"]
-    # The failed run asked systemd for exactly these steps: is-enabled, then the
-    # three install steps (restart is the last one and it failed), then the
-    # restore of the old definition and its autostart link, then the probe that
-    # decides whether the stopped old unit has to be started again.
+    # The failed run asked systemd for exactly these steps: the update path's
+    # own snapshot (is-enabled/is-active), then register_user_unit()'s snapshot
+    # probe and the three install steps (restart is the last one and it failed),
+    # then the restore of the old definition and its autostart link, then the
+    # probe that decides whether the stopped old unit has to be started again.
     unit = entry["service"] + ".service"
     assert fake.verbs() == [
+        ["is-enabled", unit],
+        ["is-active", unit],
         ["is-enabled", unit],
         ["daemon-reload"],
         ["enable", unit],
@@ -475,6 +497,13 @@ def test_update_that_fails_after_registration_restarts_the_restored_bytes(
     token_a.chmod(0o600)
     entry = worker.install(release(tmp_path, "1.0.0", b"worker-v1"), "https://team.example",
                            "gpu-1", "draft_verifier", token_a)
+    # The unit the first install registered, as systemd would have it on disk:
+    # the ledger write below fails *after* a registration that replaced exactly
+    # this file, and the rollback restores it from its own snapshot.
+    unit_path = _old_unit_path(entry)
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    unit_path.write_bytes(service.unit_text("ProofMesh Worker gpu-1", entry["argv"]).encode())
+    old_unit = unit_path.read_bytes()
 
     fake = FakeSystemctl()
     monkeypatch.setattr(service, "has_systemctl", lambda: True)
@@ -503,6 +532,11 @@ def test_update_that_fails_after_registration_restarts_the_restored_bytes(
     assert Path(entry["artifact"]).read_bytes() == b"worker-v1"
     assert Path(entry["token_file"]).read_text(encoding="utf-8") == "verifier-token-a"
     assert components.load()["workers"] == [entry]
+    # The unit the restart starts is the old definition again, not the text the
+    # same-name registration wrote over it.
+    assert unit_path.read_bytes() == old_unit
+    assert unit_path.read_bytes() == service.unit_text(
+        "ProofMesh Worker gpu-1", entry["argv"]).encode()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
@@ -532,3 +566,165 @@ def test_failed_registration_does_not_restart_the_old_process(root, tmp_path, mo
     assert Path(entry["artifact"]).read_bytes() == b"worker-v1"
     assert Path(entry["token_file"]).read_text(encoding="utf-8") == "verifier-token-a"
     assert components.load()["workers"] == [entry]
+
+
+# Blocking (PR #17 round 5, zhu-chen 2026-12-11): after a *successful*
+# registration, the only remaining install step is the ledger write, and when
+# that fails the rollback restored the old artifact and token bytes while the
+# unit on disk was still this run's definition. restart_user_unit() then started
+# the new argv (a renamed artifact this rollback had just deleted) although the
+# ledger kept describing the old deployment. The two cases below install a
+# release whose artifact file name *and* WorkingDirectory both differ, fail the
+# ledger write on purpose, and read the unit file back byte for byte.
+def _installed_worker_with_unit(tmp_path, *, token, project, artifact="worker-a.pyz",
+                                version="1.0.0", payload=b"worker-v1"):
+    """Install one direct Worker, then put its unit on disk like systemd has it."""
+    source = release(tmp_path, version, payload, artifact=artifact)
+    entry = worker.install(source, "https://team.example", "gpu-1", "draft_verifier", token,
+                           project_dir=project)
+    unit_path = _old_unit_path(entry)
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    unit_path.write_bytes(service.unit_text(
+        "ProofMesh Worker gpu-1", entry["argv"], str(project)).encode())
+    return entry, unit_path
+
+
+def _rotated_release(tmp_path, *, artifact="worker-v2.pyz"):
+    """The newer release: a different artifact name (and the caller's new cwd)."""
+    return release(tmp_path, "1.1.0", b"worker-v2", artifact=artifact)
+
+
+def _fake_systemd(unit_path, *, active, enabled, monkeypatch):
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+    fake = FakeSystemctl(active=active, enabled=enabled, watch=unit_path)
+    monkeypatch.setattr(service.subprocess, "run", fake)
+    # register/restart are stubbed by the root fixture; use the real helpers so
+    # the recorded verbs and the unit bytes are what a real host would see.
+    monkeypatch.setattr(worker, "register_user_unit", service.register_user_unit)
+    monkeypatch.setattr(worker, "restart_user_unit", service.restart_user_unit)
+    return fake
+
+
+def _fail_the_ledger_write(monkeypatch):
+    def cannot_record(row):
+        raise OSError("cannot write the ledger")
+
+    monkeypatch.setattr(worker, "_record", cannot_record)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+@pytest.mark.parametrize(("enabled", "enablement_verb"), [
+    ("enabled", "enable"),
+    ("disabled", "disable"),
+])
+def test_failed_ledger_write_restores_the_old_unit_before_the_restart(
+        enabled, enablement_verb, root, tmp_path, monkeypatch):
+    """The rollback puts the old definition back, reloads, then restarts it."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    project_a = tmp_path / "project-a"
+    project_a.mkdir()
+    project_b = tmp_path / "project-b"
+    project_b.mkdir()
+    token_a = tmp_path / "token-a"
+    token_a.write_text("verifier-token-a\n")
+    token_a.chmod(0o600)
+    entry, unit_path = _installed_worker_with_unit(tmp_path, token=token_a, project=project_a)
+    old_unit = unit_path.read_bytes()
+    assert b"worker-a.pyz" in old_unit and str(project_a).encode() in old_unit
+    before = components.load()["workers"][0]
+
+    fake = _fake_systemd(unit_path, active="active", enabled=enabled, monkeypatch=monkeypatch)
+    _fail_the_ledger_write(monkeypatch)
+    token_b = tmp_path / "token-b"
+    token_b.write_text("verifier-token-b\n")
+    token_b.chmod(0o600)
+    with pytest.raises(OSError, match="cannot write the ledger"):
+        worker.install(_rotated_release(tmp_path), "https://team.example",
+                       "gpu-1", "draft_verifier", token_b, project_dir=project_b)
+
+    unit = entry["service"] + ".service"
+    # The ledger row survives field for field and the bytes it names are back:
+    # old artifact, old token (0600), old unit text, no rollback staging and no
+    # artifact of the release this run removed.
+    assert components.load()["workers"] == [before]
+    assert unit_path.read_bytes() == old_unit
+    managed = Path(entry["artifact"]).parent
+    assert Path(entry["artifact"]).read_bytes() == b"worker-v1"
+    assert Path(entry["token_file"]).read_text(encoding="utf-8") == "verifier-token-a"
+    assert Path(entry["token_file"]).stat().st_mode & 0o777 == 0o600
+    assert not (managed / "worker-v2.pyz").exists()
+    assert sorted(item.name for item in managed.iterdir()) == ["token", "worker-a.pyz"]
+    # The old definition and its enablement go back before anything restarts,
+    # and the unit-less daemon-reloads stay unit-less.
+    assert fake.verbs() == [
+        ["is-enabled", unit],   # snapshot: autostart verdict before the update
+        ["is-active", unit],    # snapshot: was the old service running
+        ["is-enabled", unit],   # register_user_unit()'s own snapshot
+        ["daemon-reload"],
+        ["enable", unit],
+        ["restart", unit],      # registration started this run's definition
+        ["daemon-reload"],      # restore_user_unit()
+        [enablement_verb, unit],
+        ["restart", unit],      # the pre-run state: running, now on old bytes
+    ]
+    # What each step saw: registration's reload read this run's definition (a
+    # renamed artifact and a different WorkingDirectory); the rollback's reload
+    # and the restart after it read the old definition byte for byte.
+    reloads = fake.observed("daemon-reload")
+    assert len(reloads) == 2
+    assert b"worker-v2.pyz" in reloads[0] and str(project_b).encode() in reloads[0]
+    assert reloads[0] != old_unit
+    assert reloads[1] == old_unit
+    assert fake.observed("restart")[-1] == old_unit
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_rollback_of_an_update_stops_a_service_that_was_not_running_before(
+        root, tmp_path, monkeypatch):
+    """A unit that was stopped before the update must not be left running.
+
+    Registration starts the new definition (``restart`` is its last step), so
+    the pre-run state of a service that was *not* running is a stop, not a
+    restart onto either definition.
+    """
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    project_a = tmp_path / "project-a"
+    project_a.mkdir()
+    project_b = tmp_path / "project-b"
+    project_b.mkdir()
+    token_a = tmp_path / "token-a"
+    token_a.write_text("verifier-token-a\n")
+    token_a.chmod(0o600)
+    entry, unit_path = _installed_worker_with_unit(tmp_path, token=token_a, project=project_a)
+    old_unit = unit_path.read_bytes()
+    before = components.load()["workers"][0]
+
+    fake = _fake_systemd(unit_path, active="inactive", enabled="enabled", monkeypatch=monkeypatch)
+    _fail_the_ledger_write(monkeypatch)
+    token_b = tmp_path / "token-b"
+    token_b.write_text("verifier-token-b\n")
+    token_b.chmod(0o600)
+    with pytest.raises(OSError, match="cannot write the ledger"):
+        worker.install(_rotated_release(tmp_path), "https://team.example",
+                       "gpu-1", "draft_verifier", token_b, project_dir=project_b)
+
+    unit = entry["service"] + ".service"
+    assert unit_path.read_bytes() == old_unit
+    assert components.load()["workers"] == [before]
+    assert Path(entry["token_file"]).read_text(encoding="utf-8") == "verifier-token-a"
+    assert fake.verbs() == [
+        ["is-enabled", unit],
+        ["is-active", unit],
+        ["is-enabled", unit],
+        ["daemon-reload"],
+        ["enable", unit],
+        ["restart", unit],      # registration started it
+        ["daemon-reload"],
+        ["enable", unit],
+        ["stop", unit],         # ...so the pre-run state is a stop
+    ]
+    reloads = fake.observed("daemon-reload")
+    # The only restart is registration's (on the new definition); the stop the
+    # rollback issues runs against the restored old definition.
+    assert fake.observed("restart") == [reloads[0]]
+    assert fake.observed("stop")[-1] == old_unit
