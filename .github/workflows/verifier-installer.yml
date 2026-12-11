@@ -1,0 +1,43 @@
+name: Build standalone verifier installers
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - '.github/workflows/verifier-installer.yml'
+      - 'scripts/verifier/**'
+      - 'scripts/verifier_installer.py'
+
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, asset: verifier-linux-amd64 }
+          - { runner: ubuntu-22.04-arm, asset: verifier-linux-arm64 }
+          - { runner: macos-15-intel, asset: verifier-macos-amd64 }
+          - { runner: macos-15, asset: verifier-macos-arm64 }
+          - { runner: windows-latest, asset: verifier-windows-amd64.exe }
+          - { runner: windows-11-arm, asset: verifier-windows-arm64.exe }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: python -m pip install pyinstaller==6.19.0
+      - name: Package and smoke-test on the native platform
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          python -m PyInstaller --onefile --paths . --name "${ASSET%.exe}" scripts/verifier_installer.py
+          "dist/$ASSET" --version
+          "dist/$ASSET" https://team.example --dry-run
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error

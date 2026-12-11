@@ -5,7 +5,7 @@ blackboard: leases, proof state and verification live on the Host. Local engine
 commands are delegated to an installed ``proofmesh`` package when present.
 """
 
-__version__ = "2.15.0"
+__version__ = "2.16.0"
 
 # Host interface contract consumed by this client (see the Engine repo's
 # docs/INTERFACE_CONTRACT.md, issue #273).

@@ -962,6 +962,8 @@ def release_source(value):
 
 def prepare_verifier(*, automatic, grants, mode_preference, lean_dir, release, name,
                      role, token_file):
+    if role == "auto":
+        role = "trusted_verifier" if "trusted_verifier" in grants else "draft_verifier"
     if role not in grants:
         raise ValueError(f"当前成员没有 {role} 权限；可用：{', '.join(grants) or '无'}")
     environment = probe_verifier_environment()
@@ -1044,7 +1046,9 @@ def install_worker_release(host, setup, account, *, release, name, role, token_f
         install_worker(release=source, host=host, name=str(name), role=role,
                        token_file=token_file, project_dir=project_dir, image=image)
         if docker:
-            return {"version": version, "service": "Docker Compose（已启动，等待 Host 准入探针）"}
+            scope = ("团队 L1：已上报心跳，等待 Host 准入" if role == "trusted_verifier"
+                     else "仅本人草稿；团队 L1 需由管理员授予可信算力权限")
+            return {"version": version, "service": f"Docker Compose · {scope}"}
         return {"version": version, "service": _registered_worker_unit(str(name))}
     finally:
         if temporary is not None:
@@ -1108,7 +1112,7 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
     account = (setup.request("/auth/github/account", {}) if automatic
                else member_account(setup))
     if not account.get("member_id"):
-        raise ValueError("请先在团队邀请页绑定 GitHub 成员，或在终端运行向导")
+        raise ValueError(f"请先在 {host}/join 完成 GitHub 成员绑定，再运行同一安装命令")
     client_grants = set(available_roles(account["roles"]))
     verifier_grants = worker_roles(account["roles"])
     background = background_supported()
@@ -1353,7 +1357,7 @@ def main(argv=None):
                         help="worker release directory or HTTPS base URL "
                              "(worker-bundle.json plus artifacts)")
     parser.add_argument("--worker-name", help="worker service name")
-    parser.add_argument("--worker-role", choices=("draft_verifier", "trusted_verifier"),
+    parser.add_argument("--worker-role", choices=("auto", "draft_verifier", "trusted_verifier"),
                         default="draft_verifier")
     parser.add_argument("--worker-token-file", type=Path, help="private verifier device token")
     parser.add_argument("--verifier-mode", choices=("docker", "direct"),

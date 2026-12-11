@@ -8,7 +8,12 @@ permissions:
   contents: write
 
 jobs:
+  verifier-installers:
+    uses: ./.github/workflows/verifier-installer.yml
+    permissions:
+      contents: read
   release:
+    needs: verifier-installers
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -23,11 +28,22 @@ jobs:
           python -m proofmesh_client.bundle dist
           python scripts/check_bundle.py dist
           python -I dist/client.pyz --version
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: verifier-*
+          path: dist
+          merge-multiple: true
+      - name: Pin installer downloads to this release
+        run: |
+          for script in scripts/verifier/install-verifier.*; do
+            sed "s/__TAG__/$GITHUB_REF_NAME/g" "$script" > "dist/${script##*/}"
+          done
       - name: Publish release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" \
+            dist/verifier-* dist/install-verifier.* \
             dist/client.pyz \
             dist/client.pyz.sha256 \
             dist/install.sh \

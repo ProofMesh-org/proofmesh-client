@@ -59,7 +59,13 @@ curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- --role verifier --verifier-mod
 
 向导拉取官方 Lean + Mathlib L1 镜像 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`，按 digest 运行 Mathlib 编译预检，再把设备令牌写入只对 Worker 可读的容器凭据卷并启动 Compose。首次下载或 GitHub 设备登录可能需要等待。容器启动后，Host 自检和权限决定能领取的作业。Docker 模式默认使用镜像内的 Worker；指定 `--worker-release` 可覆盖该制品。
 
-### 与 Verifier 同机部署
+### 独立 Docker Verifier
+
+在团队加入页选择 Verifier。Linux、macOS 和 Windows 的独立安装器自带运行时，本机只需启动支持 Linux 容器的 Docker 和 Compose v2。首次下载 Lean + Mathlib 镜像约 3 GiB。首次加入时按提示完成 GitHub 设备授权和团队绑定；由无终端的 agent 安装时，先在团队页面完成成员绑定。
+
+安装器按成员已有权限注册设备：普通草稿权限仅处理本人作业，可信验证权限可申请团队 L1 准入。部署只启动一个 verifier 服务。镜像通过离线 Mathlib 编译后才注册设备，Host 确认心跳后才报告已连接。
+
+## 与 Verifier 同机部署
 
 Client 用一个 `components.json` 账本管理两种独立组件：
 

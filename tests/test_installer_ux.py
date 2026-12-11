@@ -775,9 +775,7 @@ def test_macos_verifier_worker_reports_a_manual_service(macos, sandbox, fake_hos
     _patch_install_writes(monkeypatch, fake_services=False)
     monkeypatch.setattr(client_setup, "probe_verifier_environment",
                         lambda: _environment(lean=True))
-    project = sandbox.tmp_path / "lean"
-    project.mkdir()
-    (project / "lean-toolchain").write_text("leanprover/lean4:v4.36.0")
+    project = _lean_project(sandbox.tmp_path)
     fake_host.roles = ["draft_verifier"]
     with fake_host as host:
         status = client_setup.main(["install", host.origin, "--yes", "--role", "verifier",
