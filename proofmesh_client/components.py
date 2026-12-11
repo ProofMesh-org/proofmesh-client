@@ -78,10 +78,13 @@ def describe(root=None):
         rows.append({**entry, "type": "client",
                      "status": user_unit_status(entry["service"]) if entry.get("service") else "none"})
     for entry in document["workers"]:
-        # Docker mode is supervised by a Compose project, not by a user unit, so
-        # it has no service name to probe; the ledger still names the mode.
+        # Direct deployment is supervised by a user unit/planned task; a ledger
+        # row without a service name starts manually and has nothing to probe.
+        # `mode: docker` rows are leftovers from the removed installer Docker
+        # line: the container is now managed by deploy/verifier/compose.yml, so
+        # there is no unit to probe and worker.remove() only clears the row.
         if entry.get("mode") == "docker":
-            status = "compose"
+            status = "legacy"
         elif entry.get("service"):
             status = user_unit_status(entry["service"])
         else:

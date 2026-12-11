@@ -764,19 +764,7 @@ def uninstall_agents(host):
         if service and unregister_service(service):
             services += 1
     worker_services = 0
-    stopped_containers = 0
-    kept_containers = []
     for item in workers:
-        if item.get("mode") == "docker":
-            # Stop what this install started before dropping any record: a
-            # project that will not stop keeps its directory, token and ledger.
-            try:
-                from . import verifier_container
-                verifier_container.remove(item)
-                stopped_containers += 1
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                kept_containers.append((item.get("name") or "worker", str(exc)))
-            continue
         service = item.get("service") or ""
         # remove_user_unit() raises unless the unit is really gone (exit 5 with
         # the file already deleted counts as gone), so a Worker that does not
@@ -793,10 +781,7 @@ def uninstall_agents(host):
         removed, manual, skipped = agent_config.legacy_uninstall(
             discover(), host, protected_paths, protected_entries)
     components.remove_clients(host)
-    kept_names = {name for name, _ in kept_containers}
     for item in workers:
-        if item.get("name") in kept_names:
-            continue
         components.remove_worker(item["name"])
     for path in restored:
         print(f"已撤销 Agent 配置：{_display_path(path)}")
@@ -813,28 +798,21 @@ def uninstall_agents(host):
               f"（{name or '未知条目'}；{reason}）", file=sys.stderr)
     if services:
         print(f"已移除 {services} 个客户端服务单元。")
-    if stopped_containers:
-        print(f"已停止 {stopped_containers} 个 Docker 部署的 Verifier 容器并删除受管目录。")
-    for name, message in kept_containers:
-        print(f"Docker 部署的 Verifier 容器未能停止（{name}）；" + message, file=sys.stderr)
-    host_workers = [item for item in workers if item.get("mode") != "docker"]
     if worker_services:
         print(f"已移除 {worker_services} 个 Verifier Worker 服务单元。")
-    elif host_workers:
-        print(f"已移除 {len(host_workers)} 个 Verifier Worker 组件记录（未注册服务单元）。")
+    elif workers:
+        print(f"已移除 {len(workers)} 个 Verifier Worker 组件记录（未注册服务单元）。")
     changed = bool(restored or conflicts or removed or manual or services or workers)
     if changed:
         if profiles:
             print("设备凭据已保留；重新安装会沿用设备名并轮换凭据。")
-        if host_workers or retained_workers:
+        if workers or retained_workers:
             print("Verifier Worker 的设备凭据与制品目录已保留；重新部署会沿用设备名。")
-        elif stopped_containers:
-            print("Verifier Worker 的设备凭据已保留；Compose 受管目录（含 token 副本）已删除。")
     elif profiles or retained_workers:
         print("没有需要撤销的配置或服务；设备凭据仍保留，重新安装会沿用设备名。")
     else:
         print("当前 Host 没有需要撤销的配置或服务。")
-    return 1 if conflicts or manual or kept_containers else 0
+    return 1 if conflicts or manual else 0
 
 
 ROLE_HELP = ("角色决定要写哪些配置：Planner / 交互式 Prover 只注册 MCP，"
@@ -858,26 +836,16 @@ def _worker_name_default():
 
 
 def probe_verifier_environment():
-    """Detect the two supported Verifier deployments without touching Agents."""
-    docker = shutil.which("docker")
-    compose = False
-    if docker:
-        try:
-            result = subprocess.run([docker, "compose", "version"], capture_output=True,
-                                    text=True, timeout=15, check=False)
-            compose = result.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            compose = False
-    return {"docker": docker, "compose": compose, "lake": shutil.which("lake"),
+    """Detect what the direct (in-process) Verifier deployment needs."""
+    return {"lake": shutil.which("lake"),
             "lean": shutil.which("lean") or shutil.which("elan"),
             "bwrap": shutil.which("bwrap")}
 
 
 def _print_environment_preview(environment):
     print("Verifier 环境：")
-    print("  Docker Compose：" + ("可用" if environment.get("docker") and environment.get("compose")
-                                  else "不可用"))
     print("  Lean 工具链：" + ("可用" if environment.get("lake") else "不可用"))
+    print("  bwrap 沙箱：" + ("可用" if environment.get("bwrap") else "不可用"))
 
 
 def lean_project_problem(value):
@@ -895,8 +863,8 @@ def lean_project_problem(value):
 
 def _verifier_alternatives():
     print("请选择一条出路：")
-    print("  1. 切 Docker 部署（无需本地 Lean）：安装 Docker Compose 后重试，"
-          "或加 --verifier-mode docker")
+    print("  1. 用容器部署（无需本地 Lean）：下载仓库里的 deploy/verifier/compose.yml，"
+          "按其中的 README 执行 docker compose up -d")
     print(f"  2. 打印 Lean 安装步骤：{LEAN_SETUP_HINT}")
     print("  3. 跳过 Verifier：本次不安装验证节点，其它角色不受影响")
 
@@ -939,46 +907,20 @@ def _direct_missing(environment):
     return missing
 
 
-def choose_verifier_mode(environment, *, automatic, preference=None):
-    docker_ready = bool(environment.get("docker") and environment.get("compose"))
-    missing = _direct_missing(environment)
-    direct_ready = not missing
-    if preference == "docker":
-        if not docker_ready:
-            raise ValueError("本机没有可用的 Docker Compose；请先安装 Docker，"
-                             "或改用 --verifier-mode direct")
-        return "docker"
-    if preference == "direct":
-        if not direct_ready:
-            print("直接部署缺少：" + "、".join(missing) + "。")
-            _verifier_alternatives()
-            raise ValueError("本机无法直接部署（缺少 " + "、".join(missing)
-                             + "）；请按上面的三条出路操作")
-        return "direct"
-    if automatic:
-        if docker_ready:
-            return "docker"
-        if direct_ready:
-            return "direct"
-        print("本机既没有 Docker Compose，也没有完整的直接部署环境"
-              "（直接部署缺少：" + "、".join(missing) + "）。")
-        _verifier_alternatives()
-        return None
-    options = []
-    if docker_ready:
-        options.append(("docker", "Docker（推荐：零本地 Lean 依赖）"))
-    if direct_ready:
-        options.append(("direct", "直接部署（bwrap + 本地 Lean/Mathlib）"))
-    if not options:
-        print("本机既没有 Docker Compose，也没有完整的直接部署环境"
-              "（直接部署缺少：" + "、".join(missing) + "）。")
-        _verifier_alternatives()
-        return None
-    if len(options) == 1:
-        return options[0][0]
-    return select("Verifier 部署方式", options, help_text=(
-        "Docker 方式不需要本机 Lean；直接部署需要 bwrap、Lean/Mathlib 和一个包含 "
-        "lean-toolchain 的项目目录。"))
+def check_verifier_mode(value):
+    """The installer only deploys in-process; the container path is a static asset.
+
+    ``docker`` used to mean "let the installer render and run a Compose project".
+    That line is gone: a containerized Verifier is now the hand-written
+    ``deploy/verifier/compose.yml`` the operator runs with ``docker compose``,
+    so the flag keeps its name but accepts one value and says where to go.
+    """
+    if value in (None, "direct"):
+        return value
+    raise ValueError("Docker 部署请用 deploy/verifier/compose.yml："
+                     "复制 .env.example 为 .env，填入 worker enroll 生成的 "
+                     "PROOFMESH_TOKEN 与 PROOFMESH_URL，再执行 docker compose up -d。"
+                     "客户端向导只支持 --verifier-mode direct。")
 
 
 def release_source(value):
@@ -995,29 +937,30 @@ def release_source(value):
 
 
 def prepare_verifier(*, automatic, grants, mode_preference, lean_dir, release, name,
-                     role, token_file, image=None):
+                     role, token_file):
     if role not in grants:
         raise ValueError(f"当前成员没有 {role} 权限；可用：{', '.join(grants) or '无'}")
-    environment = probe_verifier_environment()
-    deployment = choose_verifier_mode(environment, automatic=automatic, preference=mode_preference)
-    if deployment is None:
+    check_verifier_mode(mode_preference)
+    missing = _direct_missing(probe_verifier_environment())
+    if missing:
+        print("直接部署缺少：" + "、".join(missing) + "。")
+        _verifier_alternatives()
+        if mode_preference == "direct":
+            raise ValueError("本机无法直接部署（缺少 " + "、".join(missing)
+                             + "）；请按上面的三条出路操作")
         return None
-    if image is not None and deployment != "docker":
-        raise ValueError("--verifier-image 只用于 Docker 部署；本次选择了直接部署，"
-                         "请去掉该选项，或加 --verifier-mode docker")
     project = None
-    if deployment == "direct":
-        if lean_dir is not None:
-            problem = lean_project_problem(lean_dir)
-            if problem:
-                print(f"指定的 Lean 项目目录不可用：{problem}")
-                _verifier_alternatives()
-                raise ValueError("Lean 项目目录无效；请按上面的三条出路操作")
-            project = Path(lean_dir).expanduser()
-        else:
-            project = ask_lean_directory(automatic=automatic)
-            if project is None:
-                return None
+    if lean_dir is not None:
+        problem = lean_project_problem(lean_dir)
+        if problem:
+            print(f"指定的 Lean 项目目录不可用：{problem}")
+            _verifier_alternatives()
+            raise ValueError("Lean 项目目录无效；请按上面的三条出路操作")
+        project = Path(lean_dir).expanduser()
+    else:
+        project = ask_lean_directory(automatic=automatic)
+        if project is None:
+            return None
     if release is None:
         if automatic:
             raise ValueError("Verifier 部署需要 --worker-release（Engine 发布的 worker-bundle.json "
@@ -1034,12 +977,11 @@ def prepare_verifier(*, automatic, grants, mode_preference, lean_dir, release, n
             raw = _prompt(f"Verifier 名称 [{default}]：", help_text=(
                 "该名称用于 Worker 服务名与设备记录，避免与同机其它 Verifier 重复。"))
             name = raw or default
-    print("Verifier 部署方式：" + ("Docker" if deployment == "docker"
-                                   else "直接部署（bwrap + 本地 Lean/Mathlib）"))
+    print("Verifier 部署方式：直接部署（bwrap + 本地 Lean/Mathlib）")
     if project is not None:
         print("Lean 项目目录：" + _display_path(project))
-    return {"mode": deployment, "lean_dir": project, "release": release, "name": name,
-            "role": role, "token_file": token_file, "image": image}
+    return {"lean_dir": project, "release": release, "name": name,
+            "role": role, "token_file": token_file}
 
 
 def _registered_worker_unit(name):
@@ -1062,7 +1004,7 @@ def _registered_worker_unit(name):
 
 
 def install_worker_release(host, setup, account, *, release, name, role, token_file,
-                           project_dir=None, deployment="direct", image=None):
+                           project_dir=None):
     from .worker import install as install_worker, release_manifest
     source = release_source(release)
     temporary = None
@@ -1078,22 +1020,13 @@ def install_worker_release(host, setup, account, *, release, name, role, token_f
             os.chmod(path, 0o600)
             token_file = Path(path)
             temporary = token_file
-        if deployment == "docker":
-            # Docker mode owns a Compose project, not a host process: the Worker
-            # runs in the verifier image with the artifact mounted read-only.
-            from . import verifier_container
-            entry = verifier_container.install(release=source, host=host, name=str(name),
-                                               role=role, token_file=token_file, image=image)
-            return {"version": entry["version"], "service": entry["service"],
-                    "mode": "docker", "project": entry["project"]}
         # Build the report from taint-free sources only. The dict returned by
         # worker.install() carries token_file, so printing any of its fields would
         # leak a value derived from the Worker device token (clear-text logging).
         version = release_manifest(source)["worker_version"]
         install_worker(release=source, host=host, name=str(name), role=role,
                        token_file=token_file, project_dir=project_dir)
-        return {"version": version, "service": _registered_worker_unit(str(name)),
-                "mode": "direct"}
+        return {"version": version, "service": _registered_worker_unit(str(name))}
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -1114,12 +1047,13 @@ def background_supported(platform=None):
 def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, role=None,
             with_verifier=False, worker_release=None, worker_name=None,
             worker_role="draft_verifier", worker_token_file=None, model=None, slots=1,
-            verifier_mode=None, lean_dir=None, verifier_image=None):
+            verifier_mode=None, lean_dir=None):
     validate_host_url(host, secure_for="客户端登录")
     parts = urlsplit(host)
     if parts.query or parts.fragment or parts.path not in ("", "/"):
         raise ValueError("请使用 Host 根地址")
     host = host.rstrip("/")
+    check_verifier_mode(verifier_mode)
     if uninstall:
         return uninstall_agents(host)
     if with_verifier and role != "verifier" and not all((worker_release, worker_name)):
@@ -1128,9 +1062,9 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
     if not with_verifier and role != "verifier" and any(
             (worker_release, worker_name, worker_token_file)):
         raise ValueError("Verifier Worker 选项需要同时加 --with-verifier")
-    if (verifier_mode or lean_dir or verifier_image) and role not in (None, "verifier"):
-        raise ValueError("--verifier-mode、--lean-dir 和 --verifier-image 只决定 Verifier "
-                         "的部署方式；请配合 --role verifier 使用，或在交互向导中选择 Verifier")
+    if (verifier_mode or lean_dir) and role not in (None, "verifier"):
+        raise ValueError("--verifier-mode 和 --lean-dir 只决定 Verifier 的部署方式；"
+                         "请配合 --role verifier 使用，或在交互向导中选择 Verifier")
     print("团队 Host", host)
     if not background_supported():
         print("提示：当前平台仅支持交互式 MCP（Planner / 交互式 Prover）；后台 Prover 需要 Linux 或 Windows。")
@@ -1186,10 +1120,10 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
 
     verifier_selected = "verifier" in roles
     client_roles = [item for item in roles if item in CLIENT_ROLES]
-    if not verifier_selected and (verifier_mode or lean_dir or verifier_image):
-        raise ValueError("--verifier-mode、--lean-dir 和 --verifier-image 只在安装 Verifier "
-                         "时生效；本次没有选择 Verifier，请改用 --role verifier、在向导中选择 "
-                         "Verifier，或去掉这几个选项")
+    if not verifier_selected and (verifier_mode or lean_dir):
+        raise ValueError("--verifier-mode 和 --lean-dir 只在安装 Verifier 时生效；"
+                         "本次没有选择 Verifier，请改用 --role verifier、在向导中选择 "
+                         "Verifier，或去掉这两个选项")
     print("[3/4] 角色与本地探测", flush=True)
 
     # Agent probing happens only after a Prover/Planner role was selected.
@@ -1227,8 +1161,7 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
         verifier = prepare_verifier(automatic=automatic, grants=verifier_grants,
                                     mode_preference=verifier_mode, lean_dir=lean_dir,
                                     release=worker_release, name=worker_name,
-                                    role=worker_role, token_file=worker_token_file,
-                                    image=verifier_image)
+                                    role=worker_role, token_file=worker_token_file)
         if verifier is None:
             # Skipping the Verifier must never fall through to the legacy
             # --with-verifier path with the same unset worker options.
@@ -1296,15 +1229,9 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
         entry = install_worker_release(host, setup, account, release=verifier["release"],
                                        name=verifier["name"], role=verifier["role"],
                                        token_file=verifier["token_file"],
-                                       project_dir=verifier["lean_dir"],
-                                       deployment=verifier["mode"],
-                                       image=verifier.get("image"))
-        if entry.get("mode") == "docker":
-            print(f"已部署 Verifier Worker {entry['version']} · "
-                  f"Compose 项目 {entry['project']}（Docker 模式）", flush=True)
-        else:
-            print(f"已安装 Verifier Worker {entry['version']} · "
-                  f"{entry['service'] or '手动启动'}（直接部署）", flush=True)
+                                       project_dir=verifier["lean_dir"])
+        print(f"已安装 Verifier Worker {entry['version']} · "
+              f"{entry['service'] or '手动启动'}（直接部署）", flush=True)
     elif with_verifier and not verifier_selected:
         entry = install_worker_release(host, setup, account, release=worker_release,
                                        name=worker_name, role=worker_role,
@@ -1412,28 +1339,25 @@ def main(argv=None):
     parser.add_argument("--worker-role", choices=("draft_verifier", "trusted_verifier"),
                         default="draft_verifier")
     parser.add_argument("--worker-token-file", type=Path, help="private verifier device token")
-    parser.add_argument("--verifier-mode", choices=("docker", "direct"),
-                        help="force the Verifier deployment probe result")
+    parser.add_argument("--verifier-mode", metavar="direct",
+                        help="Verifier deployment mode; the installer only accepts "
+                             "direct (containers use deploy/verifier/compose.yml)")
     parser.add_argument("--lean-dir", type=Path,
                         help="Lean project directory for --verifier-mode direct")
-    parser.add_argument("--verifier-image",
-                        help="Verifier image reference for --verifier-mode docker "
-                             "(defaults to the release's runtime.images entry for the tier)")
     args = parser.parse_args(argv)
     if args.action != "install" and (args.clients != "auto" or args.yes or args.dry_run or args.uninstall
                                      or args.role or args.with_verifier or args.worker_release
                                      or args.worker_name or args.worker_token_file or args.model
-                                     or args.slots != 1 or args.verifier_mode or args.lean_dir
-                                     or args.verifier_image):
+                                     or args.slots != 1 or args.verifier_mode or args.lean_dir):
         parser.error("installer options require the install action")
     if args.uninstall and (args.clients != "auto" or args.role or args.with_verifier
                            or args.worker_release or args.worker_name
                            or args.worker_role != "draft_verifier"
                            or args.worker_token_file or args.model or args.slots != 1
-                           or args.verifier_mode or args.lean_dir or args.verifier_image):
+                           or args.verifier_mode or args.lean_dir):
         parser.error("--uninstall rolls back this Host independently of the installer options "
                      "(--clients, --role, --with-verifier, --worker-*, --verifier-mode, "
-                     "--lean-dir, --verifier-image, --model, --slots)")
+                     "--lean-dir, --model, --slots)")
     if not 1 <= args.slots <= 32:
         parser.error("--slots must be between 1 and 32")
     try:
@@ -1445,7 +1369,7 @@ def main(argv=None):
                              worker_name=args.worker_name, worker_role=args.worker_role,
                              worker_token_file=args.worker_token_file, model=args.model,
                              slots=args.slots, verifier_mode=args.verifier_mode,
-                             lean_dir=args.lean_dir, verifier_image=args.verifier_image)
+                             lean_dir=args.lean_dir)
         else:
             result = run(Path(args.target), args.action)
         return 0 if result is None else result

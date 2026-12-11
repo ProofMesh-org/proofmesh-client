@@ -550,12 +550,8 @@ def worker_command(args):
             detail = item.get("error", "")
             if item.get("updated"):
                 action = "updated"
-                if item.get("mode") == "docker":
-                    detail = "compose project redeployed"
-                elif not item.get("service"):
+                if not item.get("service"):
                     detail = "restart the worker manually if it is running"
-            elif item.get("redeployed"):
-                action = "redeployed"
             elif item.get("restarted"):
                 action = "restarted"
             elif item.get("restart_required"):
@@ -779,7 +775,7 @@ def build_parser():
     wp.add_argument("--name")
     wp.add_argument("--restart", action="store_true",
                     help="restart even when the artifact is unchanged "
-                         "(docker mode always redeploys the compose project)")
+                         "(for example after an operator-side config edit)")
     wp.add_argument("--json", action="store_true")
     wp.set_defaults(run=worker_command)
     wp = worker_actions.add_parser("remove", help="stop and remove the worker")

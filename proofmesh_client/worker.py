@@ -366,10 +366,13 @@ def update(release, name=None, *, restart=False):
     results = []
     for current in entries:
         if current.get("mode") == "docker":
-            # Docker mode has no unit to restart: redeploying the project with
-            # `up -d --pull always` is how a new release (or a refreshed tag) lands.
-            from . import verifier_container
-            results.append(verifier_container.update(current, release))
+            # A row the removed installer Docker line wrote. Its container is now
+            # the hand-written deploy/verifier/compose.yml, so this command must
+            # not touch it (the row has no `artifact` path to update either).
+            results.append({**current, "updated": False, "ok": False,
+                            "error": "legacy container record: redeploy with deploy/verifier/compose.yml, "
+                                     "then clear this row with `worker remove --name "
+                                     + str(current.get("name")) + "`"})
             continue
         manifest = _manifest(release)
         artifact = _artifact(release, manifest)
@@ -430,10 +433,8 @@ def remove(name):
     if current is None:
         raise ValueError("Verifier Worker is not installed: " + name)
     if current.get("mode") == "docker":
-        # The Compose project owns the container, the token copy and the
-        # artifact; stopping it first keeps a project that refuses to stop.
-        from . import verifier_container
-        verifier_container.remove(current)
+        # Leftover row from the removed installer Docker line: the container and
+        # its managed directory belong to the operator now, so only the row goes.
         components.remove_worker(name)
         return current
     if current.get("service"):

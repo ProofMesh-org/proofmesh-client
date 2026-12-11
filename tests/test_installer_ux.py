@@ -48,11 +48,11 @@ def _release(tmp_path, *, name="worker-release", version="1.0.0", payload=b"fake
     return release
 
 
-def _environment(*, docker=False, lean=False, bwrap=None):
+def _environment(*, lean=False, bwrap=None):
     if bwrap is None:
         bwrap = lean
-    return {"docker": "/usr/bin/docker" if docker else None, "compose": docker,
-            "lake": "/usr/bin/lake" if lean else None, "lean": "/usr/bin/lean" if lean else None,
+    return {"lake": "/usr/bin/lake" if lean else None,
+            "lean": "/usr/bin/lean" if lean else None,
             "bwrap": "/usr/bin/bwrap" if bwrap else None}
 
 
@@ -187,7 +187,27 @@ def test_three_invalid_lean_directories_then_three_ways_out(entry, monkeypatch, 
     assert result is None
     assert len(prompts) == 3
     assert "已停止询问" in output
-    assert "Docker" in output and "Lean 安装步骤" in output and "跳过 Verifier" in output
+    assert "容器部署" in output and "compose.yml" in output
+    assert "Lean 安装步骤" in output and "跳过 Verifier" in output
+
+
+# The container deployment line is gone from the client: --verifier-mode docker
+# must send the operator to the static compose asset instead of silently
+# skipping, probing Docker, or trying to render a Compose project itself.
+def test_docker_verifier_mode_points_at_the_compose_asset(sandbox, fake_host, monkeypatch,
+                                                         capsys):
+    monkeypatch.setattr(client_setup, "probe_verifier_environment",
+                        lambda: _environment(lean=True))
+    _patch_install_writes(monkeypatch)
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        status = client_setup.main(["install", host.origin, "--yes", "--role", "verifier",
+                                    "--verifier-mode", "docker"])
+    captured = capsys.readouterr()
+    assert status == 1, captured.out
+    assert "deploy/verifier/compose.yml" in captured.err
+    assert "PROOFMESH_TOKEN" in captured.err
+    assert components.load()["workers"] == []
 
 
 # P1-1: "skip the Verifier" in the wizard must not fall through to the legacy
@@ -232,14 +252,17 @@ _YES_BRANCHES = {
     "prover": (["--role", "prover", "--model", "gpt-5.4", "--slots", "2"], 0,
                ["planner", "prover"], False),
     "preview": ([], 2, ["planner", "prover"], False),
-    "verifier-error": (["--role", "verifier"], 1, ["draft_verifier"], False),
+    # No direct deployment prerequisites on this host: the installer has nothing
+    # to deploy and skips the Verifier (exit 2, "installed nothing on purpose"),
+    # which is what it did before the container path moved out of the installer.
+    "verifier-skip": (["--role", "verifier"], 2, ["draft_verifier"], False),
     "verifier": (["--role", "verifier", "--lean-dir", "{lean}", "--worker-release",
                   "{release}"], 0, ["draft_verifier"], True),
     "verifier-direct": (["--role", "verifier", "--verifier-mode", "direct", "--lean-dir",
                          "{lean}", "--worker-release", "{release}"], 0, ["draft_verifier"],
                         True),
     # Verifier deployment options are meaningless for other roles; say so instead
-    # of silently ignoring them.
+    # of silently ignoring them. `docker` is refused with the compose asset path.
     "verifier-mode-with-planner": (["--role", "planner", "--verifier-mode", "docker"], 1,
                                    ["planner", "prover"], False),
     "lean-dir-with-prover": (["--role", "prover", "--model", "gpt-5.4", "--lean-dir",
@@ -265,7 +288,7 @@ def test_yes_never_reads_stdin(branch, sandbox, fake_host, monkeypatch):
         # never degrades to a foreground process.
         expected = 1
     monkeypatch.setattr(client_setup, "probe_verifier_environment",
-                        lambda: _environment(docker=not direct, lean=direct))
+                        lambda: _environment(lean=direct))
     paths = {"release": _release(sandbox.tmp_path), "lean": _lean_project(sandbox.tmp_path)}
     argv = [item.format(**paths) if "{" in item else item for item in argv]
     agent = (_agent(sandbox.tmp_path / "prover", "codex",
@@ -417,8 +440,8 @@ def test_help_and_quit_protocol_on_every_input_point(point, help_text, replies, 
 
 # Blocking: direct mode runs the Worker in the Lean project the user picked
 # (--lean-dir or the interactive prompt); no project means no WorkingDirectory.
-# Docker mode installs no host unit at all, so it is covered by
-# tests/test_verifier_docker.py instead of this direct-mode case.
+# Container deployment is now the static deploy/verifier/compose.yml asset, so
+# the installer has no container branch to cover here.
 @pytest.mark.parametrize("how", ["flag", "prompt"])
 def test_direct_verifier_unit_runs_in_selected_lean_project(how, sandbox, fake_host, monkeypatch):
     project = _lean_project(sandbox.tmp_path / "not-the-cwd")
@@ -468,10 +491,13 @@ def test_direct_mode_requires_bwrap_as_well_as_lake(bwrap, preference, expected,
             client_setup.prepare_verifier(**arguments)
         assert "bwrap" in str(excinfo.value)
     else:
-        assert (client_setup.prepare_verifier(**arguments) or {}).get("mode") == expected
+        prepared = client_setup.prepare_verifier(**arguments)
+        assert (prepared is not None) == (expected == "direct")
+        if prepared is not None:
+            assert prepared["name"] == "gpu-1"
     if expected != "direct":
         output = capsys.readouterr().out
-        assert "Docker" in output and "Lean 安装步骤" in output and "跳过 Verifier" in output
+        assert "容器部署" in output and "Lean 安装步骤" in output and "跳过 Verifier" in output
 
 
 # Blocking: the default_all hint promises "Enter selects all, 0 skips"; 0 must
@@ -1158,8 +1184,8 @@ def test_installer_reports_the_restored_unit_as_manual(sandbox, fake_host, monke
     monkeypatch.setattr(client_setup, "install_runtime", lambda directory: None)
     monkeypatch.setattr(client_setup, "protect", lambda value: value)
     monkeypatch.setattr(client_setup, "unprotect", lambda value: value)
-    # Docker 可用会让安装器默认选 Compose 部署；本用例考的是 systemd 单元恢复
-    # 路径，所以显式要求直接部署，并给直接部署一个可用的 Lean 环境。
+    # 本用例考的是 systemd 单元恢复路径，所以显式要求直接部署，并给直接部署
+    # 一个可用的 Lean 环境。
     project = _lean_project(sandbox.tmp_path / "lean")
     monkeypatch.setattr(client_setup, "probe_verifier_environment",
                         lambda: _environment(lean=True))

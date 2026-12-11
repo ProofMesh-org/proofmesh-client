@@ -2,7 +2,7 @@
 
 Only the endpoints the client consumes are implemented. It is deliberately
 stateful enough to exercise enrollment, the MCP proxy, lease auto-release and
-bundle updates without Lean, Docker or a team database.
+bundle updates without Lean or a team database.
 """
 
 import json

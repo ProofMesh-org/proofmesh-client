@@ -52,7 +52,7 @@ Client 只提供成员侧功能：远程 MCP、成员 CLI、Agent 配置、Prove
 Client 用一个 `components.json` 账本管理两种独立组件：
 
 - `client`：profile 的 `client.pyz`，每个 Prover/Planner 一条；
-- `worker`：从 Engine 发布的 `worker-bundle.json` + 制品安装的 Verifier Worker，独立 token、独立 systemd 任务；A1/A2 后容器化 Worker 的生产生命周期可能由 Host/运维承担，本路径保留为本地/开发用途。
+- `worker`：从 Engine 发布的 `worker-bundle.json` + 制品安装的 Verifier Worker，独立 token、独立 systemd 任务；这是**直接部署**（本机 `worker.pyz` + 本机 Lean/Mathlib），由 `worker install / update / remove / status` 管理。
 
 安装向导也可一次装完：
 
@@ -67,6 +67,21 @@ curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh -s -- \
 
 镜像由 Engine 镜像负责人提供 digest，Client 只消费，不构建。交接说明见
 [`docs/WORKER_IMAGES.md`](docs/WORKER_IMAGES.md)。
+
+**容器化 Verifier 不由客户端安装。** 客户端只负责用 `worker enroll` 生成 token；
+容器本身是仓库里的静态资产，下载即用：
+
+```sh
+proofmesh-client worker enroll --host "$PROOFMESH_URL" --name verifier-1 \
+  --role draft_verifier --token-out token.txt
+cp deploy/verifier/.env.example deploy/verifier/.env && chmod 600 deploy/verifier/.env
+#   把 token.txt 的内容填进 PROOFMESH_TOKEN，填好 PROOFMESH_URL
+cd deploy/verifier && docker compose up -d && docker compose ps   # health 即就绪判据
+```
+
+细节（角色档位、健康判定、旧 Docker 客户端升级、digest 审计）见
+[`deploy/verifier/README.md`](deploy/verifier/README.md)。安装器的
+`--verifier-mode` 只接受 `direct`；传 `docker` 会直接指向上面这份 compose 资产。
 
 `worker` 的 release 目录/HTTPS 基址需要包含 `worker-bundle.json` 和制品；manifest 的 `argv` 支持 `{python}`、`{artifact}`、`{host}`、`{token_file}` 占位符。Client 只下载、校验、注册服务，不包含 Worker 代码。
 

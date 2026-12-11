@@ -1,15 +1,17 @@
 # Verifier 镜像协作说明
 
-> **状态（2026-12-11）**：Engine 的 A1/A2（容器即沙箱）已在 `dev` 落地：Worker 直接运行在
+> **状态（2026-12-12）**：Engine 的 A1/A2（容器即沙箱）已在 `dev` 落地：Worker 直接运行在
 > `basic` / `heavy` 验证镜像内，启动参数改为 `--tier`，不再注入 `--l1-image` /
 > `--l2-image`。镜像由 Engine 仓构建和发布，部署方按镜像 digest 选择运行环境；Client 按
-> `worker-bundle.json` 提供的 `argv` 管理独立的 `worker.pyz` 制品。Client 的 Docker 模式
-> 不再是“看起来装好了”：安装器在受管目录里生成 Compose 项目、拉起容器并验证运行状态
-> （见下方[容器部署契约](#容器部署契约)）；直接部署（`--verifier-mode direct`）仍走本机
-> `worker.pyz` + systemd/计划任务。
+> `worker-bundle.json` 提供的 `argv` 管理独立的 `worker.pyz` 制品。
 >
-> `worker update` 现在管理 OCI 镜像引用：Docker 模式按发布清单的 `runtime.images`
-> 重新部署（`up -d --pull always`）。
+> **容器部署已移出客户端**：安装器不再生成或拉起 Compose 项目，也不再解析
+> `runtime.images`。容器化 Verifier 现在是仓库里的静态资产
+> [`deploy/verifier/compose.yml`](../deploy/verifier/compose.yml)：`worker enroll` 生成
+> token 写进只读的 `.env`，`docker compose up -d` 拉起容器，健康状态由 Compose
+> healthcheck 查询 Host 的 `/api/verifiers` 判定。直接部署
+> （`--verifier-mode direct`）仍走本机 `worker.pyz` + systemd/计划任务，由
+> `worker install / update / remove / status` 管理。
 
 ## 分工
 
@@ -18,7 +20,7 @@
 | Engine 镜像负责人 | 构建和推送 `basic` / `heavy` 多架构镜像，发布 digest、`runtime.json` 和 `admission-policy.json` |
 | Engine Worker 发布方 | 用 `runtime.json` 生成 `worker.pyz`、`worker-bundle.json` 和 SHA-256 摘要 |
 | Verifier 运维 | 按 digest 部署镜像，核对档位、工具链和准入探针 |
-| Client | 下载 `worker.pyz`、校验制品、写私有 token、注册独立服务；Docker 模式下解析 `runtime.images` 并生成/拉起 Compose 项目；不构建镜像 |
+| Client | 下载 `worker.pyz`、校验制品、写私有 token、注册独立服务；不构建镜像，也不生成 Compose 项目 |
 
 ## 镜像负责人需要交付
 
@@ -66,8 +68,7 @@ python scripts/build_worker.py --out dist/worker --runtime-json dist/image/runti
 和大小，Client 安装时会校验这两项。生成器把 `tier` 转成 `argv` 中的 `--tier`，
 把 `images` 保存在 `runtime.images`。发布时使用生成器写出的完整 `argv`。
 
-Client 只做占位符替换；直接部署不解析 `runtime.images`，也不需要为 `--tier` 改代码。
-Docker 模式额外按档位解析镜像引用（见下节）。
+Client 只做占位符替换，不解析 `runtime.images`。
 
 占位符有 `{python}`、`{artifact}`、`{host}`、`{token_file}`，以及只在直接部署
 （`--verifier-mode direct`）时提供的 `{project_dir}`：客户端的 Lean 项目绝对路径。
@@ -77,7 +78,7 @@ manifest 只有在 Worker 需要显式接收该目录时才写 `{project_dir}`�
 
 ## 容器部署契约
 
-Docker 模式消费的是**已发布的参与者镜像** `ghcr.io/proofmesh-org/proofmesh-verifier`
+容器部署消费的是**已发布的参与者镜像** `ghcr.io/proofmesh-org/proofmesh-verifier`
 （核对日期 2026-12-11，GHCR 实测 + Engine 仓）：
 
 | 事实 | 证据 |
@@ -96,39 +97,28 @@ Docker 模式消费的是**已发布的参与者镜像** `ghcr.io/proofmesh-org/
 | Worker 在容器里必须带 `--sandbox-external`，否则拒绝启动 | `proofmesh/worker.py:162`（`require_l1_sandbox=not sandbox_external`）、`proofmesh/verifier.py:837-838` |
 
 > 旧 `dev` 分支的 `deploy/Dockerfile.verifier` 既没有 `python3` 也没有 `ENTRYPOINT`，
-> 也没有烘 `worker.pyz`。参与者镜像的这部分由 PR #474 补齐；安装器的 Docker 模式按
+> 也没有烘 `worker.pyz`。参与者镜像的这部分由 PR #474 补齐；容器部署按
 > **已发布镜像**实现，不按 `dev` 的旧形态实现。
 
-由此 Client 的 Docker 模式这样部署（实现见
-`proofmesh_client/verifier_container.py`）：
+## 部署方怎么用这份镜像
 
-1. **镜像引用**：`--verifier-image` 优先；可以直接给短 tag（`participant-v1`、
-   `verifier-image-v1-<版本>`，会展开成上面的仓库），也可以给完整引用或 digest。
-   否则取 `runtime.images` 里与档位对应的 key（`basic` → `l1`，`heavy` → `l2`）；
-   两者都没有就报错退出，**不猜 tag**，错误里直接给出 `participant-v1` 与
-   `verifier-image-v1-<版本>` 两个可用形态。
-2. **受管目录**：`<XDG_CONFIG_HOME>/proofmesh/verifier/<name>/`（0700），里面只放
-   `compose.yml` 与 `token`（均 0600）。
-3. **不挂载 worker.pyz**：镜像已有入口，compose 只写 `command`，内容从清单 `argv`
-   去掉启动器 token 后得到，且一定包含 `--url`、`--token-file /run/proofmesh/token`、
-   `--tier`，并补 `--sandbox-external`。
-4. **凭据**：token 以只读 bind mount 挂到 `/run/proofmesh/token`，**不进
-   `environment`**，因此不会出现在 `docker compose config` 与容器环境里。
-5. **拉起与验证**：`docker compose -f <path> up -d --pull always`，然后轮询
-   `docker compose ps --format json` 直到 `running`，超时 120s；失败时 `down` 清掉本次
-   创建的容器。容器日志不原样输出（可能含凭据），只给 `docker compose logs` 指引。
-6. **更新与回滚**：`worker update`（以及安装器对同名项目的重跑）先把候选配置写成同目录的
-   `compose.next.yml`（原子写 + 0600），**然后**才替换受管 token：候选文件写不进去时 token
-   原样未动，旧容器继续按原 `compose.yml` 运行，账本也不动。候选就绪后用同一 project 名执行
-   `up -d --pull always --force-recreate` 并轮询到 `running`；成功后才用 `os.replace`
-   把它发布成 `compose.yml` 并更新账本。新旧配置挂的是**同一个宿主 token 文件**，所以替换
-   前先快照旧 token 字节；候选起不来时先用快照写回旧 token、再用**旧 `compose.yml`**
-   重新 `up -d` 还原旧服务，**不执行 `down`**，账本保持旧版本；只有首次安装失败才 `down`
-   掉本次创建的容器。因此一次失败的更新既不会停掉正在运行的旧实例，也不会让磁盘上的
-   配置抢先变成没跑起来的候选版本，更不会让还原后的旧容器读到新 Host 才认的凭据。
+容器部署不再由客户端生成：下载仓库的 [`deploy/verifier/`](../deploy/verifier/)，
+填好 `.env` 后 `docker compose up -d`。
 
-> 容器以镜像用户 `verifier`（uid 1000）运行，而受管 token 是 0600。安装器用户 uid 与
-> 1000 不一致时容器读不到 token；部署验证会失败并在错误里点名这条原因。
+1. **镜像引用**：`compose.yml` 的 `image:` 默认
+   `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`；需要换版本或固定摘要时用
+   `PROOFMESH_VERIFIER_IMAGE` 覆盖（`verifier-image-v1-<版本>` 或
+   `name@sha256:<digest>`）。
+2. **不挂载 worker.pyz**：镜像已有入口，`command` 只给 Worker 参数——
+   `--url`、`--tier`、`--sandbox-external`、`--worker-id` 以及准入/范围开关。
+3. **凭据**：token 只走 `.env` 的 `PROOFMESH_TOKEN`（`env_file: [.env]`，文件 0600）。
+   compose 不声明任何 `volumes`，所以 token 既不落盘到容器可读的挂载点，也不出现在
+   `docker compose config` 的 `command` 里。
+4. **健康判定**：Compose healthcheck 用镜像自带的 `python3`（仅标准库）带 Bearer token
+   请求 `{url}/api/verifiers`；`workers` 中存在 `worker_id == PROOFMESH_WORKER_ID` 且
+   `status == "ONLINE"` 才 exit 0。`start_period: 300s` 是留给 Mathlib 自检的时间。
+5. **升级**：改 `.env` 里的镜像 tag/digest 后 `docker compose up -d`。`worker update`
+   只管理直接部署的 `worker.pyz`，不再碰容器，也不解析 `runtime.images`。
 
 兼容形态示例：
 
