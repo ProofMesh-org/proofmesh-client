@@ -74,12 +74,6 @@ def release_manifest(source):
     return _manifest(source)
 
 
-def release_artifact(source):
-    """Validate a release and return ``(manifest, artifact bytes)``."""
-    manifest = _manifest(source)
-    return manifest, _artifact(source, manifest)
-
-
 def read_token_file(path):
     """Read and validate a private Worker device token file."""
     return _token(path)

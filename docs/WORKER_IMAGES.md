@@ -84,42 +84,50 @@ manifest 只有在 Worker 需要显式接收该目录时才写 `{project_dir}`�
 
 ## 容器部署契约
 
-Engine 侧的镜像契约（`dev`，核对日期 2026-12-11）：
+Docker 模式消费的是**已发布的参与者镜像** `ghcr.io/proofmesh-org/proofmesh-verifier`
+（核对日期 2026-12-11，GHCR 实测 + Engine 仓）：
 
 | 事实 | 证据 |
 |---|---|
-| 最终阶段 `verifier` 就是 `basic`，**没有** `ENTRYPOINT`/`CMD` | `deploy/Dockerfile.verifier:55`（最后一条指令是 `FROM basic AS verifier`） |
-| 镜像**不烘** `worker.pyz`；`COPY --chown=1000:1000 . .` 复制的是外部 Lake 项目 | `deploy/Dockerfile.verifier:34` |
-| 镜像内用户 `verifier`（uid 1000）、`WORKDIR /project`、Lean 在 `PATH`、`PROOFMESH_LEAN_PROJECT=/project` | `deploy/Dockerfile.verifier:28-35` |
-| 镜像里**没有** Python 解释器（只装 `ca-certificates curl git zstd build-essential`） | `deploy/Dockerfile.verifier:16` |
-| 镜像 tag 形态 `ghcr.io/<owner>/<image_name>:lean4-<toolchain>-basic-<build_key>`（heavy 另有 `-heavy-<arch>-<key>`，合并后再发布） | `.github/workflows/images.yml:212`、`:314`；`image_name` 默认 `proofmesh-verifier`（`:56-59`） |
-| `runtime.images` 是 `{l1, l2, modules}` 的 digest 引用，档位另由 `runtime.tier` 表达 | `scripts/image_manifest.py:145-151`；引用格式 `name@sha256:<64hex>`（`:10`） |
+| 镜像仓库固定为 `ghcr.io/proofmesh-org/proofmesh-verifier`，**没有 `latest`** | `.github/workflows/participant-image.yml:10`（PR #474） |
+| tag：版本化 `verifier-image-v1-*`（由 tag 触发构建）与稳定别名 `participant-v1`，两者指向同一 index digest；平台 `linux/amd64` + `linux/arm64` | 同上 `:4`、`:101`（`imagetools create -t "$IMAGE:$GITHUB_REF_NAME" -t "$IMAGE:participant-v1"`）、`:112`（匿名校验两架构） |
+| Worker **烘进镜像**，不需要挂载 | `deploy/Dockerfile.verifier:34`（`COPY --from=worker_bundle worker.pyz /opt/proofmesh/worker.pyz`）、`:35`（`chmod 0444`） |
+| 镜像自带入口，Client 只给参数 | `deploy/Dockerfile.verifier:36`（`ENTRYPOINT ["python3", "-I", "/opt/proofmesh/worker.pyz"]`），`Cmd` 为空 |
+| 镜像装了 `python3`（`dev` 上的 Dockerfile 还没装） | `deploy/Dockerfile.verifier:16` |
+| 运行身份 `USER verifier`（uid 1000）、`WORKDIR /project`、Lean 在 `PATH`、`PROOFMESH_LEAN_PROJECT=/project` | `deploy/Dockerfile.verifier:28-37` |
+| label `org.proofmesh.verifier.profile=basic`，说明该 tag 是 basic 档 | `deploy/Dockerfile.verifier:15` |
+| 该 tag 由 `participant-image.yml` 构建 `target: participant` 产出（PR #474，尚未合入 `dev`） | `.github/workflows/participant-image.yml:68`、`:54` |
+| `runtime.images` 是 `{l1, l2, modules}` 的 digest 引用，档位另由 `runtime.tier` 表达；参与者 tag 不在这里 | `scripts/image_manifest.py:145-151`；引用格式 `name@sha256:<64hex>`（`:10`） |
 | manifest 的 `argv` 由 `runtime_argv()` 生成，只注入 `--tier`，镜像 digest 不进 argv | `scripts/build_worker.py:28-30`、`:120-140` |
 | Client 的职责是“读清单，用其中的 `argv` 启动 Worker” | `docs/IMAGE_RELEASE.md:143-146` |
 | Worker 在容器里必须带 `--sandbox-external`，否则拒绝启动 | `proofmesh/worker.py:162`（`require_l1_sandbox=not sandbox_external`）、`proofmesh/verifier.py:837-838` |
 
+> 旧 `dev` 分支的 `deploy/Dockerfile.verifier` 既没有 `python3` 也没有 `ENTRYPOINT`，
+> 也没有烘 `worker.pyz`。参与者镜像的这部分由 PR #474 补齐；安装器的 Docker 模式按
+> **已发布镜像**实现，不按 `dev` 的旧形态实现。
+
 由此 Client 的 Docker 模式这样部署（实现见
 `proofmesh_client/verifier_container.py`）：
 
-1. **镜像引用**：`--verifier-image <ref>` 优先；否则取 `runtime.images` 里与档位对应的
-   key（`basic` → `l1`，`heavy` → `l2`）；两者都没有就报错退出，**不猜 tag**。
-2. **受管目录**：`<XDG_CONFIG_HOME>/proofmesh/verifier/<name>/`（0700），里面放
-   `compose.yml`、`token`、`worker.pyz`（均 0600）。
-3. **挂载 + 显式启动命令**：镜像没有入口，所以 `worker.pyz` 以只读 bind mount 进
-   `/opt/proofmesh/worker.pyz`，`entrypoint: ["python3"]`，`command` 来自清单 `argv`
-   占位符替换（`--url`、`--token-file /run/secrets/proofmesh_token`、`--tier`），并补
-   `--sandbox-external`。
-4. **凭据**：token 走 Compose `secrets`（只读、不进 `environment`，因此不会出现在
-   `docker compose config` 与容器环境里）。
+1. **镜像引用**：`--verifier-image` 优先；可以直接给短 tag（`participant-v1`、
+   `verifier-image-v1-<版本>`，会展开成上面的仓库），也可以给完整引用或 digest。
+   否则取 `runtime.images` 里与档位对应的 key（`basic` → `l1`，`heavy` → `l2`）；
+   两者都没有就报错退出，**不猜 tag**，错误里直接给出 `participant-v1` 与
+   `verifier-image-v1-<版本>` 两个可用形态。
+2. **受管目录**：`<XDG_CONFIG_HOME>/proofmesh/verifier/<name>/`（0700），里面只放
+   `compose.yml` 与 `token`（均 0600）。
+3. **不挂载 worker.pyz**：镜像已有入口，compose 只写 `command`，内容从清单 `argv`
+   去掉启动器 token 后得到，且一定包含 `--url`、`--token-file /run/proofmesh/token`、
+   `--tier`，并补 `--sandbox-external`。
+4. **凭据**：token 以只读 bind mount 挂到 `/run/proofmesh/token`，**不进
+   `environment`**，因此不会出现在 `docker compose config` 与容器环境里。
 5. **拉起与验证**：`docker compose -f <path> up -d --pull always`，然后轮询
    `docker compose ps --format json` 直到 `running`，超时 120s；失败时 `down` 清掉本次
    创建的容器。容器日志不原样输出（可能含凭据），只给 `docker compose logs` 指引。
 
-> **镜像侧缺口（需 Engine 跟进）**：`Dockerfile.verifier` 目前只装 Lean 工具链，
-> 没有 Python 解释器，而 `worker.pyz` 是 Python zipapp。挂载 Worker 后
-> `python3 -I /opt/proofmesh/worker.pyz` 会在这种镜像里以 127 退出。可行的镜像修法是在
-> `basic` 阶段加 `python3`（和可选的入口），或由运维用 `--verifier-image` 指定自带
-> Python 的镜像。Client 的部署验证会把这个失败如实报出来（容器没有保持运行）。
+> 容器以镜像用户 `verifier`（uid 1000）运行，而受管 token 是 0600。安装器用户 uid 与
+> 1000 不一致时容器读不到 token；部署验证会失败并在错误里点名这条原因。
+
 
 兼容形态示例：
 

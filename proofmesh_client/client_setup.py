@@ -956,13 +956,16 @@ def release_source(value):
 
 
 def prepare_verifier(*, automatic, grants, mode_preference, lean_dir, release, name,
-                     role, token_file):
+                     role, token_file, image=None):
     if role not in grants:
         raise ValueError(f"当前成员没有 {role} 权限；可用：{', '.join(grants) or '无'}")
     environment = probe_verifier_environment()
     deployment = choose_verifier_mode(environment, automatic=automatic, preference=mode_preference)
     if deployment is None:
         return None
+    if image is not None and deployment != "docker":
+        raise ValueError("--verifier-image 只用于 Docker 部署；本次选择了直接部署，"
+                         "请去掉该选项，或加 --verifier-mode docker")
     project = None
     if deployment == "direct":
         if lean_dir is not None:
@@ -997,7 +1000,7 @@ def prepare_verifier(*, automatic, grants, mode_preference, lean_dir, release, n
     if project is not None:
         print("Lean 项目目录：" + _display_path(project))
     return {"mode": deployment, "lean_dir": project, "release": release, "name": name,
-            "role": role, "token_file": token_file}
+            "role": role, "token_file": token_file, "image": image}
 
 
 def _registered_worker_unit(name):
@@ -1019,7 +1022,7 @@ def _registered_worker_unit(name):
 
 
 def install_worker_release(host, setup, account, *, release, name, role, token_file,
-                           project_dir=None):
+                           project_dir=None, deployment="direct", image=None):
     from .worker import install as install_worker, release_manifest
     source = release_source(release)
     temporary = None
@@ -1035,13 +1038,22 @@ def install_worker_release(host, setup, account, *, release, name, role, token_f
             os.chmod(path, 0o600)
             token_file = Path(path)
             temporary = token_file
+        if deployment == "docker":
+            # Docker mode owns a Compose project, not a host process: the Worker
+            # runs in the verifier image with the artifact mounted read-only.
+            from . import verifier_container
+            entry = verifier_container.install(release=source, host=host, name=str(name),
+                                               role=role, token_file=token_file, image=image)
+            return {"version": entry["version"], "service": entry["service"],
+                    "mode": "docker", "project": entry["project"]}
         # Build the report from taint-free sources only. The dict returned by
         # worker.install() carries token_file, so printing any of its fields would
         # leak a value derived from the Worker device token (clear-text logging).
         version = release_manifest(source)["worker_version"]
         install_worker(release=source, host=host, name=str(name), role=role,
                        token_file=token_file, project_dir=project_dir)
-        return {"version": version, "service": _registered_worker_unit(str(name))}
+        return {"version": version, "service": _registered_worker_unit(str(name)),
+                "mode": "direct"}
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -1062,7 +1074,7 @@ def background_supported(platform=None):
 def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, role=None,
             with_verifier=False, worker_release=None, worker_name=None,
             worker_role="draft_verifier", worker_token_file=None, model=None, slots=1,
-            verifier_mode=None, lean_dir=None):
+            verifier_mode=None, lean_dir=None, verifier_image=None):
     validate_host_url(host, secure_for="客户端登录")
     parts = urlsplit(host)
     if parts.query or parts.fragment or parts.path not in ("", "/"):
@@ -1076,9 +1088,9 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
     if not with_verifier and role != "verifier" and any(
             (worker_release, worker_name, worker_token_file)):
         raise ValueError("Verifier Worker 选项需要同时加 --with-verifier")
-    if (verifier_mode or lean_dir) and role not in (None, "verifier"):
-        raise ValueError("--verifier-mode 和 --lean-dir 只决定 Verifier 的部署方式；"
-                         "请配合 --role verifier 使用，或在交互向导中选择 Verifier")
+    if (verifier_mode or lean_dir or verifier_image) and role not in (None, "verifier"):
+        raise ValueError("--verifier-mode、--lean-dir 和 --verifier-image 只决定 Verifier "
+                         "的部署方式；请配合 --role verifier 使用，或在交互向导中选择 Verifier")
     print("团队 Host", host)
     if not background_supported():
         print("提示：当前平台仅支持交互式 MCP（Planner / 交互式 Prover）；后台 Prover 需要 Linux 或 Windows。")
@@ -1134,10 +1146,10 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
 
     verifier_selected = "verifier" in roles
     client_roles = [item for item in roles if item in CLIENT_ROLES]
-    if not verifier_selected and (verifier_mode or lean_dir):
-        raise ValueError("--verifier-mode 和 --lean-dir 只在安装 Verifier 时生效；"
-                         "本次没有选择 Verifier，请改用 --role verifier、在向导中选择 "
-                         "Verifier，或去掉这两个选项")
+    if not verifier_selected and (verifier_mode or lean_dir or verifier_image):
+        raise ValueError("--verifier-mode、--lean-dir 和 --verifier-image 只在安装 Verifier "
+                         "时生效；本次没有选择 Verifier，请改用 --role verifier、在向导中选择 "
+                         "Verifier，或去掉这几个选项")
     print("[3/4] 角色与本地探测", flush=True)
 
     # Agent probing happens only after a Prover/Planner role was selected.
@@ -1175,7 +1187,8 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
         verifier = prepare_verifier(automatic=automatic, grants=verifier_grants,
                                     mode_preference=verifier_mode, lean_dir=lean_dir,
                                     release=worker_release, name=worker_name,
-                                    role=worker_role, token_file=worker_token_file)
+                                    role=worker_role, token_file=worker_token_file,
+                                    image=verifier_image)
         if verifier is None:
             # Skipping the Verifier must never fall through to the legacy
             # --with-verifier path with the same unset worker options.
@@ -1243,9 +1256,15 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
         entry = install_worker_release(host, setup, account, release=verifier["release"],
                                        name=verifier["name"], role=verifier["role"],
                                        token_file=verifier["token_file"],
-                                       project_dir=verifier["lean_dir"])
-        print(f"已安装 Verifier Worker {entry['version']} · "
-              f"{entry['service'] or '手动启动'}（{verifier['mode']} 模式）", flush=True)
+                                       project_dir=verifier["lean_dir"],
+                                       deployment=verifier["mode"],
+                                       image=verifier.get("image"))
+        if entry.get("mode") == "docker":
+            print(f"已部署 Verifier Worker {entry['version']} · "
+                  f"Compose 项目 {entry['project']}（Docker 模式）", flush=True)
+        else:
+            print(f"已安装 Verifier Worker {entry['version']} · "
+                  f"{entry['service'] or '手动启动'}（直接部署）", flush=True)
     elif with_verifier and not verifier_selected:
         entry = install_worker_release(host, setup, account, release=worker_release,
                                        name=worker_name, role=worker_role,
@@ -1357,20 +1376,24 @@ def main(argv=None):
                         help="force the Verifier deployment probe result")
     parser.add_argument("--lean-dir", type=Path,
                         help="Lean project directory for --verifier-mode direct")
+    parser.add_argument("--verifier-image",
+                        help="Verifier image reference for --verifier-mode docker "
+                             "(defaults to the release's runtime.images entry for the tier)")
     args = parser.parse_args(argv)
     if args.action != "install" and (args.clients != "auto" or args.yes or args.dry_run or args.uninstall
                                      or args.role or args.with_verifier or args.worker_release
                                      or args.worker_name or args.worker_token_file or args.model
-                                     or args.slots != 1 or args.verifier_mode or args.lean_dir):
+                                     or args.slots != 1 or args.verifier_mode or args.lean_dir
+                                     or args.verifier_image):
         parser.error("installer options require the install action")
     if args.uninstall and (args.clients != "auto" or args.role or args.with_verifier
                            or args.worker_release or args.worker_name
                            or args.worker_role != "draft_verifier"
                            or args.worker_token_file or args.model or args.slots != 1
-                           or args.verifier_mode or args.lean_dir):
+                           or args.verifier_mode or args.lean_dir or args.verifier_image):
         parser.error("--uninstall rolls back this Host independently of the installer options "
                      "(--clients, --role, --with-verifier, --worker-*, --verifier-mode, "
-                     "--lean-dir, --model, --slots)")
+                     "--lean-dir, --verifier-image, --model, --slots)")
     if not 1 <= args.slots <= 32:
         parser.error("--slots must be between 1 and 32")
     try:
@@ -1382,7 +1405,7 @@ def main(argv=None):
                              worker_name=args.worker_name, worker_role=args.worker_role,
                              worker_token_file=args.worker_token_file, model=args.model,
                              slots=args.slots, verifier_mode=args.verifier_mode,
-                             lean_dir=args.lean_dir)
+                             lean_dir=args.lean_dir, verifier_image=args.verifier_image)
         else:
             result = run(Path(args.target), args.action)
         return 0 if result is None else result

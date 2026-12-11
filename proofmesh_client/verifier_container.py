@@ -4,14 +4,25 @@ Docker mode never installs a host process: the installer writes a managed
 Compose project under the user's configuration root, starts it and verifies that
 the container keeps running.
 
-Image contract, read from the Engine checkout (``origin/dev``):
+Image contract, read from the published participant image and from the Engine
+checkout (``origin/dev`` plus the unmerged ``origin/pull/474/head``):
 
-* ``deploy/Dockerfile.verifier`` ends at ``FROM basic AS verifier`` with **no**
-  ``ENTRYPOINT``/``CMD`` and **no** ``COPY`` of ``worker.pyz``. The image carries
-  Lean (``ENV PATH=/opt/lean/bin:$PATH``), the pinned Lake project at
-  ``WORKDIR /project`` and ``PROOFMESH_LEAN_PROJECT=/project``, and it runs as
-  ``USER verifier`` (uid 1000). It does not carry the Worker, so the installer
-  mounts ``worker.pyz`` and states the start command itself.
+* The published image is ``ghcr.io/proofmesh-org/proofmesh-verifier``
+  (``.github/workflows/participant-image.yml:10``). It is pushed under the
+  version tag ``verifier-image-v1-*`` and the stable alias ``participant-v1``
+  (``:4``, ``:101``), for linux/amd64 and linux/arm64. There is no ``latest``.
+* The image **does** carry the Worker: ``COPY --from=worker_bundle worker.pyz
+  /opt/proofmesh/worker.pyz`` (``deploy/Dockerfile.verifier:34``, readable
+  ``0444`` at ``:35``) with ``ENTRYPOINT ["python3", "-I",
+  "/opt/proofmesh/worker.pyz"]`` (``:36``) and ``python3`` installed at ``:16``.
+  The installer therefore never mounts ``worker.pyz``: it only appends Worker
+  arguments as the Compose ``command``.
+* The image runs as ``USER verifier`` (uid 1000) in ``WORKDIR /project`` with
+  Lean on ``PATH`` and ``PROOFMESH_LEAN_PROJECT=/project`` (``:28-37``), and it
+  is labelled ``org.proofmesh.verifier.profile=basic`` (``:15``).
+* ``deploy/Dockerfile.verifier`` on ``dev`` still lacks both the interpreter and
+  the entrypoint; only the participant image (PR #474) has them, so an installer
+  pointed at a raw ``dev`` image cannot start a Worker.
 * ``docs/IMAGE_RELEASE.md`` hands the Worker to the Client: the Client starts it
   from the bundle ``argv`` (``{python} -I {artifact} --url {host}
   --token-file {token_file}``) and ``--tier`` picks the image profile, while the
@@ -23,38 +34,54 @@ Image contract, read from the Engine checkout (``origin/dev``):
   --sandbox-external").
 
 Everything the project needs lives in one private managed directory (0700, files
-0600): ``compose.yml``, ``token`` and ``worker.pyz``. The token is handed to the
-container as a Compose secret, never through ``environment``: it would otherwise
-show up in ``docker compose config`` and in the container process environment.
+0600): ``compose.yml`` and ``token``. The token is bind mounted read-only, never
+passed through ``environment``: it would otherwise show up in
+``docker compose config`` and in the container process environment.
 """
 
 import json
 import os
+from datetime import datetime, timezone
 import re
+import shutil
+import subprocess
+import time
 
+from . import components
 from .paths import verifier_root
 from .util import atomic_write, write_private
+from .validation import validate_host_url
 
 PROJECT_PREFIX = "proofmesh-verifier-"
+# The published participant image. A bare tag on --verifier-image is expanded to
+# this repository; a full reference or digest is used as given.
+DEFAULT_REPOSITORY = "ghcr.io/proofmesh-org/proofmesh-verifier"
+STABLE_TAG = "participant-v1"
+VERSION_TAG_PREFIX = "verifier-image-v1-"
 TIERS = ("basic", "heavy")
 # runtime.images keys from the Engine hand-off (scripts/image_manifest.py). The
 # basic profile is the L1 image; heavy is the L2/prewarmed image built on it.
 TIER_IMAGE_KEYS = {"basic": "l1", "heavy": "l2"}
 DEFAULT_TIER = "basic"
-# Paths inside the container. The image has no Worker, so the artifact is bind
-# mounted read-only; the token arrives as a read-only Compose secret.
-ARTIFACT_TARGET = "/opt/proofmesh/worker.pyz"
-PROJECT_TARGET = "/project"
-TOKEN_SECRET = "proofmesh_token"
-TOKEN_TARGET = "/run/secrets/" + TOKEN_SECRET
-# The manifest argv starts with ``{python}``: inside the image that is the
-# container interpreter, which is also the one thing the verifier image does not
-# ship today (see docs/WORKER_IMAGES.md).
+# The image's ENTRYPOINT already runs `python3 -I /opt/proofmesh/worker.pyz`, so
+# the manifest argv only contributes Worker flags; the artifact is not mounted.
 INTERPRETER = "python3"
-ARTIFACT_NAME = "worker.pyz"
 TOKEN_NAME = "token"
 COMPOSE_NAME = "compose.yml"
+# Inside the container. The token is a read-only file mount.
+TOKEN_TARGET = "/run/proofmesh/token"
+PROJECT_TARGET = "/project"
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
+TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
+# How long the container has to reach a running state, and the pause between
+# `docker compose ps` probes. A Lean image that has to pull first can be slow.
+POLL_TIMEOUT = 120.0
+POLL_INTERVAL = 2.0
+COMMAND_TIMEOUT = 300
+
+
+class ComposeError(ValueError):
+    """A Compose deployment step failed; the message names the next step."""
 
 
 def _check_name(name):
@@ -64,13 +91,22 @@ def _check_name(name):
     return name
 
 
-def _checked_reference(value, label):
-    """Reject an image reference that would break or inject into the project."""
+def _reject(value, label):
     text = str(value).strip()
     if not text or text.startswith("-") or any(
             ch.isspace() or ord(ch) < 0x20 for ch in text):
         raise ValueError(f"{label} 不是有效的镜像引用；请给出 name:tag 或 name@sha256:<digest>")
     return text
+
+
+def repository_image(value):
+    """Expand a bare tag to the published repository; keep full refs as given."""
+    text = _reject(value, "--verifier-image")
+    if "/" in text or ":" in text or "@" in text:
+        return text
+    if not TAG.fullmatch(text):
+        raise ValueError("--verifier-image 的 tag 只能用字母、数字、'_'、'.' 和 '-'")
+    return DEFAULT_REPOSITORY + ":" + text
 
 
 def project_name(name):
@@ -103,7 +139,7 @@ def image_reference(manifest, tier, explicit=None):
     selected tier, or the operator has to pass one explicitly.
     """
     if explicit is not None:
-        return _checked_reference(explicit, "--verifier-image")
+        return repository_image(explicit)
     runtime = manifest.get("runtime")
     images = runtime.get("images") if isinstance(runtime, dict) else None
     key = TIER_IMAGE_KEYS.get(tier)
@@ -111,22 +147,34 @@ def image_reference(manifest, tier, explicit=None):
     if not isinstance(value, str) or not value.strip():
         raise ValueError(
             f"worker-bundle.json 的 runtime.images 没有声明 {key or tier} 镜像，"
-            "无法为 Docker 部署解析镜像引用；请用 --verifier-image <ref> 指定，"
-            "或改用 --verifier-mode direct（本机进程部署）")
-    return _checked_reference(value, "runtime.images." + key)
+            "无法为 Docker 部署解析镜像引用；请用 --verifier-image 指定"
+            f"（例如 --verifier-image {STABLE_TAG} 或 {VERSION_TAG_PREFIX}<版本>，"
+            f"仓库是 {DEFAULT_REPOSITORY}），或改用 --verifier-mode direct（本机进程部署）")
+    return _reject(value, "runtime.images." + key)
 
 
 def container_argv(manifest, host, tier):
-    """The Worker command inside the container, from the bundle argv template."""
+    """The Worker arguments appended to the image ENTRYPOINT.
+
+    The image already runs ``python3 -I /opt/proofmesh/worker.pyz`` as its
+    entrypoint, so the template's launcher tokens are dropped instead of being
+    rendered: only flags and their values reach the Compose ``command``.
+    """
     template = manifest.get("argv")
     if not isinstance(template, list) or not template:
         raise ValueError("worker bundle manifest has an invalid argv")
-    values = {"python": INTERPRETER, "artifact": ARTIFACT_TARGET, "host": host,
-              "token_file": TOKEN_TARGET, "project_dir": PROJECT_TARGET}
+    args = [str(item) for item in template]
+    while args and args[0] in ("{python}", INTERPRETER, "python", "-I", "{artifact}"):
+        args.pop(0)
+    values = {"host": host, "token_file": TOKEN_TARGET, "project_dir": PROJECT_TARGET}
     try:
-        argv = [str(item).format(**values) for item in template]
+        argv = [item.format(**values) for item in args]
     except (KeyError, ValueError) as exc:
         raise ValueError("worker bundle argv uses an unknown placeholder") from exc
+    if "--url" not in argv:
+        argv = ["--url", host, *argv]
+    if "--token-file" not in argv:
+        argv += ["--token-file", TOKEN_TARGET]
     if "--tier" not in argv:
         argv += ["--tier", tier]
     if "--sandbox-external" not in argv:
@@ -141,14 +189,14 @@ def _scalar(value):
     return json.dumps(str(value), ensure_ascii=False)
 
 
-def compose_text(*, project, image, argv, artifact, token_file=TOKEN_NAME):
+def compose_text(*, project, image, argv, token_file=TOKEN_NAME):
     """Render compose.yml for one Worker container.
 
-    The bind mount uses the long syntax so a Windows or spaced path cannot break
-    the colon-separated short form; the secret mount keeps the token out of
-    ``environment``.
+    The image supplies the entrypoint, so only the Worker arguments are written
+    as ``command``. The mount uses the long syntax so a Windows or spaced path
+    cannot break the colon-separated short form, and the token is a read-only
+    file mount rather than an environment value.
     """
-    entrypoint, command = argv[:1], argv[1:]
     lines = [
         "# Managed by the ProofMesh client installer (Verifier Docker mode).",
         "# Regenerate with `proofmesh-client worker update`; do not edit by hand.",
@@ -156,21 +204,14 @@ def compose_text(*, project, image, argv, artifact, token_file=TOKEN_NAME):
         "services:",
         "  worker:",
         "    image: " + _scalar(image),
-        "    # The verifier image ships no ENTRYPOINT, so the installer states it.",
-        "    entrypoint: " + json.dumps(entrypoint, ensure_ascii=False),
-        "    command: " + json.dumps(command, ensure_ascii=False),
+        "    # The image entrypoint already starts the Worker; these are its flags.",
+        "    command: " + json.dumps(argv, ensure_ascii=False),
         "    restart: unless-stopped",
         "    volumes:",
         "      - type: bind",
-        "        source: " + _scalar(artifact),
-        "        target: " + _scalar(ARTIFACT_TARGET),
+        "        source: " + _scalar(token_file),
+        "        target: " + _scalar(TOKEN_TARGET),
         "        read_only: true",
-        "    # Read-only credential channel: never `environment`.",
-        "    secrets:",
-        "      - " + TOKEN_SECRET,
-        "secrets:",
-        "  " + TOKEN_SECRET + ":",
-        "    file: " + _scalar(token_file),
     ]
     return "\n".join(lines) + "\n"
 
@@ -184,26 +225,197 @@ def _private_directory(path):
     return path
 
 
-def write_project(*, name, host, manifest, artifact, token, image=None):
+def write_project(*, name, host, manifest, token, image=None):
     """Write the managed project files and describe what was written.
 
-    ``artifact`` and ``token`` are already validated by the caller (artifact
-    checksum, private token file); this publishes them with private permissions
-    next to the generated ``compose.yml``.
+    ``token`` is already validated by the caller (private device token file);
+    this publishes it with private permissions next to the generated
+    ``compose.yml``.
     """
     tier = tier_of(manifest)
     argv = container_argv(manifest, host, tier)
     reference = image_reference(manifest, tier, explicit=image)
     project = project_name(name)
     target = _private_directory(directory(name))
-    artifact_path = target / ARTIFACT_NAME
-    write_private(artifact_path, artifact)
-    write_private(target / TOKEN_NAME, str(token).encode("utf-8"))
+    token_path = target / TOKEN_NAME
+    write_private(token_path, str(token).encode("utf-8"))
     compose_file = target / COMPOSE_NAME
     atomic_write(compose_file, compose_text(project=project, image=reference, argv=argv,
-                                            artifact=str(artifact_path)))
+                                            token_file=str(token_path)))
     if os.name != "nt":
         os.chmod(compose_file, 0o600)
     return {"directory": str(target), "compose": str(compose_file),
-            "artifact": str(artifact_path), "project": project, "image": reference,
+            "token": str(token_path), "project": project, "image": reference,
             "tier": tier, "argv": argv}
+
+
+def _entry(*, name, role, host, manifest, written):
+    """The ledger record for a Compose-deployed Worker.
+
+    ``service`` stays empty on purpose: Docker mode registers no host unit, and
+    ``client_setup._registered_worker_unit()`` must keep meaning "unit file".
+    """
+    return {
+        "name": name,
+        "role": role,
+        "host": host,
+        "version": manifest["worker_version"],
+        "mode": "docker",
+        "image": written["image"],
+        "tier": written["tier"],
+        "argv": written["argv"],
+        "project": written["project"],
+        "compose_dir": written["directory"],
+        "compose_file": written["compose"],
+        "token_file": written["token"],
+        "service": "",
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _docker():
+    binary = shutil.which("docker")
+    if not binary:
+        raise ComposeError("Docker 部署需要 docker 命令；请先安装 Docker Compose，"
+                           "或改用 --verifier-mode direct（本机进程部署）")
+    return binary
+
+
+def _compose(args, *, compose_file, project, timeout=COMMAND_TIMEOUT):
+    """Run one `docker compose` subcommand and return the completed process."""
+    command = [_docker(), "compose", "-f", str(compose_file), "-p", project, *args]
+    try:
+        return subprocess.run(command, capture_output=True, text=True,
+                              timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        # Never echo the captured output: it can carry registry or token material.
+        raise ComposeError(f"无法执行 docker compose {args[0]}（{type(exc).__name__}）；"
+                           "请确认 Docker 守护进程正在运行") from exc
+
+
+def _containers(*, compose_file, project):
+    result = _compose(["ps", "--format", "json"], compose_file=compose_file, project=project)
+    if result.returncode != 0:
+        raise ComposeError("docker compose ps 执行失败；请确认 Docker Compose 可用")
+    return _parse_ps(result.stdout)
+
+
+def _parse_ps(text):
+    """Parse `docker compose ps --format json` in both output shapes.
+
+    Compose v2.21+ prints a JSON array; older 2.x printed one JSON object per
+    line. Anything else is a broken probe, not an empty project.
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+    try:
+        value = json.loads(text)
+    except ValueError:
+        rows = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except ValueError as exc:
+                raise ComposeError("docker compose ps 输出了无法解析的 JSON") from exc
+        return [row for row in rows if isinstance(row, dict)]
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        return [row for row in value if isinstance(row, dict)]
+    raise ComposeError("docker compose ps 输出了无法解析的 JSON")
+
+
+def _container_state(rows):
+    """Report (running, broken, label) for the project's containers.
+
+    ``label`` is built from the state/health fields only: it never carries
+    container output, so it is safe to put in an error message.
+    """
+    if not rows:
+        return False, False, "尚未创建"
+    labels = []
+    running = True
+    broken = False
+    for row in rows:
+        state = str(row.get("State") or row.get("state") or "unknown").lower()
+        health = str(row.get("Health") or row.get("health") or "").lower()
+        labels.append(state + ("/" + health if health else ""))
+        # ``unless-stopped`` brings a crashed container back; only a container
+        # that is up counts as deployed. An unhealthy one is already broken.
+        if state != "running":
+            running = False
+        if state == "running" and health == "unhealthy":
+            broken = True
+            running = False
+    return running, broken, ",".join(labels)
+
+
+def _failure_message(project, compose_file, label):
+    return (
+        f"Docker 部署失败：Compose 项目 {project} 的容器没有进入运行状态"
+        f"（最后状态：{label}）。已停止并清理本次创建的容器。\n"
+        f"排查：docker compose -f {compose_file} -p {project} logs --tail 50\n"
+        "Worker 由镜像自带入口启动（ENTRYPOINT python3 -I /opt/proofmesh/worker.pyz），"
+        f"如果日志显示找不到该入口或 python3，说明所用镜像不是已发布的参与者镜像；"
+        f"请用 --verifier-image {STABLE_TAG} 或 {VERSION_TAG_PREFIX}<版本>。\n"
+        "如果日志显示 token 无权限：受管 token 是 0600，容器以镜像用户运行"
+        "（镜像 USER verifier 是 uid 1000），请让运行安装器的用户 uid 与镜像用户一致。")
+
+
+def _wait_running(*, compose_file, project):
+    """Poll until every container of the project is running, or give up."""
+    deadline = time.monotonic() + POLL_TIMEOUT
+    label = "尚未创建"
+    while True:
+        rows = _containers(compose_file=compose_file, project=project)
+        running, broken, label = _container_state(rows)
+        if running:
+            return label
+        if broken or time.monotonic() >= deadline:
+            raise ComposeError(_failure_message(project, compose_file, label))
+        time.sleep(POLL_INTERVAL)
+
+
+def _down(compose_file, project):
+    """Best-effort `compose down`; the original failure is what the user needs."""
+    try:
+        _compose(["down"], compose_file=compose_file, project=project)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
+def _start(entry):
+    """`up -d --pull always`, then verify the container keeps running."""
+    compose_file = entry["compose_file"]
+    project = entry["project"]
+    print(f"启动 Verifier 容器（Compose 项目 {project}）…", flush=True)
+    try:
+        result = _compose(["up", "-d", "--pull", "always"],
+                          compose_file=compose_file, project=project)
+        if result.returncode != 0:
+            raise ComposeError(_failure_message(project, compose_file, "up 返回非零"))
+        _wait_running(compose_file=compose_file, project=project)
+    except BaseException:
+        # A half-started project would keep a failing container (and its
+        # restart policy) around; remove exactly what this run created.
+        _down(compose_file, project)
+        raise
+
+
+def install(*, release, host, name, role, token_file, image=None):
+    """Deploy one Verifier Worker as a Compose project and record it."""
+    from .worker import read_token_file, release_manifest
+
+    validate_host_url(host, secure_for="verifier enrollment")
+    _check_name(name)
+    manifest = release_manifest(release)
+    written = write_project(name=name, host=host, manifest=manifest,
+                            token=read_token_file(token_file), image=image)
+    entry = _entry(name=name, role=role, host=host, manifest=manifest, written=written)
+    _start(entry)
+    components.upsert_worker(entry)
+    return entry

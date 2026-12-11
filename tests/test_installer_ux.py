@@ -101,11 +101,13 @@ def test_verifier_role_makes_zero_agent_calls(sandbox, fake_host, monkeypatch):
                  "merge_registration", "rollback"):
         monkeypatch.setattr(client_setup.agent_config, name, forbidden)
     monkeypatch.setattr(client_setup, "probe_verifier_environment",
-                        lambda: _environment(docker=True))
+                        lambda: _environment(lean=True))
     _patch_install_writes(monkeypatch)
     fake_host.roles = ["draft_verifier"]
     with fake_host as host:
         status = client_setup.main(["install", host.origin, "--yes", "--role", "verifier",
+                                    "--verifier-mode", "direct",
+                                    "--lean-dir", str(_lean_project(sandbox.tmp_path)),
                                     "--worker-release", str(_release(sandbox.tmp_path)),
                                     "--worker-name", "gpu-1"])
     assert status == 0 and calls == []
@@ -226,8 +228,8 @@ _YES_BRANCHES = {
                ["planner", "prover"], False),
     "preview": ([], 2, ["planner", "prover"], False),
     "verifier-error": (["--role", "verifier"], 1, ["draft_verifier"], False),
-    "verifier": (["--role", "verifier", "--worker-release", "{release}"], 0,
-                 ["draft_verifier"], False),
+    "verifier": (["--role", "verifier", "--lean-dir", "{lean}", "--worker-release",
+                  "{release}"], 0, ["draft_verifier"], True),
     "verifier-direct": (["--role", "verifier", "--verifier-mode", "direct", "--lean-dir",
                          "{lean}", "--worker-release", "{release}"], 0, ["draft_verifier"],
                         True),
@@ -302,10 +304,12 @@ def test_uninstall_removes_registration_keeps_token_and_is_idempotent(
         if kind == "worker":
             host.roles = ["draft_verifier"]
             monkeypatch.setattr(client_setup, "probe_verifier_environment",
-                                lambda: _environment(docker=True))
+                                lambda: _environment(lean=True))
             assert client_setup.main(
-                ["install", host.origin, "--yes", "--role", "verifier", "--worker-release",
-                 str(_release(sandbox.tmp_path)), "--worker-name", "gpu-1"]) == 0
+                ["install", host.origin, "--yes", "--role", "verifier", "--verifier-mode",
+                 "direct", "--lean-dir", str(_lean_project(sandbox.tmp_path)),
+                 "--worker-release", str(_release(sandbox.tmp_path)),
+                 "--worker-name", "gpu-1"]) == 0
             unit_path = service.unit_dir() / "proofmesh-worker-gpu-1.service"
             # A unit file exists only where systemctl can run it: Windows
             # registers a scheduled task instead and macOS is POSIX without
@@ -408,7 +412,9 @@ def test_help_and_quit_protocol_on_every_input_point(point, help_text, replies, 
 
 # Blocking: direct mode runs the Worker in the Lean project the user picked
 # (--lean-dir or the interactive prompt); no project means no WorkingDirectory.
-@pytest.mark.parametrize("how", ["flag", "prompt", "none"])
+# Docker mode installs no host unit at all, so it is covered by
+# tests/test_verifier_docker.py instead of this direct-mode case.
+@pytest.mark.parametrize("how", ["flag", "prompt"])
 def test_direct_verifier_unit_runs_in_selected_lean_project(how, sandbox, fake_host, monkeypatch):
     project = _lean_project(sandbox.tmp_path / "not-the-cwd")
     seen = []
@@ -420,29 +426,22 @@ def test_direct_verifier_unit_runs_in_selected_lean_project(how, sandbox, fake_h
     _patch_install_writes(monkeypatch)
     monkeypatch.setattr(worker_component, "register_user_unit", record)
     monkeypatch.setattr(client_setup, "probe_verifier_environment",
-                        lambda: _environment(docker=how == "none", lean=how != "none"))
-    argv = ["--role", "verifier", "--worker-name", "gpu-1", "--verifier-mode",
-            "docker" if how == "none" else "direct",
+                        lambda: _environment(lean=True))
+    argv = ["--role", "verifier", "--worker-name", "gpu-1", "--verifier-mode", "direct",
             "--worker-release", str(_release(sandbox.tmp_path))]
     if how == "flag":
         argv = ["--yes", "--lean-dir", str(project), *argv]
-    elif how == "prompt":
+    else:
         monkeypatch.setattr(client_setup, "_stdin_interactive", lambda: True)
         monkeypatch.setattr(client_setup, "_readline", lambda prompt: (
             str(project) if "Lean 项目目录" in prompt else "y" if "确认" in prompt else ""))
-    else:
-        argv = ["--yes", *argv]
     fake_host.roles = ["draft_verifier"]
     with fake_host as host:
         assert client_setup.main(["install", host.origin, *argv]) == 0
-    if how == "none":
-        assert "WorkingDirectory" not in seen[0][0] and "working_directory" not in seen[0][1]
-        assert components.load()["workers"][0].get("project_dir") is None
-    else:
-        assert seen[0][1]["working_directory"] == str(project)
-        # WorkingDirectory= is a single unquoted path value (systemd.exec(5)).
-        assert "WorkingDirectory=" + str(project) + "\n" in seen[0][0]
-        assert 'WorkingDirectory="' not in seen[0][0]
+    assert seen[0][1]["working_directory"] == str(project)
+    # WorkingDirectory= is a single unquoted path value (systemd.exec(5)).
+    assert "WorkingDirectory=" + str(project) + "\n" in seen[0][0]
+    assert 'WorkingDirectory="' not in seen[0][0]
 
 
 # Blocking: direct mode needs bwrap as well as lake; a lake-only host must not pick it.
@@ -736,10 +735,12 @@ def test_macos_verifier_worker_reports_a_manual_service(macos, sandbox, fake_hos
     """A Worker install without a service unit says "manual", never silently."""
     _patch_install_writes(monkeypatch, fake_services=False)
     monkeypatch.setattr(client_setup, "probe_verifier_environment",
-                        lambda: _environment(docker=True))
+                        lambda: _environment(lean=True))
     fake_host.roles = ["draft_verifier"]
     with fake_host as host:
         status = client_setup.main(["install", host.origin, "--yes", "--role", "verifier",
+                                    "--verifier-mode", "direct", "--lean-dir",
+                                    str(_lean_project(sandbox.tmp_path)),
                                     "--worker-release", str(_release(sandbox.tmp_path)),
                                     "--worker-name", "gpu-1"])
     output = capsys.readouterr().out
