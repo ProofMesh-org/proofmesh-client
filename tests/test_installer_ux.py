@@ -997,11 +997,15 @@ def test_installer_reports_the_restored_unit_as_manual(sandbox, fake_host, monke
     monkeypatch.setattr(client_setup, "install_runtime", lambda directory: None)
     monkeypatch.setattr(client_setup, "protect", lambda value: value)
     monkeypatch.setattr(client_setup, "unprotect", lambda value: value)
+    # Docker 可用会让安装器默认选 Compose 部署；本用例考的是 systemd 单元恢复
+    # 路径，所以显式要求直接部署，并给直接部署一个可用的 Lean 环境。
+    project = _lean_project(sandbox.tmp_path / "lean")
     monkeypatch.setattr(client_setup, "probe_verifier_environment",
-                        lambda: _environment(docker=True))
+                        lambda: _environment(lean=True))
     fake_host.roles = ["draft_verifier"]
     with fake_host as host:
         status = client_setup.main(["install", host.origin, "--yes", "--role", "verifier",
+                                    "--verifier-mode", "direct", "--lean-dir", str(project),
                                     "--worker-release", str(_release(sandbox.tmp_path)),
                                     "--worker-name", "gpu-1"])
     captured = capsys.readouterr()
