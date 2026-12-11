@@ -356,8 +356,24 @@ def test_failed_update_restores_the_old_artifact_token_and_unit(root, tmp_path, 
     old_unit = unit_path.read_bytes()
     before = components.load()["workers"][0]
 
-    # A failed restart already stopped the old unit, so is-active reports failed.
-    fake = FakeSystemctl(fail=("restart",), active="failed")
+    class StoppedByTheFailedRestart(FakeSystemctl):
+        """The old service runs until the failing restart stops it.
+
+        systemd stops before it starts, so the unit the ledger row describes was
+        running when install() snapshotted it (active) and is stopped by the time
+        the rollback looks again. A static ``active="failed"`` would instead
+        describe a service the user had already stopped, which the rollback must
+        leave alone.
+        """
+
+        def __call__(self, argv, **kwargs):
+            # Flip before the call: a failing ``restart`` raises inside
+            # subprocess.run(check=True), so nothing after it would run.
+            if list(argv[2:3]) == ["restart"]:
+                self.active = "failed"
+            return super().__call__(argv, **kwargs)
+
+    fake = StoppedByTheFailedRestart(fail=("restart",), active="active")
     monkeypatch.setattr(service, "has_systemctl", lambda: True)
     monkeypatch.setattr(service.subprocess, "run", fake)
     monkeypatch.setattr(worker, "register_user_unit", service.register_user_unit)
@@ -758,3 +774,113 @@ def test_legacy_container_rows_only_lose_their_ledger_entry(root, tmp_path):
     worker.remove("gpu-1")
     assert components.load()["workers"] == []
     assert (compose_dir / "compose.yml").exists()
+
+
+# Blocking (PR #27 round 6, 2026-12-12): `service_name` used to be computed after
+# the artifact/token writes, so a same-name reinstall that failed earlier (a
+# write error, or a manifest argv with an unknown placeholder) raised
+# UnboundLocalError from the rollback branch and hid the OSError/ValueError that
+# actually failed. It is derived from the arguments before any step that can
+# fail, and the rollback only touches systemd once registration was attempted.
+def _installed_worker_with_unit_file(tmp_path, monkeypatch):
+    """One installed Worker whose unit file is on disk, as the ledger describes."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    token = tmp_path / "token"
+    token.write_text("verifier-token\n")
+    token.chmod(0o600)
+    entry = worker.install(release(tmp_path, "1.0.0", b"worker-v1"), "https://team.example",
+                           "gpu-1", "draft_verifier", token)
+    unit_path = _old_unit_path(entry)
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    unit_path.write_bytes(service.unit_text("ProofMesh Worker gpu-1", entry["argv"]).encode())
+    return entry, unit_path, unit_path.read_bytes(), components.load()["workers"][0]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_reinstall_artifact_write_failure_keeps_the_original_oserror(root, tmp_path, monkeypatch):
+    entry, unit_path, old_unit, before = _installed_worker_with_unit_file(tmp_path, monkeypatch)
+    fake = FakeSystemctl()
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+    monkeypatch.setattr(service.subprocess, "run", fake)
+    monkeypatch.setattr(worker, "register_user_unit", service.register_user_unit)
+
+    real_write = worker._write_private
+    failed = []
+
+    def failing_write(path, data):
+        # Fail the artifact once; the rollback's own write-back must still work,
+        # so the surviving service keeps starting the bytes its row describes.
+        if Path(path).name == "worker.pyz" and not failed:
+            failed.append(path)
+            raise OSError("no space left on device")
+        return real_write(path, data)
+
+    monkeypatch.setattr(worker, "_write_private", failing_write)
+    with pytest.raises(OSError, match="no space left on device"):
+        worker.install(release(tmp_path, "1.1.0", b"worker-v2"), "https://team.example",
+                       "gpu-1", "draft_verifier", tmp_path / "token")
+
+    # No systemd call at all: the failure happened before this run asked the
+    # manager to change anything, so the live service must not be touched.
+    assert fake.argv == []
+    assert unit_path.read_bytes() == old_unit
+    assert Path(entry["artifact"]).read_bytes() == b"worker-v1"
+    assert components.load()["workers"] == [before]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_reinstall_bad_manifest_argv_keeps_the_original_valueerror(root, tmp_path, monkeypatch):
+    entry, unit_path, old_unit, before = _installed_worker_with_unit_file(tmp_path, monkeypatch)
+    fake = FakeSystemctl()
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+    monkeypatch.setattr(service.subprocess, "run", fake)
+    monkeypatch.setattr(worker, "register_user_unit", service.register_user_unit)
+
+    bogus = release(tmp_path, "1.1.0", b"worker-v2",
+                    argv=["{python}", "-I", "{artifact}", "--url", "{host}",
+                          "--token-file", "{token_file}", "{unknown_placeholder}"])
+    with pytest.raises(ValueError, match="unknown placeholder"):
+        worker.install(bogus, "https://team.example", "gpu-1", "draft_verifier",
+                       tmp_path / "token")
+
+    assert fake.argv == []
+    assert unit_path.read_bytes() == old_unit
+    # The new bytes had already landed; the rollback puts the old ones back.
+    assert Path(entry["artifact"]).read_bytes() == b"worker-v1"
+    assert Path(entry["token_file"]).read_text(encoding="utf-8") == "verifier-token"
+    assert components.load()["workers"] == [before]
+
+
+# Blocking (PR #27 round 6, 2026-12-12): the failed-registration rollback
+# restarted whatever systemd reported as inactive, so a service the operator had
+# stopped was started by a failed reinstall. The snapshot decides now: only a
+# service that was running (or whose state systemd could not answer) is
+# restarted, and one that was already stopped is stopped again.
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_failed_registration_leaves_a_stopped_unit_stopped(root, tmp_path, monkeypatch):
+    entry, unit_path, old_unit, before = _installed_worker_with_unit_file(tmp_path, monkeypatch)
+    # is-active says the unit was not running before this run, and the new
+    # definition is rejected at its restart step.
+    fake = FakeSystemctl(fail=("restart",), active="inactive")
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+    monkeypatch.setattr(service.subprocess, "run", fake)
+    monkeypatch.setattr(worker, "register_user_unit", service.register_user_unit)
+    restarts = []
+    monkeypatch.setattr(worker, "restart_user_unit",
+                        lambda name: restarts.append(name) or True)
+
+    with pytest.raises(ValueError):
+        worker.install(release(tmp_path, "1.1.0", b"worker-v2"), "https://team.example",
+                       "gpu-1", "draft_verifier", tmp_path / "token")
+
+    unit = entry["service"] + ".service"
+    verbs = fake.verbs()
+    # Registration's own start attempt is the only restart of this run...
+    assert verbs.count(["restart", unit]) == 1
+    # ...and the rollback stops the unit instead of starting one the user had
+    # already stopped. Nothing starts it afterwards.
+    assert verbs[-1] == ["stop", unit]
+    assert restarts == []
+    assert service.user_unit_status(entry["service"]) == "inactive"
+    assert unit_path.read_bytes() == old_unit
+    assert components.load()["workers"] == [before]

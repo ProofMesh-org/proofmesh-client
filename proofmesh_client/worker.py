@@ -205,6 +205,11 @@ def install(release, host, name, role, token_file, *, python=None, service=True,
         raise ValueError("worker name must start with a letter/digit and use letters, digits, '.', '_' or '-'")
     if not ROLE.fullmatch(role or ""):
         raise ValueError("worker role must be draft_verifier or trusted_verifier")
+    # Derived from the arguments alone, and computed before any step that can
+    # fail: the rollback branch below reads it, so a failed artifact/token write
+    # or an unresolvable manifest argv must surface as the real OSError/ValueError
+    # instead of an UnboundLocalError raised while handling it.
+    service_name = "proofmesh-worker-" + name if service else ""
     # The ledger is keyed by name, so this is the row an install with the same
     # name replaces. It decides whether a failed registration is a first
     # install or a failed update of a service the user already runs, and it
@@ -235,13 +240,17 @@ def install(release, host, name, role, token_file, *, python=None, service=True,
         created = [target for target in (artifact, token_path)
                    if not os.path.lexists(target)]
         registered = False
+        # Set immediately before register_user_unit() and nowhere else: the
+        # rollback may only touch systemd when this run actually asked it to
+        # change something. A failure in any earlier step leaves the live
+        # service exactly as this run found it.
+        registration_attempted = False
         unit_before = None
         try:
             _write_private(artifact, data)
             _write_private(token_path, token.encode("utf-8"))
             os.chmod(token_path, 0o600) if os.name != "nt" else None
             argv = _argv(manifest, python or sys.executable, artifact, host, token_path, project)
-            service_name = "proofmesh-worker-" + name if service else ""
             entry = {
                 "name": name,
                 "role": role,
@@ -271,6 +280,7 @@ def install(release, host, name, role, token_file, *, python=None, service=True,
                     # can put back the unit text (and the running state) the row
                     # names instead of restarting this run's definition.
                     unit_before = snapshot_user_unit(service_name)
+                registration_attempted = True
                 try:
                     registered = register_user_unit(
                         service_name, f"ProofMesh Worker {name}", argv, **extra)
@@ -337,15 +347,28 @@ def install(release, host, name, role, token_file, *, python=None, service=True,
                     # previous row that was already manual), so an enabled
                     # leftover would be invisible to every later remove.
                     _discard_unit(service_name)
-            elif owns_unit and service_name and user_unit_status(service_name) in (
-                    "inactive", "failed"):
+            elif registration_attempted and owns_unit and service_name:
                 # Registration failed and register_user_unit() restored the old
-                # definition. A failed `restart` step has already stopped the old
-                # process (systemd stops before it starts), so start it again on
-                # the restored bytes. The other failing steps never stopped it,
-                # and restarting a healthy service that systemd just refused to
-                # start could stop it for good, which is why it is probed first.
-                restart_user_unit(service_name)
+                # definition and autostart link itself, so only the running state
+                # is left to put back — and only when this run was the one that
+                # asked systemd to change it.
+                if unit_before is None:
+                    # No unit file to compare against: registration created one
+                    # and its own failure path removed it again, so there is
+                    # nothing running to go back to.
+                    pass
+                elif unit_before.get("active") is False:
+                    # systemd said the service was not running before this run.
+                    # A failed restart may already have stopped it; a start would
+                    # be this rollback inventing a service the user had stopped,
+                    # so stop instead (a no-op when it is already down).
+                    stop_user_unit(service_name)
+                elif user_unit_status(service_name) in ("inactive", "failed"):
+                    # It was running (or systemd could not say, and restarting the
+                    # restored definition is the safe side) and a failed restart
+                    # step has already stopped it (systemd stops before it
+                    # starts), so start it again on the restored bytes.
+                    restart_user_unit(service_name)
             raise
     finally:
         staging.cleanup()

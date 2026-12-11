@@ -9,21 +9,25 @@
 ```sh
 # 1) 生成设备令牌（客户端只做这一步）
 proofmesh-client worker enroll \
-  --host "$PROOFMESH_URL" --name verifier-1 \
+  --host "$PROOFMESH_URL" --name proofmesh-verifier \
   --role draft_verifier --token-out token.txt
 
 # 2) 准备 .env（令牌只有这一份，权限 0600）
 cd deploy/verifier
 cp .env.example .env && chmod 600 .env
-$EDITOR .env     # PROOFMESH_TOKEN=<token.txt 的内容>；PROOFMESH_URL=https://your-host
+$EDITOR .env
+#   PROOFMESH_TOKEN=<token.txt 的内容>
+#   PROOFMESH_URL=https://your-host
+#   PROOFMESH_WORKER_ID=proofmesh-verifier   ← 必须与上面 --name 完全一致
 
 # 3) 起容器
 docker compose up -d
 docker compose ps          # STATUS 里出现 (healthy) 即就绪
 ```
 
-`PROOFMESH_WORKER_ID` 必须与 `worker enroll --name` 一致（默认 `proofmesh-verifier`），
-否则 healthcheck 找不到自己的 worker 记录，容器会一直 `unhealthy`。
+`PROOFMESH_WORKER_ID` 必须与 `worker enroll --name` 一致（两边默认都是
+`proofmesh-verifier`），否则 healthcheck 找不到自己的 worker 记录，容器会一直
+`unhealthy`。换名字时两处一起改。
 
 令牌不要写进 `compose.yml`、不要写进 `command`、不要提交进仓库：它只经 `.env`
 进入容器环境（`env_file`），因此也不会出现在 `docker ps` 或渲染后的 `command` 里。

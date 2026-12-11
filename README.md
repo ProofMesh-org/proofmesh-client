@@ -72,10 +72,11 @@ curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh -s -- \
 容器本身是仓库里的静态资产，下载即用：
 
 ```sh
-proofmesh-client worker enroll --host "$PROOFMESH_URL" --name verifier-1 \
+proofmesh-client worker enroll --host "$PROOFMESH_URL" --name proofmesh-verifier \
   --role draft_verifier --token-out token.txt
 cp deploy/verifier/.env.example deploy/verifier/.env && chmod 600 deploy/verifier/.env
-#   把 token.txt 的内容填进 PROOFMESH_TOKEN，填好 PROOFMESH_URL
+#   把 token.txt 的内容填进 PROOFMESH_TOKEN，填好 PROOFMESH_URL，
+#   PROOFMESH_WORKER_ID 保持 proofmesh-verifier（与上面的 --name 一致）
 cd deploy/verifier && docker compose up -d && docker compose ps   # health 即就绪判据
 ```
 

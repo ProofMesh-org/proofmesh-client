@@ -1311,3 +1311,134 @@ def test_worker_remove_after_a_failed_update_stops_the_restored_unit(
         assert not state.unit_file.exists()
         assert components.load()["workers"] == []
         assert not Path(state.row["artifact"]).parent.exists()
+
+
+# Blocking (PR #27 round 6, 2026-12-12): the Windows branch of
+# unregister_service() swallowed a failing Stop-/Unregister-ScheduledTask and
+# returned False, so --uninstall deleted the profile and the ledger row while the
+# planned task kept running outside them. It raises like remove_user_unit() now,
+# and only "the task is not there" stays a quiet False.
+def test_windows_task_unregister_raises_when_powershell_fails(monkeypatch):
+    def refuse(script, *, env=None, stdin=None):
+        raise subprocess.CalledProcessError(1, "powershell.exe")
+
+    monkeypatch.setattr(client_setup, "powershell", refuse)
+    with pytest.raises(subprocess.CalledProcessError):
+        client_setup._unregister_windows_task("ProofMesh-planner")
+
+
+def test_windows_task_unregister_only_reports_absence_as_false(monkeypatch):
+    calls = []
+
+    def fake(script, *, env=None, stdin=None):
+        calls.append((script, env))
+        return "False\n" if len(calls) == 1 else "True\n"
+
+    monkeypatch.setattr(client_setup, "powershell", fake)
+    assert client_setup._unregister_windows_task("ProofMesh-planner") is False
+    assert client_setup._unregister_windows_task("ProofMesh-planner") is True
+    script, env = calls[0]
+    assert env["PM_TASK"] == "ProofMesh-planner"
+    assert "Stop-ScheduledTask" in script and "Unregister-ScheduledTask" in script
+    # The existence probe stays quiet; the two mutating cmdlets must stop on error,
+    # which $ErrorActionPreference alone does not enforce for cmdlet error streams.
+    assert "-ErrorAction SilentlyContinue" in script
+    assert script.count("-ErrorAction Stop") == 2
+
+
+def test_windows_task_failure_aborts_the_uninstall_and_keeps_the_ledger(sandbox, monkeypatch):
+    """A failing planned-task stop aborts --uninstall before any row is deleted.
+
+    This drives the real Windows implementation through the real caller: the
+    swallow-and-return-False version this replaced deleted the profile and the
+    ledger row while the task kept running, so both the raise and the surviving
+    row are pinned here.
+    """
+    def refuse(script, *, env=None, stdin=None):
+        raise subprocess.CalledProcessError(1, "powershell.exe")
+
+    monkeypatch.setattr(client_setup, "powershell", refuse)
+    monkeypatch.setattr(client_setup, "unregister_service",
+                        client_setup._unregister_windows_task)
+    components.upsert_client({"host": "https://team.example", "role": "planner",
+                              "profile": str(sandbox.tmp_path / "profile" / "planner"),
+                              "version": "1.0.0", "service": "ProofMesh-planner"})
+    with pytest.raises(subprocess.CalledProcessError):
+        client_setup.install("https://team.example", uninstall=True)
+    assert [row.get("service") for row in components.load()["clients"]] == ["ProofMesh-planner"]
+
+
+# Blocking (PR #27 round 6): a legacy `mode: docker` ledger row (from the removed
+# installer Docker line) names a container, not a user unit. --uninstall must skip
+# it, exactly like worker.remove() and components.describe() do, even if a stale
+# service field survived on the row.
+def test_uninstall_skips_a_legacy_container_row(sandbox, monkeypatch, capsys):
+    def unexpected(*args, **kwargs):
+        pytest.fail("旧 Docker 账本行没有 user unit，不应调用 remove_user_unit")
+
+    monkeypatch.setattr(client_setup, "remove_user_unit", unexpected)
+    components.upsert_worker({"name": "gpu-1", "role": "draft_verifier",
+                              "host": "https://team.example", "version": "1.0.0",
+                              "mode": "docker", "service": "proofmesh-worker-gpu-1",
+                              "compose_dir": str(sandbox.tmp_path / "compose"),
+                              "token_file": str(sandbox.tmp_path / "token"),
+                              "updated_at": "2026-12-11T00:00:00+00:00"})
+    assert client_setup.install("https://team.example", uninstall=True) == 0
+    output = capsys.readouterr().out
+    assert components.load()["workers"] == []
+    assert "Verifier Worker 服务单元" not in output
+    assert "组件记录" not in output
+
+
+# Non-blocking (PR #27): the --with-verifier compatibility entry installed the
+# Worker without the Lean directory it was given, so the service ran in the
+# caller's cwd. --lean-dir now reaches worker.install() as project_dir (ledger
+# field and systemd WorkingDirectory).
+def test_with_verifier_forwards_lean_dir_as_the_worker_cwd(sandbox, fake_host, monkeypatch):
+    monkeypatch.setattr(client_setup.agent_discovery, "discover",
+                        lambda: [_agent(sandbox.tmp_path)])
+    _patch_install_writes(monkeypatch)
+    project = _lean_project(sandbox.tmp_path)
+    seen = []
+
+    def record(name, description, argv, **kwargs):
+        seen.append(kwargs)
+        return True
+
+    monkeypatch.setattr(worker_component, "register_user_unit", record)
+    fake_host.roles = ["planner", "draft_verifier"]
+    with fake_host as host:
+        status = client_setup.main(["install", host.origin, "--yes", "--role", "planner",
+                                    "--with-verifier",
+                                    "--worker-release", str(_release(sandbox.tmp_path)),
+                                    "--worker-name", "gpu-1", "--lean-dir", str(project)])
+    assert status == 0
+    worker_row = components.load()["workers"][0]
+    assert worker_row["name"] == "gpu-1"
+    assert worker_row["project_dir"] == str(project)
+    assert seen[0]["working_directory"] == str(project)
+
+
+# Non-blocking (PR #27): install.ps1 is the Windows entry point but forwarded
+# only --clients/--yes/--dry-run/--uninstall/--role, so `install.ps1 -Yes
+# -Role prover -Model ...` could not work. install.sh passes "$@" through, so
+# this pins the parameter list against the options the CLI actually documents.
+def test_windows_installer_forwards_every_headless_option(capsys):
+    script = (Path(client_setup.__file__).parent / "installers"
+              / "install.ps1").read_text(encoding="utf-8")
+    with pytest.raises(SystemExit):
+        client_setup.main(["--help"])
+    help_text = capsys.readouterr().out
+    for option in ("--model", "--slots", "--with-verifier", "--worker-release",
+                   "--worker-name", "--worker-role", "--worker-token-file",
+                   "--verifier-mode", "--lean-dir"):
+        assert option in help_text, option
+        assert "'" + option + "'" in script, option
+    # Parameters are referenced as $Name in PowerShell, so check the variables
+    # the forwarding block reads rather than a dash spelling that never appears.
+    for parameter in ("Model", "Slots", "WithVerifier", "WorkerRelease",
+                      "WorkerName", "WorkerRole", "WorkerTokenFile",
+                      "VerifierMode", "LeanDir"):
+        assert "$" + parameter in script, parameter
+    # 0 means "not given"; the CLI default is 1 and rejects 0.
+    assert "$Slots -gt 0" in script

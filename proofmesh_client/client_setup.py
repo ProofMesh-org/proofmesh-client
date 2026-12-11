@@ -434,6 +434,30 @@ if ((Get-ScheduledTask -TaskName $env:PM_TASK).State -ne 'Running') { throw 'Tas
     return unit
 
 
+def _unregister_windows_task(service):
+    """Stop and unregister one planned task; False only when it is already gone.
+
+    Windows has no ``remove_user_unit()``: the scheduled task is the equivalent
+    of a unit, so the same rule applies — a stop or unregister that fails must
+    abort the uninstall (raises) instead of deleting the profile and the ledger
+    row while a task keeps running outside them. Only "the task is not there"
+    is a quiet ``False``, mirroring the exit-5-with-no-unit-file case.
+    ``$ErrorActionPreference='Stop'`` (set by ``powershell()``) is not enough for
+    cmdlet error streams, so both calls pass ``-ErrorAction Stop`` explicitly.
+    """
+    env = dict(os.environ, PM_TASK=service)
+    output = powershell("""
+if (Get-ScheduledTask -TaskName $env:PM_TASK -ErrorAction SilentlyContinue) {
+    Stop-ScheduledTask -TaskName $env:PM_TASK -ErrorAction Stop
+    Unregister-ScheduledTask -TaskName $env:PM_TASK -Confirm:$false -ErrorAction Stop
+    'True'
+} else {
+    'False'
+}
+""", env=env)
+    return output.strip().lower() == "true"
+
+
 def unregister_service(service):
     """Stop and remove one client service; True once the service is gone.
 
@@ -445,24 +469,15 @@ def unregister_service(service):
     gone is not a failure and counts as removed. Where no systemd exists at
     all (macOS), remove_user_unit() drops the leftover unit file and the
     removal counts as done.
+
+    On Windows the scheduled task plays the unit's role and follows the same
+    rule: a failed stop/unregister raises, so the caller aborts and retries
+    instead of orphaning a task.
     """
     if not service:
         return False
     if os.name == "nt":
-        env = dict(os.environ, PM_TASK=service)
-        try:
-            output = powershell("""
-if (Get-ScheduledTask -TaskName $env:PM_TASK -ErrorAction SilentlyContinue) {
-    Stop-ScheduledTask -TaskName $env:PM_TASK -ErrorAction SilentlyContinue
-    Unregister-ScheduledTask -TaskName $env:PM_TASK -Confirm:$false
-    'True'
-} else {
-    'False'
-}
-""", env=env)
-        except (OSError, subprocess.SubprocessError):
-            return False
-        return output.strip().lower() == "true"
+        return _unregister_windows_task(service)
     return remove_user_unit(service.removesuffix(".service"))
 
 
@@ -765,6 +780,12 @@ def uninstall_agents(host):
             services += 1
     worker_services = 0
     for item in workers:
+        if item.get("mode") == "docker":
+            # A leftover row from the removed installer Docker line: its
+            # container belongs to the operator (deploy/verifier/compose.yml),
+            # so there is no unit to stop and no service count to bump.
+            # worker.remove() and components.describe() treat it the same way.
+            continue
         service = item.get("service") or ""
         # remove_user_unit() raises unless the unit is really gone (exit 5 with
         # the file already deleted counts as gone), so a Worker that does not
@@ -798,15 +819,16 @@ def uninstall_agents(host):
               f"（{name or '未知条目'}；{reason}）", file=sys.stderr)
     if services:
         print(f"已移除 {services} 个客户端服务单元。")
+    host_workers = [item for item in workers if item.get("mode") != "docker"]
     if worker_services:
         print(f"已移除 {worker_services} 个 Verifier Worker 服务单元。")
-    elif workers:
-        print(f"已移除 {len(workers)} 个 Verifier Worker 组件记录（未注册服务单元）。")
+    elif host_workers:
+        print(f"已移除 {len(host_workers)} 个 Verifier Worker 组件记录（未注册服务单元）。")
     changed = bool(restored or conflicts or removed or manual or services or workers)
     if changed:
         if profiles:
             print("设备凭据已保留；重新安装会沿用设备名并轮换凭据。")
-        if workers or retained_workers:
+        if host_workers or retained_workers:
             print("Verifier Worker 的设备凭据与制品目录已保留；重新部署会沿用设备名。")
     elif profiles or retained_workers:
         print("没有需要撤销的配置或服务；设备凭据仍保留，重新安装会沿用设备名。")
@@ -1062,9 +1084,10 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
     if not with_verifier and role != "verifier" and any(
             (worker_release, worker_name, worker_token_file)):
         raise ValueError("Verifier Worker 选项需要同时加 --with-verifier")
-    if (verifier_mode or lean_dir) and role not in (None, "verifier"):
+    if (verifier_mode or lean_dir) and role not in (None, "verifier") and not with_verifier:
         raise ValueError("--verifier-mode 和 --lean-dir 只决定 Verifier 的部署方式；"
-                         "请配合 --role verifier 使用，或在交互向导中选择 Verifier")
+                         "请配合 --role verifier 或 --with-verifier 使用，"
+                         "或在交互向导中选择 Verifier")
     print("团队 Host", host)
     if not background_supported():
         print("提示：当前平台仅支持交互式 MCP（Planner / 交互式 Prover）；后台 Prover 需要 Linux 或 Windows。")
@@ -1120,10 +1143,10 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
 
     verifier_selected = "verifier" in roles
     client_roles = [item for item in roles if item in CLIENT_ROLES]
-    if not verifier_selected and (verifier_mode or lean_dir):
+    if not verifier_selected and (verifier_mode or lean_dir) and not with_verifier:
         raise ValueError("--verifier-mode 和 --lean-dir 只在安装 Verifier 时生效；"
-                         "本次没有选择 Verifier，请改用 --role verifier、在向导中选择 "
-                         "Verifier，或去掉这两个选项")
+                         "本次没有选择 Verifier，请改用 --role verifier、--with-verifier、"
+                         "在向导中选择 Verifier，或去掉这两个选项")
     print("[3/4] 角色与本地探测", flush=True)
 
     # Agent probing happens only after a Prover/Planner role was selected.
@@ -1233,9 +1256,14 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
         print(f"已安装 Verifier Worker {entry['version']} · "
               f"{entry['service'] or '手动启动'}（直接部署）", flush=True)
     elif with_verifier and not verifier_selected:
+        # The compatibility entry installs the Worker without going through the
+        # Verifier role: hand it the same Lean project directory so
+        # `--with-verifier … --lean-dir` gives the service its WorkingDirectory
+        # instead of silently running it in the caller's cwd.
         entry = install_worker_release(host, setup, account, release=worker_release,
                                        name=worker_name, role=worker_role,
-                                       token_file=worker_token_file)
+                                       token_file=worker_token_file,
+                                       project_dir=lean_dir)
         print(f"已安装 Verifier Worker {entry['version']} · "
               f"{entry['service'] or '手动启动'}", flush=True)
     if profiles:
@@ -1331,7 +1359,9 @@ def main(argv=None):
     parser.add_argument("--model", help="background Prover model id (with --role prover)")
     parser.add_argument("--slots", type=int, default=1, metavar="N",
                         help="background Prover concurrency, 1-32 (default: 1)")
-    parser.add_argument("--with-verifier", action="store_true", help="also install an Engine Verifier Worker")
+    parser.add_argument("--with-verifier", action="store_true",
+                        help="also install an Engine Verifier Worker (direct deployment; "
+                             "pair with --lean-dir to set its WorkingDirectory)")
     parser.add_argument("--worker-release",
                         help="worker release directory or HTTPS base URL "
                              "(worker-bundle.json plus artifacts)")
@@ -1343,7 +1373,8 @@ def main(argv=None):
                         help="Verifier deployment mode; the installer only accepts "
                              "direct (containers use deploy/verifier/compose.yml)")
     parser.add_argument("--lean-dir", type=Path,
-                        help="Lean project directory for --verifier-mode direct")
+                        help="Lean project directory for --verifier-mode direct; also sets "
+                             "the cwd of a Worker installed with --with-verifier")
     args = parser.parse_args(argv)
     if args.action != "install" and (args.clients != "auto" or args.yes or args.dry_run or args.uninstall
                                      or args.role or args.with_verifier or args.worker_release

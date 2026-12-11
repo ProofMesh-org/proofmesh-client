@@ -420,3 +420,22 @@ def test_healthcheck_fails_when_the_host_is_unreachable():
                             env=_probe_environment("http://127.0.0.1:9"))
     assert result.returncode == 1
     assert TOKEN not in result.stdout + result.stderr
+
+
+# Non-blocking (PR #27): the container docs named the enroll example
+# `verifier-1` while the env template defaulted `PROOFMESH_WORKER_ID` to
+# `proofmesh-verifier`. That is not cosmetic: the healthcheck looks the id up in
+# /api/verifiers, so a reader who follows the example gets an unhealthy
+# container. One name, stated where the id is set.
+def test_worker_id_documentation_is_consistent():
+    readme = (ASSET / "README.md").read_text(encoding="utf-8")
+    example = ENV_EXAMPLE.read_text(encoding="utf-8")
+    root_readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for text in (readme, example, root_readme):
+        assert "verifier-1" not in text
+        assert "proofmesh-verifier" in text
+    assert "--name proofmesh-verifier" in readme
+    assert "--name proofmesh-verifier" in example
+    # The step that writes the env file has to say the id must match --name.
+    assert "PROOFMESH_WORKER_ID" in readme
+    assert "必须与" in readme and "一致" in readme
