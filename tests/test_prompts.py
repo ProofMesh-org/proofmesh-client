@@ -136,10 +136,16 @@ def test_builtin_defaults_carry_each_tier(prompt_root):
         assert f"(tier {tier})" in config.tiers[tier]
     assert "decompose it with submit_skeleton" in config.tiers["S"]
     assert "decompose it with submit_skeleton" in config.tiers["A"]
+    assert config.tiers["A"].startswith("You are a strong prover in the fleet (tier A).")
+    assert "one of the strongest provers" not in config.tiers["A"]
     assert "submit a complete proof with submit_proof" in config.tiers["B"]
     assert "not authorized to decompose" in config.tiers["B"]
-    assert "may only claim skeleton holes" in config.tiers["C"]
-    assert "may only claim skeleton holes" in config.tiers["U"]
+    for tier in ("C", "U"):
+        section = config.tiers[tier]
+        assert "may only claim skeleton holes" in section
+        assert ("The hole was opened by a stronger tier's decomposition of a larger node: "
+                "close the stated sub-goal rather than re-planning the whole statement.") in section
+        assert section.index("The hole was opened") < section.index("Do not attempt a large decomposition")
     assert "could not determine this model's tier" in config.tiers["default"]
     for phrase in ("Use verify_draft", "untrusted mathematical hints",
                    "never submit a proof containing sorry", "renew_lease", "list_global_notices"):
