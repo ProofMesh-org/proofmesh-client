@@ -1,7 +1,6 @@
 """Interactive GitHub sign-in, local runtime setup and user service entry point."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from getpass import getpass
 import hashlib

@@ -6,7 +6,7 @@ from proofmesh_client import client_setup
 from proofmesh_client.device_login import enrollment_token
 from proofmesh_client.provider import Connection
 
-from fake_host import MEMBER_TOKEN, SETUP_TOKEN
+from fake_host import SETUP_TOKEN
 
 
 def test_check_host_accepts_auth_required_health(capsys, fake_host):
