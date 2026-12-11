@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.e2e_engine import start_proxy
+from scripts.e2e_engine import log_tail, process_log, start_proxy
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = os.getenv("PROOFMESH_ENGINE")
@@ -47,16 +47,65 @@ time.sleep(20)
     assert time.monotonic() - started < 10
 
 
-def test_proxy_exit_reports_stderr():
+def test_proxy_exit_reports_stderr_even_if_stdout_closes_first():
     child = """
+import os
 import sys
+import time
 
 sys.stdin.readline()
+os.close(sys.stdout.fileno())
+time.sleep(0.1)
 print("failed to start proxy", file=sys.stderr)
 """
     with pytest.raises(RuntimeError, match=r"(?s)client proxy closed:.*failed to start proxy"):
         with start_proxy([sys.executable, "-u", "-c", child]) as exchange:
             exchange({"id": 1})
+
+
+def test_proxy_invalid_json_reports_stderr():
+    child = """
+import sys
+
+sys.stdin.readline()
+print("could not decode a proxy message", file=sys.stderr)
+print("not JSON")
+"""
+    with pytest.raises(RuntimeError, match=r"(?s)invalid JSON from client proxy:.*could not decode"):
+        with start_proxy([sys.executable, "-u", "-c", child]) as exchange:
+            exchange({"id": 1})
+
+
+def test_log_tail_can_read_a_plain_file_repeatedly(tmp_path):
+    path = tmp_path / "proxy.log"
+    payload = b"x" * 2000 + "失败\n".encode("utf-8")
+    with path.open("wb") as log:
+        log.write(payload)
+        log.flush()
+        assert log_tail(path) == payload[-2000:].decode("utf-8")
+        assert log_tail(path) == payload[-2000:].decode("utf-8")
+    assert path.read_bytes() == payload
+
+
+def test_process_log_retries_a_windows_sharing_violation(tmp_path, monkeypatch):
+    path = tmp_path / "host.log"
+    unlink = Path.unlink
+    attempts = []
+
+    def try_unlink(current, **kwargs):
+        if current == path:
+            attempts.append(current)
+            if len(attempts) == 1:
+                error = PermissionError("sharing violation")
+                error.winerror = 32
+                raise error
+        unlink(current, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", try_unlink)
+    with process_log(path) as log:
+        log.write(b"temporary diagnostics\n")
+    assert attempts == [path, path]
+    assert not path.exists()
 
 
 @pytest.mark.skipif(not (ENGINE and DATABASE),

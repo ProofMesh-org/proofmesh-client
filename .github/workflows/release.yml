@@ -33,6 +33,9 @@ jobs:
           pattern: verifier-*
           path: dist
           merge-multiple: true
+      - name: Generate verifier binary checksums
+        working-directory: dist
+        run: sha256sum verifier-linux-* verifier-macos-* verifier-windows-*.exe > verifier-checksums.sha256
       - name: Pin installer downloads to this release
         run: |
           for script in scripts/verifier/install-verifier.*; do

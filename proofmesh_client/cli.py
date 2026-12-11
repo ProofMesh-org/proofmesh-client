@@ -542,7 +542,7 @@ def worker_command(args):
                 print("manual start:", " ".join(entry["argv"]))
         return 0
     if args.worker_action == "update":
-        results = worker_component.update(args.release, args.name)
+        results = worker_component.update(args.release, args.name, restart=args.restart)
         if args.json:
             print_json({"workers": results})
             return 0 if all(item.get("ok", True) for item in results) else 1
@@ -550,8 +550,12 @@ def worker_command(args):
             detail = item.get("error", "")
             if item.get("updated"):
                 action = "updated"
-                if not item.get("service"):
+                if item.get("mode") == "docker":
+                    detail = "compose project redeployed"
+                elif not item.get("service"):
                     detail = "restart the worker manually if it is running"
+            elif item.get("redeployed"):
+                action = "redeployed"
             elif item.get("restarted"):
                 action = "restarted"
             elif item.get("restart_required"):
@@ -741,6 +745,9 @@ def build_parser():
     wp = worker_actions.add_parser("update", help="update an installed worker release")
     wp.add_argument("--release", help="required for direct Workers and custom bundle overrides")
     wp.add_argument("--name")
+    wp.add_argument("--restart", action="store_true",
+                    help="restart even when the artifact is unchanged "
+                         "(docker mode always redeploys the compose project)")
     wp.add_argument("--json", action="store_true")
     wp.set_defaults(run=worker_command)
     wp = worker_actions.add_parser("remove", help="stop and remove the worker")
@@ -966,7 +973,7 @@ def main(argv=None):
         except (ValueError, AttributeError):
             message = exc.reason
         print(f"Host HTTP {exc.code}: {message}", file=sys.stderr)
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f"proofmesh-client: {exc}", file=sys.stderr)
     return 1
 

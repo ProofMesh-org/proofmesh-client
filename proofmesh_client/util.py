@@ -37,3 +37,20 @@ def installation_lock(directory):
         except OSError as exc:
             raise ValueError("此配置正在由另一个安装程序更新") from exc
         yield
+
+
+def write_private(path, data):
+    """Write bytes to a 0600 file through an atomic replace."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".proofmesh-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            if hasattr(os, "fchmod"):
+                os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)

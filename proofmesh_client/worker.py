@@ -5,7 +5,6 @@ downloads a release descriptor, verifies the artifact, writes a private token
 file and registers an independent user service.
 """
 
-from contextlib import nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -15,14 +14,13 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from . import components, docker_worker
 from .paths import data_root, worker_root
 from .service import register_user_unit, remove_user_unit, restart_user_unit, user_unit_status
-from .util import installation_lock
+from .util import write_private
 from .validation import validate_host_url
 
 MANIFEST = "worker-bundle.json"
@@ -76,6 +74,11 @@ def release_manifest(source):
     return _manifest(source)
 
 
+def read_token_file(path):
+    """Read and validate a private Worker device token file."""
+    return _token(path)
+
+
 def _artifact(source, manifest):
     name = manifest["artifact"]
     data = _read(source, name)
@@ -121,16 +124,7 @@ def project_directory(value):
 
 
 def _write_private(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".proofmesh-worker-")
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    write_private(path, data)
 
 
 def _record(entry):
@@ -144,41 +138,20 @@ def install(release, host, name, role, token_file, *, python=None, service=True,
         raise ValueError("worker name must start with a letter/digit and use letters, digits, '.', '_' or '-'")
     if not ROLE.fullmatch(role or ""):
         raise ValueError("worker role must be draft_verifier or trusted_verifier")
+    if image is not None:
+        return docker_worker.install(release, host, name, role, token_file, image=image)
+
+    previous = next((item for item in components.load()["workers"]
+                     if item.get("name") == name), None)
+    if previous and (previous["host"] != host or previous.get("compose_file")):
+        raise ValueError("Worker name already used by a different host or deployment mode")
     project = project_directory(project_dir) if project_dir is not None else None
     directory = worker_root(host, name)
-    directory.mkdir(parents=True, exist_ok=True)
-    with installation_lock(directory) if image else nullcontext():
-        return _install_component(release, host, name, role, token_file, python, service, project, image, directory)
-
-
-def _install_component(release, host, name, role, token_file, python, service, project, image, directory):
-    existing = next((item for item in components.load()["workers"] if item["name"] == name), None)
-    if existing and (existing["host"] != host or bool(existing.get("compose_file")) != bool(image)):
-        raise ValueError("Worker name already used by a different host or deployment mode")
     token = _token(token_file)
-    manifest = _manifest(release) if release is not None else None
-    data = _artifact(release, manifest) if manifest else None
-    artifact = directory / manifest["artifact"] if manifest else None
-    if image and artifact is not None:
-        # Keep the previous Compose file's bind mount intact until the new revision is healthy.
-        artifact = directory / "releases" / manifest["files"][manifest["artifact"]]["sha256"] / artifact.name
-    if artifact is not None:
-        _write_private(artifact, data)
+    manifest = _manifest(release)
+    artifact = directory / manifest["artifact"]
+    _write_private(artifact, _artifact(release, manifest))
     token_path = directory / "token"
-    if image:
-        if artifact is not None:
-            artifact.chmod(0o644)  # Public release mounted read-only by the container UID.
-        # Keep the active token available for status checks and update retries.
-        with tempfile.TemporaryDirectory(dir=directory) as staging:
-            candidate_token = Path(staging) / "token"
-            _write_private(candidate_token, token.encode("utf-8"))
-            file = docker_worker.start(host, directory, candidate_token, image, role, artifact)
-            os.replace(candidate_token, token_path)
-        entry = {"name": name, "role": role, "host": host, "version": manifest["worker_version"] if manifest else docker_worker.IMAGE,
-                 "compose_file": str(file), "image": image, "bundle_override": bool(manifest), "artifact": str(artifact or file), "token_file": str(token_path),
-                 "service": "", "updated_at": datetime.now(timezone.utc).isoformat()}
-        _record(entry)
-        return entry
     _write_private(token_path, token.encode("utf-8"))
     os.chmod(token_path, 0o600) if os.name != "nt" else None
     argv = _argv(manifest, python or sys.executable, artifact, host, token_path, project)
@@ -207,24 +180,36 @@ def _install_component(release, host, name, role, token_file, python, service, p
         except (OSError, subprocess.SubprocessError):
             registered = False
         if not registered:
+            if previous is not None and previous.get("service"):
+                # This run was updating a Worker that already had a service.
+                # register_user_unit() has just put the previous definition and
+                # its autostart link back, so the unit on disk is the one the
+                # old ledger row points at. Keep that row untouched (service,
+                # artifact, token and project_dir) and fail loudly: rewriting it
+                # as manual would hide the restored unit from worker.remove()/
+                # --uninstall, leaving it enabled outside the ledger.
+                raise ValueError(
+                    f"未能更新 Verifier Worker {name} 的用户服务：systemd 拒绝了新的单元定义，"
+                    "已恢复上一个单元及其原来的自启状态；账本仍保留原来的服务记录。"
+                    "请检查 systemd --user 后重试安装。")
+            # A first install (no row, or a row that was already manual) falls
+            # back to the documented manual mode instead of failing the install.
             entry["service"] = ""
             entry["manual"] = True
     _record(entry)
     return entry
 
 
-def update(release, name=None):
+def update(release, name=None, *, restart=False):
     entries = [item for item in components.load()["workers"] if name is None or item.get("name") == name]
     if not entries:
         raise ValueError("no matching Verifier Worker is installed")
     results = []
     for current in entries:
         if current.get("compose_file"):
-            image = docker_worker.prepare_image()
-            if release is None and current.get("bundle_override"):
-                raise ValueError("provide --release to update a custom Worker bundle")
-            entry = install(release, current["host"], current["name"], current["role"], current["token_file"], image=image)
-            results.append({**entry, "updated": True, "restarted": True})
+            # Docker mode has no unit to restart: redeploying the project with
+            # `up -d --pull always` is how a new release (or a refreshed tag) lands.
+            results.append(docker_worker.update(current, release))
             continue
         if release is None:
             raise ValueError("provide --release to update a directly installed Worker")
@@ -260,6 +245,13 @@ def update(release, name=None):
             else:
                 result["ok"] = False
                 result["error"] = "worker service did not restart; retry the update or restart it manually"
+        elif restart and service_name:
+            # `worker update --restart` forces a restart even when the artifact
+            # did not change (for example after an operator-side config edit).
+            result["restarted"] = restart_user_unit(service_name)
+            if not result["restarted"]:
+                result["ok"] = False
+                result["error"] = "worker service did not restart; retry the update or restart it manually"
         elif artifact_updated:
             result["restarted"] = False
         results.append(result)
@@ -267,14 +259,23 @@ def update(release, name=None):
 
 
 def remove(name):
+    """Stop and remove one Verifier Worker.
+
+    The service stop comes first and is the only step that may abort:
+    remove_user_unit() raises while the unit file survives, so a Worker that
+    does not stop keeps its artifact, token and ledger row for a retry. A unit
+    systemd has already forgotten (stop exits 5 with the file gone) counts as
+    removed and the cleanup continues.
+    """
     document = components.load()
     current = next((item for item in document["workers"] if item.get("name") == name), None)
     if current is None:
         raise ValueError("Verifier Worker is not installed: " + name)
     if current.get("compose_file"):
-        docker_worker.compose(current["compose_file"], "down")
-        identity = json.loads(Path(current["compose_file"]).read_text(encoding="utf-8"))["volumes"]["identity"]["name"]
-        subprocess.run(["docker", "volume", "rm", identity], check=True)
+        # The Compose project owns the container, the token copy and the
+        # artifact; stopping it first keeps a project that refuses to stop.
+        docker_worker.remove(current)
+        return current
     if current.get("service"):
         remove_user_unit(current["service"])
     directory = Path(current["artifact"]).parent

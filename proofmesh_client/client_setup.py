@@ -33,7 +33,7 @@ from .device_login import available_roles, enroll_device, enrollment_token, work
 from .components import record_client
 from .paths import profile_root, worker_host_root
 from .provider import Connection
-from .service import has_systemctl, remove_user_unit, unit_dir
+from .service import has_systemctl, remove_user_unit
 
 ROLE_NAMES = {"prover": "Prover（后台证明服务）", "planner": "Planner（交互式 MCP）",
               "interactive_prover": "Prover（仅注册交互式 MCP，不启动后台服务）",
@@ -437,11 +437,14 @@ if ((Get-ScheduledTask -TaskName $env:PM_TASK).State -ne 'Running') { throw 'Tas
 def unregister_service(service):
     """Stop and remove one client service; True once the service is gone.
 
-    Where systemd exists, a stop that cannot run (a timeout, or a systemctl
-    that disappeared) propagates: the caller must keep this profile and report
+    Where systemd exists, remove_user_unit() raises when the stop cannot run
+    (a timeout, or a systemctl that disappeared) or exits non-zero while the
+    unit file is still there, so the caller must keep this profile and report
     a still running service instead of deleting configuration for a live
-    process. Where no systemd exists at all (macOS), remove_user_unit() drops
-    the leftover unit file and the removal counts as done.
+    process. A unit systemd has already forgotten (stop exits 5) whose file is
+    gone is not a failure and counts as removed. Where no systemd exists at
+    all (macOS), remove_user_unit() drops the leftover unit file and the
+    removal counts as done.
     """
     if not service:
         return False
@@ -722,25 +725,45 @@ def _retained_worker_names(host):
 
 
 def uninstall_agents(host):
+    """Undo this Host's local configuration without touching device tokens.
+
+    Stopping the services is the only half that may abort: unregister_service()
+    and remove_user_unit() raise while a unit file survives or a stop cannot
+    run, so a service that will not stop keeps its profile, artifacts and
+    ledger row for a retry instead of being recorded as removed. Once every
+    service is gone, the rest (Agent config rollback, client and worker rows)
+    is cleanup that --uninstall can simply repeat.
+    """
     host = host.rstrip("/")
     profiles = installed_profiles(host)
     workers = [item for item in components.load()["workers"] if item.get("host") == host]
-    retained_workers = _retained_worker_names(host)
     root = profile_root() / "agent-backups"
     journal = agent_config.journal_dir(root, host)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     services = 0
     for directory, service in sorted(profiles.items()):
+        # Raises (and aborts the uninstall) while the unit still exists, so a
+        # client service that will not stop keeps its profile and its row.
         if service and unregister_service(service):
             services += 1
     worker_services = 0
+    stopped_containers = 0
+    kept_containers = []
     for item in workers:
         if item.get("compose_file"):
-            from .docker_worker import compose
-            compose(item["compose_file"], "down")
-            worker_services += 1
+            # Stop what this install started before dropping any record: a
+            # project that will not stop keeps its directory, token and ledger.
+            try:
+                from . import docker_worker
+                docker_worker.remove(item)
+                stopped_containers += 1
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                kept_containers.append((item.get("name") or "worker", str(exc)))
             continue
         service = item.get("service") or ""
+        # remove_user_unit() raises unless the unit is really gone (exit 5 with
+        # the file already deleted counts as gone), so a Worker that does not
+        # stop aborts here with its artifacts, token and ledger row intact.
         if service and remove_user_unit(service):
             worker_services += 1
     with installation_lock(root):
@@ -753,7 +776,10 @@ def uninstall_agents(host):
         removed, manual, skipped = agent_config.legacy_uninstall(
             discover(), host, protected_paths, protected_entries)
     components.remove_clients(host)
+    kept_names = {name for name, _ in kept_containers}
     for item in workers:
+        if item.get("name") in kept_names:
+            continue
         components.remove_worker(item["name"])
     for path in restored:
         print(f"已撤销 Agent 配置：{_display_path(path)}")
@@ -770,21 +796,29 @@ def uninstall_agents(host):
               f"（{name or '未知条目'}；{reason}）", file=sys.stderr)
     if services:
         print(f"已移除 {services} 个客户端服务单元。")
+    if stopped_containers:
+        print(f"已停止 {stopped_containers} 个 Docker 部署的 Verifier 容器并删除受管目录。")
+    for name, message in kept_containers:
+        print(f"Docker 部署的 Verifier 容器未能停止（{name}）；" + message, file=sys.stderr)
+    retained_workers = _retained_worker_names(host)
+    host_workers = [item for item in workers if not item.get("compose_file")]
     if worker_services:
         print(f"已移除 {worker_services} 个 Verifier Worker 服务单元。")
-    elif workers:
-        print(f"已移除 {len(workers)} 个 Verifier Worker 组件记录（未注册服务单元）。")
+    elif host_workers:
+        print(f"已移除 {len(host_workers)} 个 Verifier Worker 组件记录（未注册服务单元）。")
     changed = bool(restored or conflicts or removed or manual or services or workers)
     if changed:
         if profiles:
             print("设备凭据已保留；重新安装会沿用设备名并轮换凭据。")
-        if workers or retained_workers:
+        if host_workers or retained_workers:
             print("Verifier Worker 的设备凭据与制品目录已保留；重新部署会沿用设备名。")
+        elif stopped_containers:
+            print("Verifier Worker 的设备凭据已保留；Compose 受管目录（含 token 副本）已删除。")
     elif profiles or retained_workers:
         print("没有需要撤销的配置或服务；设备凭据仍保留，重新安装会沿用设备名。")
     else:
         print("当前 Host 没有需要撤销的配置或服务。")
-    return 1 if conflicts or manual else 0
+    return 1 if conflicts or manual or kept_containers else 0
 
 
 ROLE_HELP = ("角色决定要写哪些配置：Planner / 交互式 Prover 只注册 MCP，"
@@ -945,7 +979,7 @@ def release_source(value):
 
 
 def prepare_verifier(*, automatic, grants, mode_preference, lean_dir, release, name,
-                     role, token_file):
+                     role, token_file, image=None):
     if role == "auto":
         role = "trusted_verifier" if "trusted_verifier" in grants else "draft_verifier"
     if role not in grants:
@@ -954,6 +988,9 @@ def prepare_verifier(*, automatic, grants, mode_preference, lean_dir, release, n
     deployment = choose_verifier_mode(environment, automatic=automatic, preference=mode_preference)
     if deployment is None:
         return None
+    if image is not None and deployment != "docker":
+        raise ValueError("--verifier-image 只用于 Docker 部署；本次选择了直接部署，"
+                         "请去掉该选项，或加 --verifier-mode docker")
     project = None
     if deployment == "direct":
         if lean_dir is not None:
@@ -988,28 +1025,35 @@ def prepare_verifier(*, automatic, grants, mode_preference, lean_dir, release, n
     if project is not None:
         print("Lean 项目目录：" + _display_path(project))
     return {"mode": deployment, "lean_dir": project, "release": release, "name": name,
-            "role": role, "token_file": token_file}
+            "role": role, "token_file": token_file, "image": image}
 
 
 def _registered_worker_unit(name):
-    """The user unit this run registered, or "" when the platform has none.
+    """The user unit this run registered, or "" when it starts manually.
 
-    The unit name is derived from the Worker name and the file is only present
-    when register_user_unit() succeeded (a failed registration removes it), so
-    reporting does not have to read the token_file-bearing worker entry.
+    The unit file alone cannot answer this: a first install that fails after
+    replacing a stale definition restores it, so the file exists even though
+    register_user_unit() returned False; worker.install() records that case as
+    service="" / manual=True. A failed update of a service that was already in
+    the ledger is different: install() keeps the previous row and raises, so
+    this never reads a half-recorded state. The ledger row is the source of
+    truth and the message cannot claim a service the ledger does not manage.
     """
     if os.name == "nt":
         return ""
     unit = "proofmesh-worker-" + name
-    return unit if (unit_dir() / (unit + ".service")).is_file() else ""
+    row = next((item for item in components.load()["workers"]
+                if item.get("name") == str(name)), None)
+    return unit if row and row.get("service") else ""
 
 
 def install_worker_release(host, setup, account, *, release, name, role, token_file,
-                           project_dir=None, docker=False):
-    from . import docker_worker
+                           project_dir=None, deployment="direct", image=None):
     from .worker import install as install_worker, release_manifest
-    image = docker_worker.prepare_image() if docker else None
+    from . import docker_worker
     source = release_source(release) if release is not None else None
+    if deployment == "docker":
+        image, manifest, override = docker_worker.resolve_release(source, image)
     temporary = None
     try:
         if token_file is None:
@@ -1023,18 +1067,24 @@ def install_worker_release(host, setup, account, *, release, name, role, token_f
             os.chmod(path, 0o600)
             token_file = Path(path)
             temporary = token_file
-        # Build the report from taint-free sources only. The dict returned by
-        # worker.install() carries token_file, so printing any of its fields would
-        # leak a value derived from the Worker device token (clear-text logging).
-        version = release_manifest(source)["worker_version"] if source is not None else docker_worker.IMAGE
-        entry = install_worker(release=source, host=host, name=str(name), role=role,
-                       token_file=token_file, project_dir=project_dir, image=image)
-        if docker:
+        if deployment == "docker":
+            # Docker mode owns a Compose project, not a host process: the Worker
+            # runs in the verifier image with the identity mounted read-only.
+            entry = docker_worker.install(source, host, str(name), role, token_file,
+                                          image=image, manifest=manifest, override=override)
             scope = docker_worker.host_status(entry)
             if role == "draft_verifier":
                 scope += "；贡献团队 L1 请管理员授予可信算力权限"
-            return {"version": version, "service": f"Docker Compose · {scope}"}
-        return {"version": version, "service": _registered_worker_unit(str(name))}
+            return {"version": entry["version"], "mode": "docker",
+                    "project": entry["project"], "scope": scope}
+        # Build the report from taint-free sources only. The dict returned by
+        # worker.install() carries token_file, so printing any of its fields would
+        # leak a value derived from the Worker device token (clear-text logging).
+        version = release_manifest(source)["worker_version"]
+        install_worker(release=source, host=host, name=str(name), role=role,
+                       token_file=token_file, project_dir=project_dir)
+        return {"version": version, "service": _registered_worker_unit(str(name)),
+                "mode": "direct"}
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -1055,7 +1105,7 @@ def background_supported(platform=None):
 def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, role=None,
             with_verifier=False, worker_release=None, worker_name=None,
             worker_role="draft_verifier", worker_token_file=None, model=None, slots=1,
-            verifier_mode=None, lean_dir=None):
+            verifier_mode=None, lean_dir=None, verifier_image=None):
     validate_host_url(host, secure_for="客户端登录")
     parts = urlsplit(host)
     if parts.query or parts.fragment or parts.path not in ("", "/"):
@@ -1069,9 +1119,9 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
     if not with_verifier and role != "verifier" and any(
             (worker_release, worker_name, worker_token_file)):
         raise ValueError("Verifier Worker 选项需要同时加 --with-verifier")
-    if (verifier_mode or lean_dir) and role not in (None, "verifier"):
-        raise ValueError("--verifier-mode 和 --lean-dir 只决定 Verifier 的部署方式；"
-                         "请配合 --role verifier 使用，或在交互向导中选择 Verifier")
+    if (verifier_mode or lean_dir or verifier_image) and role not in (None, "verifier"):
+        raise ValueError("--verifier-mode、--lean-dir 和 --verifier-image 只决定 Verifier "
+                         "的部署方式；请配合 --role verifier 使用，或在交互向导中选择 Verifier")
     print("团队 Host", host)
     if not background_supported():
         print("提示：当前平台仅支持交互式 MCP（Planner / 交互式 Prover）；后台 Prover 需要 Linux 或 Windows。")
@@ -1134,10 +1184,10 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
 
     verifier_selected = "verifier" in roles
     client_roles = [item for item in roles if item in CLIENT_ROLES]
-    if not verifier_selected and (verifier_mode or lean_dir):
-        raise ValueError("--verifier-mode 和 --lean-dir 只在安装 Verifier 时生效；"
-                         "本次没有选择 Verifier，请改用 --role verifier、在向导中选择 "
-                         "Verifier，或去掉这两个选项")
+    if not verifier_selected and (verifier_mode or lean_dir or verifier_image):
+        raise ValueError("--verifier-mode、--lean-dir 和 --verifier-image 只在安装 Verifier "
+                         "时生效；本次没有选择 Verifier，请改用 --role verifier、在向导中选择 "
+                         "Verifier，或去掉这几个选项")
     print("[3/4] 角色与本地探测", flush=True)
 
     # Agent probing happens only after a Prover/Planner role was selected.
@@ -1175,7 +1225,8 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
         verifier = prepare_verifier(automatic=automatic, grants=verifier_grants,
                                     mode_preference=verifier_mode, lean_dir=lean_dir,
                                     release=worker_release, name=worker_name,
-                                    role=worker_role, token_file=worker_token_file)
+                                    role=worker_role, token_file=worker_token_file,
+                                    image=verifier_image)
         if verifier is None:
             # Skipping the Verifier must never fall through to the legacy
             # --with-verifier path with the same unset worker options.
@@ -1243,9 +1294,15 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
         entry = install_worker_release(host, setup, account, release=verifier["release"],
                                        name=verifier["name"], role=verifier["role"],
                                        token_file=verifier["token_file"],
-                                       project_dir=verifier["lean_dir"], docker=verifier["mode"] == "docker")
-        print(f"已安装 Verifier Worker {entry['version']} · "
-              f"{entry['service'] or '手动启动'}（{verifier['mode']} 模式）", flush=True)
+                                       project_dir=verifier["lean_dir"],
+                                       deployment=verifier["mode"],
+                                       image=verifier.get("image"))
+        if entry.get("mode") == "docker":
+            print(f"已部署 Verifier Worker {entry['version']} · "
+                  f"Compose 项目 {entry['project']}（Docker 模式） · {entry['scope']}", flush=True)
+        else:
+            print(f"已安装 Verifier Worker {entry['version']} · "
+                  f"{entry['service'] or '手动启动'}（直接部署）", flush=True)
     elif with_verifier and not verifier_selected:
         entry = install_worker_release(host, setup, account, release=worker_release,
                                        name=worker_name, role=worker_role,
@@ -1356,20 +1413,24 @@ def main(argv=None):
                         help="force the Verifier deployment probe result")
     parser.add_argument("--lean-dir", type=Path,
                         help="Lean project directory for --verifier-mode direct")
+    parser.add_argument("--verifier-image",
+                        help="Verifier image reference for --verifier-mode docker "
+                             "(defaults to the release's runtime.images entry for the tier)")
     args = parser.parse_args(argv)
     if args.action != "install" and (args.clients != "auto" or args.yes or args.dry_run or args.uninstall
                                      or args.role or args.with_verifier or args.worker_release
                                      or args.worker_name or args.worker_token_file or args.model
-                                     or args.slots != 1 or args.verifier_mode or args.lean_dir):
+                                     or args.slots != 1 or args.verifier_mode or args.lean_dir
+                                     or args.verifier_image):
         parser.error("installer options require the install action")
     if args.uninstall and (args.clients != "auto" or args.role or args.with_verifier
                            or args.worker_release or args.worker_name
                            or args.worker_role != "draft_verifier"
                            or args.worker_token_file or args.model or args.slots != 1
-                           or args.verifier_mode or args.lean_dir):
+                           or args.verifier_mode or args.lean_dir or args.verifier_image):
         parser.error("--uninstall rolls back this Host independently of the installer options "
                      "(--clients, --role, --with-verifier, --worker-*, --verifier-mode, "
-                     "--lean-dir, --model, --slots)")
+                     "--lean-dir, --verifier-image, --model, --slots)")
     if not 1 <= args.slots <= 32:
         parser.error("--slots must be between 1 and 32")
     try:
@@ -1381,7 +1442,7 @@ def main(argv=None):
                              worker_name=args.worker_name, worker_role=args.worker_role,
                              worker_token_file=args.worker_token_file, model=args.model,
                              slots=args.slots, verifier_mode=args.verifier_mode,
-                             lean_dir=args.lean_dir)
+                             lean_dir=args.lean_dir, verifier_image=args.verifier_image)
         else:
             result = run(Path(args.target), args.action)
         return 0 if result is None else result

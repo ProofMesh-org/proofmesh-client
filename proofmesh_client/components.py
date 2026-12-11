@@ -77,13 +77,16 @@ def describe(root=None):
     for entry in document["clients"]:
         rows.append({**entry, "type": "client",
                      "status": user_unit_status(entry["service"]) if entry.get("service") else "none"})
-    from . import docker_worker
     for entry in document["workers"]:
+        # Docker mode is supervised by a Compose project, not by a user unit, so
+        # it has no service name to probe; the ledger still names the mode.
         if entry.get("compose_file"):
-            rows.append({**entry, "type": "worker", "status": docker_worker.status(entry["compose_file"])})
-            continue
-        rows.append({**entry, "type": "worker",
-                     "status": user_unit_status(entry["service"]) if entry.get("service") else "manual"})
+            status = "compose"
+        elif entry.get("service"):
+            status = user_unit_status(entry["service"])
+        else:
+            status = "manual"
+        rows.append({**entry, "type": "worker", "status": status})
     return rows
 
 
