@@ -24,21 +24,27 @@ TOKEN_VALUE = "pm_worker_" + "s3cr3t" * 5
 FAKE_DOCKER = '''#!{python}
 import json
 import os
+from pathlib import Path
 import sys
 
 args = sys.argv[1:]
 with open(os.environ["FAKE_DOCKER_LOG"], "a", encoding="utf-8") as out:
     out.write(json.dumps(args) + "\\n")
 
-if args[0] == "run":
+volume_dir = Path(os.environ["FAKE_DOCKER_LOG"]).parent
+if args[0] == "run" and "--mount" in args:
+    mount = args[args.index("--mount") + 1]
+    volume = mount.split(",")[1].removeprefix("src=")
+    token_file = volume_dir / (volume + ".token")
     if "cat" in args:
-        sys.stdout.write("previous-token")
+        sys.stdout.buffer.write(token_file.read_bytes())
     else:
-        sys.stdin.buffer.read()
+        token_file.write_bytes(sys.stdin.buffer.read())
     sys.exit(0)
-if args[:2] in (["volume", "rm"], ["image", "inspect"]):
+if args[:2] == ["volume", "rm"]:
+    (volume_dir / (args[-1] + ".token")).unlink(missing_ok=True)
     sys.exit(0)
-if args[0] == "pull":
+if args[:2] == ["image", "inspect"] or args[0] == "pull":
     sys.exit(0)
 if args[0] != "compose":
     sys.exit(2)
@@ -48,6 +54,12 @@ sub = rest[2] if rest[0] == "-f" else rest[0]
 if sub == "version":
     sys.exit(1 if os.environ.get("FAKE_DOCKER_NO_COMPOSE") == "1" else 0)
 if sub == "up":
+    config = Path(rest[1]).read_text(encoding="utf-8")
+    if config.lstrip().startswith("{"):
+        volume = json.loads(config)["volumes"]["identity"]["name"]
+        token = (volume_dir / (volume + ".token")).read_text(encoding="utf-8")
+        with open(os.environ["FAKE_DOCKER_STATE_LOG"], "a", encoding="utf-8") as out:
+            out.write(json.dumps({"args": args, "token": token}) + "\\n")
     failure = os.environ.get("FAKE_DOCKER_UP_FAIL") == "1"
     target = os.environ.get("FAKE_DOCKER_UP_FAIL_FILE")
     failure = failure or (target and rest[1].endswith(target))
@@ -76,12 +88,15 @@ def fake_docker(tmp_path, monkeypatch):
     script.write_text(FAKE_DOCKER.replace("{python}", sys.executable), encoding="utf-8")
     script.chmod(0o755)
     log = tmp_path / "docker.log"
+    state_log = tmp_path / "docker-state.log"
     monkeypatch.setenv("FAKE_DOCKER_LOG", str(log))
+    monkeypatch.setenv("FAKE_DOCKER_STATE_LOG", str(state_log))
     monkeypatch.setenv("FAKE_DOCKER_PS_COUNT", str(tmp_path / "ps.count"))
     monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ.get("PATH", ""))
     monkeypatch.setattr(docker_worker, "_pull_digest", lambda reference: reference)
-    return types.SimpleNamespace(binary=script, log=log,
-                                 calls=lambda: _calls(log))
+    return types.SimpleNamespace(binary=script, log=log, state_log=state_log,
+                                 calls=lambda: _calls(log),
+                                 states=lambda: _calls(state_log))
 
 
 def _calls(log):
@@ -631,6 +646,138 @@ def test_reinstall_over_a_running_project_rolls_back_the_same_way(
     captured = capsys.readouterr()
     assert status == 1
     assert_failed_update_rolled_back(captured, entry, fake_docker, old_file, old_bytes)
+
+
+TOKEN_A = "pm_worker_" + "a" * 24
+TOKEN_B = "pm_worker_" + "b" * 24
+
+
+def device_token(root, filename, value):
+    path = root / filename
+    path.write_text(value + "\n", encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+def docker_install(host, *, name="gpu-1", token_file, release_dir, image=IMAGE):
+    return install_verifier(host, "--verifier-mode", "docker", "--verifier-image", image,
+                            "--worker-release", str(release_dir), "--worker-name", name,
+                            "--worker-token-file", str(token_file))
+
+
+def ups(states):
+    """The `up` calls of the recorded docker invocations, in order."""
+    return [row for row in states if "up" in row["args"]]
+
+
+def test_failed_reinstall_restores_the_old_token_before_rebuilding_the_old_project(
+        home, fake_docker, fake_host, capsys, monkeypatch):
+    monkeypatch.setenv("FAKE_DOCKER_PS", "running")
+    source = release(home, runtime=image_runtime())
+    first = device_token(home, "device-token-a", TOKEN_A)
+    rotated = device_token(home, "device-token-b", TOKEN_B)
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        assert docker_install(host, token_file=first, release_dir=source) == 0
+        entry = components.load()["workers"][0]
+        watched = Path(entry["token_file"])
+        assert watched.read_text(encoding="utf-8") == TOKEN_A
+        old_compose = Path(entry["compose_file"]).read_bytes()
+        fake_docker.log.unlink()
+        fake_docker.state_log.unlink()
+        capsys.readouterr()
+        monkeypatch.setenv("FAKE_DOCKER_UP_FAIL_FILE", "compose.next.json")
+
+        status = docker_install(host, token_file=rotated, release_dir=source)
+
+        captured = capsys.readouterr()
+        assert status == 1
+        # The ledger row is unchanged, field for field.
+        assert components.load()["workers"] == [entry]
+        # The old compose revision is still the published one and the candidate
+        # is gone; the token file holds the credential the old Host issued.
+        assert Path(entry["compose_file"]).read_bytes() == old_compose
+        assert not Path(entry["compose_file"]).with_name("compose.next.json").exists()
+        assert watched.read_text(encoding="utf-8") == TOKEN_A
+        if os.name != "nt":
+            assert watched.stat().st_mode & 0o777 == 0o600
+        # The candidate was built with the rotated token; the rollback rebuilt
+        # the old revision only after the old token bytes were back.
+        recorded = ups(fake_docker.states())
+        assert len(recorded) == 2
+        assert recorded[0]["args"][recorded[0]["args"].index("-f") + 1].endswith(
+            "compose.next.json")
+        assert recorded[0]["token"] == TOKEN_B
+        assert recorded[1]["args"][recorded[1]["args"].index("-f") + 1].endswith(
+            "compose.json")
+        assert recorded[1]["token"] == TOKEN_A
+        assert [call for call in fake_docker.calls() if "down" in call] == []
+        assert "the previous Compose service was restored" in captured.err
+
+
+def test_reinstall_publishes_the_new_token_and_leaves_no_backup(
+        home, fake_docker, fake_host, capsys, monkeypatch):
+    monkeypatch.setenv("FAKE_DOCKER_PS", "running")
+    source = release(home, runtime=image_runtime())
+    first = device_token(home, "device-token-a", TOKEN_A)
+    rotated = device_token(home, "device-token-b", TOKEN_B)
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        assert docker_install(host, token_file=first, release_dir=source) == 0
+        before = components.load()["workers"][0]
+        capsys.readouterr()
+
+        status = docker_install(host, token_file=rotated, release_dir=source, image=HEAVY_IMAGE)
+
+    assert status == 0
+    row = components.load()["workers"][0]
+    assert row["token_file"] == before["token_file"]
+    assert row["image"] == HEAVY_IMAGE and row["updated_at"] != before["updated_at"]
+    managed = Path(row["compose_dir"])
+    assert (managed / TOKEN_NAME).read_text(encoding="utf-8") == TOKEN_B
+    text = Path(row["compose_file"]).read_text(encoding="utf-8")
+    assert json.dumps(HEAVY_IMAGE) in text and json.dumps(IMAGE) not in text
+    # Neither the candidate nor any rollback staging survives a committed update.
+    assert sorted(item.name for item in managed.iterdir()) == [COMPOSE_NAME, TOKEN_NAME]
+
+
+def test_rollback_never_rebuilds_the_old_project_with_a_token_it_could_not_restore(
+        home, fake_docker, fake_host, capsys, monkeypatch):
+    """If the old bytes cannot be written back, do not up the old revision.
+
+    Starting it would hand the old Host a credential it never issued, which is
+    exactly the state this fix removes; a manual step is the honest answer.
+    """
+    monkeypatch.setenv("FAKE_DOCKER_PS", "running")
+    source = release(home, runtime=image_runtime())
+    first = device_token(home, "device-token-a", TOKEN_A)
+    rotated = device_token(home, "device-token-b", TOKEN_B)
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        assert docker_install(host, token_file=first, release_dir=source) == 0
+        entry = components.load()["workers"][0]
+        fake_docker.log.unlink()
+        fake_docker.state_log.unlink()
+        capsys.readouterr()
+        monkeypatch.setenv("FAKE_DOCKER_UP_FAIL_FILE", "compose.next.json")
+        write_volume_token = docker_worker._volume_token
+
+        def fail_restore(image, volume, token):
+            if token == TOKEN_A.encode():
+                raise OSError("cannot restore the token")
+            write_volume_token(image, volume, token)
+
+        monkeypatch.setattr(docker_worker, "_volume_token", fail_restore)
+        status = docker_install(host, token_file=rotated, release_dir=source)
+
+    captured = capsys.readouterr()
+    assert status == 1
+    assert "rollback could not finish" in captured.err
+    # Only the failing candidate ran: the old revision was not started over the
+    # rotated credential, and nothing was torn down either.
+    assert len(ups(fake_docker.states())) == 1
+    assert [call for call in fake_docker.calls() if "down" in call] == []
+    assert components.load()["workers"] == [entry]
 
 
 def test_components_describe_names_the_compose_supervisor(home, fake_docker, fake_host,

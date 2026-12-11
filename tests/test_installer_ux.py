@@ -954,6 +954,9 @@ class FakeSystemctl:
         self.wants = units / "default.target.wants"
         self.fail = set(fail)
         self.calls = []
+        # Raw argv per call: the unit argument is part of the contract with
+        # real systemd, so the assertions below read the exact command line.
+        self.argv = []
 
     def state(self, unit):
         path = self.units / unit
@@ -967,6 +970,7 @@ class FakeSystemctl:
 
     def __call__(self, argv, *, check=False, **_kwargs):
         assert argv[:2] == ["systemctl", "--user"], argv
+        self.argv.append(list(argv))
         action, *rest = argv[2:]
         unit = rest[0] if rest else ""
         self.calls.append((action, unit))
@@ -1088,6 +1092,55 @@ def test_update_success_replaces_the_definition_and_restarts(sandbox, monkeypatc
     assert fake.state(unit) == "enabled"
     assert ("restart", unit) in fake.calls
     assert _unit_tree(service.unit_dir()) == [unit]
+
+
+# Blocking (PR #17 round 4, zhu-chen 2026-12-11): the install loop passed
+# path.name to every step, so it ran `systemctl --user daemon-reload
+# proofmesh-worker-x.service`. Real systemd takes no unit for daemon-reload and
+# exits non-zero ("too many arguments"), which made every ordinary Linux Worker
+# install fall back to manual mode before enable/restart ever ran. The fake
+# below used to accept the extra argument, so nothing failed here.
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_install_commands_pass_the_unit_only_to_enable_and_restart(sandbox, monkeypatch):
+    unit = UNIT_NAME + ".service"
+    path, fake = _unit_harness(sandbox, monkeypatch, existing=None)
+    assert service.register_user_unit(UNIT_NAME, "probe", ["/usr/bin/probe"]) is True
+    # A first install has no is-enabled probe, so these are exactly the three
+    # steps: daemon-reload without a unit, then enable and restart with one.
+    assert fake.argv == [
+        ["systemctl", "--user", "daemon-reload"],
+        ["systemctl", "--user", "enable", unit],
+        ["systemctl", "--user", "restart", unit],
+    ]
+    assert path.read_bytes() == service.unit_text("probe", ["/usr/bin/probe"]).encode()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_update_commands_pass_the_unit_only_to_enable_and_restart(sandbox, monkeypatch):
+    """The same argv contract on the update path, after the is-enabled probe."""
+    unit = UNIT_NAME + ".service"
+    path, fake = _unit_harness(sandbox, monkeypatch, enabled=True)
+    assert service.register_user_unit(UNIT_NAME, "new worker", ["/usr/bin/new"]) is True
+    assert fake.argv == [
+        ["systemctl", "--user", "is-enabled", unit],
+        ["systemctl", "--user", "daemon-reload"],
+        ["systemctl", "--user", "enable", unit],
+        ["systemctl", "--user", "restart", unit],
+    ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_failed_enable_still_reloads_without_a_unit_argument(sandbox, monkeypatch, capsys):
+    """The failing enable must not hide a daemon-reload that real systemd rejects."""
+    path, fake = _unit_harness(sandbox, monkeypatch, fail=("enable",))
+    assert service.register_user_unit(UNIT_NAME, "probe", ["/usr/bin/probe"]) is False
+    reloads = [argv for argv in fake.argv if "daemon-reload" in argv]
+    # The install step and the restore that follows it both stay unit-free.
+    assert len(reloads) == 2
+    assert all(argv == ["systemctl", "--user", "daemon-reload"] for argv in reloads)
+    assert not any(argv[:3] == ["systemctl", "--user", "daemon-reload"] and len(argv) > 3
+                   for argv in fake.argv)
+    assert "systemctl --user enable" in capsys.readouterr().err
 
 
 @pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
@@ -1238,14 +1291,18 @@ def _install_worker_service(host, sandbox, monkeypatch, *, name="gpu-1"):
                                  token=token, row=row)
 
 
-def _reinstall_command(host, sandbox, state, *, name="gpu-1", release=None):
-    """The same install again, from a newer release, for the failure cases."""
+def _reinstall_command(host, sandbox, state, *, name="gpu-1", release=None, token=None):
+    """The same install again, from a newer release, for the failure cases.
+
+    ``token`` lets a case rotate the device credential: the managed token copy
+    then differs from the one the surviving ledger row describes.
+    """
     if release is None:
         release = _release(sandbox.tmp_path, name="worker-release-2", version="1.1.0",
                            payload=b"worker-v2")
     return ["install", host.origin, "--yes", "--role", "verifier", "--verifier-mode", "direct",
             "--lean-dir", str(state.project), "--worker-release", str(release),
-            "--worker-name", name, "--worker-token-file", str(state.token)]
+            "--worker-name", name, "--worker-token-file", str(token or state.token)]
 
 
 # Blocking (PR #17 round 3, zhu-chen 2026-12-11): a failed update of an
@@ -1262,9 +1319,15 @@ def test_installer_fails_an_update_that_cannot_register_and_keeps_the_service_ro
         state = _install_worker_service(host, sandbox, monkeypatch)
         capsys.readouterr()
         old_unit_bytes = state.unit_file.read_bytes()
+        old_artifact = Path(state.row["artifact"]).read_bytes()
+        # A rotated device credential: the managed token copy must be the old
+        # one again, because the restored unit still starts against the old Host.
+        rotated = sandbox.tmp_path / "worker-token-rotated"
+        rotated.write_text("verifier-token-rotated\n")
+        rotated.chmod(0o600)
         state.fake.fail = {"restart"}
 
-        status = client_setup.main(_reinstall_command(host, sandbox, state))
+        status = client_setup.main(_reinstall_command(host, sandbox, state, token=rotated))
 
         captured = capsys.readouterr()
         assert status == 1
@@ -1276,8 +1339,11 @@ def test_installer_fails_an_update_that_cannot_register_and_keeps_the_service_ro
         assert row == state.row
         assert row["service"] == state.unit and row.get("manual") is not True
         assert row["version"] == "1.0.0"
-        # The new artifact and token copy are on disk so a retry or remove works.
-        assert Path(row["artifact"]).is_file()
+        # The bytes under the restored unit are the ones the row describes: old
+        # artifact payload (the retry ships b"worker-v2") and old token, not the
+        # half-installed release.
+        assert old_artifact == b"fake-worker"
+        assert Path(row["artifact"]).read_bytes() == old_artifact
         assert Path(row["token_file"]).read_text(encoding="utf-8") == "verifier-token"
 
 

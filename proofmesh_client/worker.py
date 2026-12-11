@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
@@ -131,8 +132,64 @@ def _record(entry):
     components.upsert_worker(entry)
 
 
+def _staged_copy(staging, label, path):
+    """Copy one managed file into the rollback staging directory, or return None.
+
+    The copy is written 0600 exactly like the files this module publishes, and
+    it only exists for the duration of one install(): committing or rolling
+    back removes it with the staging directory.
+    """
+    if path is None or not path.is_file():
+        return None
+    copy = Path(staging) / label
+    _write_private(copy, path.read_bytes())
+    return copy
+
+
+def _restore_files(backups, created):
+    """Put the bytes a failed install replaced back on disk.
+
+    ``backups`` maps each final path to the private copy taken before the write,
+    so the artifact and token the surviving ledger row points at are restored
+    byte for byte. Files this run created and the previous installation never
+    had (a release that renames its artifact) are removed instead: the ledger
+    must not come to describe files that do not exist.
+    """
+    for target, backup in backups.items():
+        _write_private(target, Path(backup).read_bytes())
+    for target in created:
+        Path(target).unlink(missing_ok=True)
+
+
+def _discard_unit(service_name):
+    """Best-effort removal of a unit this run registered but never recorded.
+
+    A first install that dies after registering its unit would otherwise leave
+    it enabled and running outside the ledger, where worker.remove() never
+    looks. Failing to remove it must not replace the install error itself.
+    """
+    try:
+        remove_user_unit(service_name)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def install(release, host, name, role, token_file, *, python=None, service=True,
             project_dir=None, image=None):
+    """Install or update a Verifier Worker.
+
+    An install whose name is already in the ledger is an update: it replaces
+    the artifact bytes and the token copy the running service starts with. Both
+    are snapshotted first, because a failed registration must leave that
+    service with the bytes its surviving ledger row describes; only a first
+    install (no row) has nothing to restore and removes what it created.
+
+    ``restart`` is the last install step, so a failed registration never leaves
+    the new definition started; the only failure after registration is the
+    ledger write, and that case restarts once (best effort) so the live process
+    also runs the restored bytes. A failed restart step has already stopped the
+    old unit, so the rollback starts it again once the old bytes are back.
+    """
     validate_host_url(host, secure_for="verifier enrollment")
     if not NAME.fullmatch(name or ""):
         raise ValueError("worker name must start with a letter/digit and use letters, digits, '.', '_' or '-'")
@@ -141,63 +198,130 @@ def install(release, host, name, role, token_file, *, python=None, service=True,
     if image is not None:
         return docker_worker.install(release, host, name, role, token_file, image=image)
 
+    # The ledger is keyed by name, so this is the row an install with the same
+    # name replaces. It decides whether a failed registration is a first
+    # install or a failed update of a service the user already runs, and it
+    # names the artifact and token bytes that service starts with today.
     previous = next((item for item in components.load()["workers"]
                      if item.get("name") == name), None)
     if previous and (previous["host"] != host or previous.get("compose_file")):
         raise ValueError("Worker name already used by a different host or deployment mode")
     project = project_directory(project_dir) if project_dir is not None else None
-    directory = worker_root(host, name)
     token = _token(token_file)
     manifest = _manifest(release)
+    data = _artifact(release, manifest)
+    directory = worker_root(host, name)
+    existed = directory.is_dir()
+    directory.mkdir(parents=True, exist_ok=True)
     artifact = directory / manifest["artifact"]
-    _write_private(artifact, _artifact(release, manifest))
     token_path = directory / "token"
-    _write_private(token_path, token.encode("utf-8"))
-    os.chmod(token_path, 0o600) if os.name != "nt" else None
-    argv = _argv(manifest, python or sys.executable, artifact, host, token_path, project)
-    service_name = "proofmesh-worker-" + name if service else ""
-    entry = {
-        "name": name,
-        "role": role,
-        "host": host,
-        "version": manifest["worker_version"],
-        "artifact": str(artifact),
-        "sha256": manifest["files"][manifest["artifact"]]["sha256"],
-        "token_file": str(token_path),
-        "argv": argv,
-        "python": python or sys.executable,
-        "service": service_name,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    }
-    if project is not None:
-        # Absolute Worker cwd: systemd gets it as WorkingDirectory=, and platforms
-        # without a unit (Windows/manual) keep it here as the launch configuration.
-        entry["project_dir"] = str(project)
-    if service:
-        extra = {} if project is None else {"working_directory": str(project)}
+    old_artifact = Path(previous["artifact"]) if previous and previous.get("artifact") else None
+    old_token = Path(previous["token_file"]) if previous and previous.get("token_file") else None
+    staging = tempfile.TemporaryDirectory(prefix=".proofmesh-rollback-", dir=directory)
+    try:
+        # The same-name update overwrites the artifact and token the running
+        # service still reads, so both are copied aside before the new bytes
+        # land. A first install has nothing to keep and takes no backup.
+        backups = {}
+        for label, path in (("artifact", old_artifact), ("token", old_token)):
+            copy = _staged_copy(staging.name, label, path)
+            if copy is not None:
+                backups[path] = copy
+        created = [target for target in (artifact, token_path)
+                   if not os.path.lexists(target)]
+        registered = False
+        service_name = ""
         try:
-            registered = register_user_unit(service_name, f"ProofMesh Worker {name}", argv, **extra)
-        except (OSError, subprocess.SubprocessError):
-            registered = False
-        if not registered:
-            if previous is not None and previous.get("service"):
-                # This run was updating a Worker that already had a service.
-                # register_user_unit() has just put the previous definition and
-                # its autostart link back, so the unit on disk is the one the
-                # old ledger row points at. Keep that row untouched (service,
-                # artifact, token and project_dir) and fail loudly: rewriting it
-                # as manual would hide the restored unit from worker.remove()/
-                # --uninstall, leaving it enabled outside the ledger.
-                raise ValueError(
-                    f"未能更新 Verifier Worker {name} 的用户服务：systemd 拒绝了新的单元定义，"
-                    "已恢复上一个单元及其原来的自启状态；账本仍保留原来的服务记录。"
-                    "请检查 systemd --user 后重试安装。")
-            # A first install (no row, or a row that was already manual) falls
-            # back to the documented manual mode instead of failing the install.
-            entry["service"] = ""
-            entry["manual"] = True
-    _record(entry)
-    return entry
+            _write_private(artifact, data)
+            _write_private(token_path, token.encode("utf-8"))
+            os.chmod(token_path, 0o600) if os.name != "nt" else None
+            argv = _argv(manifest, python or sys.executable, artifact, host, token_path, project)
+            service_name = "proofmesh-worker-" + name if service else ""
+            entry = {
+                "name": name,
+                "role": role,
+                "host": host,
+                "version": manifest["worker_version"],
+                "artifact": str(artifact),
+                "sha256": manifest["files"][manifest["artifact"]]["sha256"],
+                "token_file": str(token_path),
+                "argv": argv,
+                "python": python or sys.executable,
+                "service": service_name,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if project is not None:
+                # Absolute Worker cwd: systemd gets it as WorkingDirectory=, and
+                # platforms without a unit (Windows/manual) keep it here as the
+                # launch configuration.
+                entry["project_dir"] = str(project)
+            if service:
+                extra = {} if project is None else {"working_directory": str(project)}
+                try:
+                    registered = register_user_unit(
+                        service_name, f"ProofMesh Worker {name}", argv, **extra)
+                except (OSError, subprocess.SubprocessError):
+                    registered = False
+                if not registered:
+                    if previous is not None and previous.get("service"):
+                        # This run was updating a Worker that already had a
+                        # service. register_user_unit() has just put the
+                        # previous definition and its autostart link back, so
+                        # the unit on disk is the one the old ledger row points
+                        # at. Keep that row untouched (service, artifact, token
+                        # and project_dir) and fail loudly: rewriting it as
+                        # manual would hide the restored unit from
+                        # worker.remove()/--uninstall, leaving it enabled
+                        # outside the ledger.
+                        raise ValueError(
+                            f"未能更新 Verifier Worker {name} 的用户服务：systemd 拒绝了新的单元定义，"
+                            "已恢复上一个单元及其原来的自启状态，并写回旧制品与旧 token 字节；"
+                            "账本仍保留原来的服务记录。请检查 systemd --user 后重试安装。")
+                    # A first install (no row, or a row that was already manual)
+                    # falls back to the documented manual mode instead of
+                    # failing the install; its files are what manual mode runs.
+                    entry["service"] = ""
+                    entry["manual"] = True
+            _record(entry)
+            return entry
+        except BaseException:
+            _restore_files(backups, created)
+            owns_unit = previous is not None and previous.get("service")
+            if registered and service_name:
+                if owns_unit:
+                    # register_user_unit() returned True, so the new definition
+                    # is installed, enabled and already restarted: the live
+                    # process runs the new bytes while the disk just went back
+                    # to the old release. The only step after registration is
+                    # the ledger write, so this is the one rollback that needs
+                    # one best-effort restart to make the running service match
+                    # the surviving row again.
+                    restart_user_unit(service_name)
+                else:
+                    # No surviving ledger row owns a unit (a first install, or a
+                    # previous row that was already manual), so an enabled
+                    # leftover would be invisible to every later remove.
+                    _discard_unit(service_name)
+            elif owns_unit and service_name and user_unit_status(service_name) in (
+                    "inactive", "failed"):
+                # Registration failed and register_user_unit() restored the old
+                # definition. A failed `restart` step has already stopped the old
+                # process (systemd stops before it starts), so start it again on
+                # the restored bytes. The other failing steps never stopped it,
+                # and restarting a healthy service that systemd just refused to
+                # start could stop it for good, which is why it is probed first.
+                restart_user_unit(service_name)
+            raise
+    finally:
+        staging.cleanup()
+        if not existed:
+            # A first install that failed leaves a directory that only held this
+            # run's files: drop it instead of an empty managed path. Temporary
+            # errors keep the directory, exactly like remove() does.
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
 
 
 def update(release, name=None, *, restart=False):
