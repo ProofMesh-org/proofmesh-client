@@ -49,7 +49,7 @@ Client 只提供成员侧功能：远程 MCP、成员 CLI、Agent 配置、Prove
 
 ### Docker Verifier 接入
 
-已安装 Docker 和 Compose 的参与者可以从团队 Host 运行安装向导，选择 Verifier 和 Docker。只安装 Verifier 时可运行：
+已安装 Python 3.11+、Docker 和 Compose 的参与者可以从团队 Host 运行安装向导，选择 Verifier 和 Docker。只安装 Verifier 时可运行：
 
 ```sh
 curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- --role verifier --verifier-mode docker
@@ -57,7 +57,7 @@ curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- --role verifier --verifier-mod
 
 此入口只启动一个 `verifier` 服务并连接邀请中的远端 Host。Host、Web 和 PostgreSQL 由团队服务器运行。
 
-向导拉取官方 Goldbach basic 镜像，按 digest 运行 Mathlib 编译预检，再把设备令牌写入只对 Worker 可读的容器凭据卷并启动 Compose。首次下载或 GitHub 设备登录可能需要等待。容器启动后，Host 自检和权限决定能领取的作业。Docker 模式默认使用镜像内的 Worker；指定 `--worker-release` 可覆盖该制品。
+向导拉取官方 Goldbach basic 镜像 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`，按 digest 运行 Mathlib 编译预检，再把设备令牌写入只对 Worker 可读的容器凭据卷并启动 Compose。首次下载或 GitHub 设备登录可能需要等待。容器启动后，Host 自检和权限决定能领取的作业。Docker 模式默认使用镜像内的 Worker；指定 `--worker-release` 可覆盖该制品。
 
 ### 与 Verifier 同机部署
 

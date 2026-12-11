@@ -662,3 +662,25 @@ def test_docker_probe_uses_pulled_digest_and_checks_grh_before_registration(monk
     assert calls[0][0] == ["docker", "pull", docker_worker.IMAGE]
     assert calls[1][0][-4:] == [reference, "env", "lean", "--stdin"]
     assert "DirichletCharacter" in calls[1][1]["input"] and "GRH → GRH" in calls[1][1]["input"]
+
+
+def test_default_docker_install_reuses_local_identity_and_only_runs_verifier(tmp_path, monkeypatch):
+    from proofmesh_client import docker_worker
+
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: None)
+    token = tmp_path / "fixture-token"
+    token.write_text("fixture")
+    def installed(directory):
+        directory.mkdir(exist_ok=True)
+        file = docker_worker.start("https://team.example", directory, token,
+                                   "fixture-image", "draft_verifier")
+        return json.loads(file.read_text())
+
+    first = installed(tmp_path / "first")
+    assert installed(tmp_path / "first")["name"] == first["name"]
+    assert installed(tmp_path / "second")["name"] != first["name"]
+    assert set(first["services"]) == {"verifier"}
+    service = first["services"]["verifier"]
+    assert "depends_on" not in service and "ports" not in service
+    assert "--url" in service["command"] and "https://team.example" in service["command"]
+    assert "healthcheck" in service
