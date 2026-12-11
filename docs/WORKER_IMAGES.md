@@ -117,6 +117,13 @@ Docker 模式消费的是**已发布的参与者镜像** `ghcr.io/proofmesh-org/
 5. **拉起与验证**：`docker compose -f <path> up -d --pull always`，然后轮询
    `docker compose ps --format json` 直到 `running`，超时 120s；失败时 `down` 清掉本次
    创建的容器。容器日志不原样输出（可能含凭据），只给 `docker compose logs` 指引。
+6. **更新与回滚**：`worker update`（以及安装器对同名项目的重跑）先把候选配置写成同目录的
+   `compose.next.yml`，用同一 project 名执行
+   `up -d --pull always --force-recreate` 并轮询到 `running`；成功后才用 `os.replace`
+   把它发布成 `compose.yml` 并更新账本。任一步失败都用**旧 `compose.yml`** 重新
+   `up -d` 还原旧服务，**不执行 `down`**，账本保持旧版本；只有首次安装失败才 `down`
+   掉本次创建的容器。因此一次失败的更新既不会停掉正在运行的旧实例，也不会让磁盘上的
+   配置抢先变成没跑起来的候选版本。
 
 > 容器以镜像用户 `verifier`（uid 1000）运行，而受管 token 是 0600。安装器用户 uid 与
 > 1000 不一致时容器读不到 token；部署验证会失败并在错误里点名这条原因。
