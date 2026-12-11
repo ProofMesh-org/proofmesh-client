@@ -189,13 +189,18 @@ def register_user_unit(name, description, argv, *, working_directory=None):
         temporary.unlink(missing_ok=True)
     enable_attempted = False
     failed_step = ""
-    for step in ("daemon-reload", "enable", "restart"):
+    # Only enable and restart take a unit argument. `systemctl --user
+    # daemon-reload` rejects one ("too many arguments") and exits non-zero, so
+    # passing the unit there made every install fail at the first step and fall
+    # back to a manual Worker before enable/restart ever ran.
+    steps = (("daemon-reload", ()), ("enable", (path.name,)), ("restart", (path.name,)))
+    for step, arguments in steps:
         if step == "enable":
             # Set before the call: a failed enable may still have created part
             # of the autostart link, and a disabled unit must not keep it.
             enable_attempted = True
         try:
-            _systemctl(step, path.name)
+            _systemctl(step, *arguments)
         except (OSError, subprocess.SubprocessError):
             # The failing step is known here, and every step needs the same
             # recovery: never trade a working queued service for a half
