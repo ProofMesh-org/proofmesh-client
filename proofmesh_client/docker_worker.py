@@ -7,11 +7,7 @@ import uuid
 IMAGE = "ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1"
 
 
-GRH_PROBE = """import Mathlib
-example : let GRH := ∀ (D : ℕ) [NeZero D] (χ : DirichletCharacter ℂ D) (z : ℂ),
-    0 < z.re → z.re < 1 → χ.LFunction z = 0 → z.re = 1/2
-  GRH → GRH := fun h => h
-"""
+MATHLIB_PROBE = "import Mathlib\nexample : Nat.Prime 2 := Nat.prime_two\n"
 
 
 def compose(file, *args, **kwargs):
@@ -29,7 +25,7 @@ def prepare_image():
             raise ValueError(f"No registry digest found for {IMAGE}")
         # Exercise the actual container library before enrolling or rotating a device.
         subprocess.run(["docker", "run", "--rm", "-i", "--network", "none", "--entrypoint", "lake",
-                        pinned, "env", "lean", "--stdin"], input=GRH_PROBE,
+                        pinned, "env", "lean", "--stdin"], input=MATHLIB_PROBE,
                        text=True, check=True)
         return pinned
     except subprocess.CalledProcessError as exc:

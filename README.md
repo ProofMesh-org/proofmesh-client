@@ -57,7 +57,7 @@ curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- --role verifier --verifier-mod
 
 此入口只启动一个 `verifier` 服务并连接邀请中的远端 Host。Host、Web 和 PostgreSQL 由团队服务器运行。
 
-向导拉取官方 Goldbach basic 镜像 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`，按 digest 运行 Mathlib 编译预检，再把设备令牌写入只对 Worker 可读的容器凭据卷并启动 Compose。首次下载或 GitHub 设备登录可能需要等待。容器启动后，Host 自检和权限决定能领取的作业。Docker 模式默认使用镜像内的 Worker；指定 `--worker-release` 可覆盖该制品。
+向导拉取官方 Lean + Mathlib L1 镜像 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`，按 digest 运行 Mathlib 编译预检，再把设备令牌写入只对 Worker 可读的容器凭据卷并启动 Compose。首次下载或 GitHub 设备登录可能需要等待。容器启动后，Host 自检和权限决定能领取的作业。Docker 模式默认使用镜像内的 Worker；指定 `--worker-release` 可覆盖该制品。
 
 ### 与 Verifier 同机部署
 

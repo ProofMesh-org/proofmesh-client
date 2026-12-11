@@ -651,7 +651,7 @@ def test_worker_release_keeps_https_base_and_local_directory(value, is_url, monk
         assert source == Path(value)
 
 
-def test_docker_probe_uses_pulled_digest_and_checks_grh_before_registration(monkeypatch):
+def test_docker_probe_uses_pulled_digest_and_checks_mathlib_before_registration(monkeypatch):
     from proofmesh_client import docker_worker
 
     reference = docker_worker.IMAGE.split(":")[0] + "@sha256:" + "b" * 64
@@ -661,7 +661,7 @@ def test_docker_probe_uses_pulled_digest_and_checks_grh_before_registration(monk
     assert docker_worker.prepare_image() == reference
     assert calls[0][0] == ["docker", "pull", docker_worker.IMAGE]
     assert calls[1][0][-4:] == [reference, "env", "lean", "--stdin"]
-    assert "DirichletCharacter" in calls[1][1]["input"] and "GRH → GRH" in calls[1][1]["input"]
+    assert "import Mathlib" in calls[1][1]["input"] and "Nat.prime_two" in calls[1][1]["input"]
 
 
 def test_default_docker_install_reuses_local_identity_and_only_runs_verifier(tmp_path, monkeypatch):
