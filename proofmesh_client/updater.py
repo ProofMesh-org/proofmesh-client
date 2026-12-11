@@ -22,6 +22,7 @@ from zipfile import BadZipFile, ZipFile
 
 from . import __version__
 from .http_transport import build_opener
+from .service import has_systemctl
 from .stdio import NoRedirect
 from .validation import validate_host_url
 
@@ -223,8 +224,11 @@ def download_archive(url, token, expected):
 
 
 def restart_service(target):
-    """Restart the per-profile user service when one is installed (Linux)."""
-    if os.name == "nt":
+    """Restart the per-profile user service when systemd can run it."""
+    if not has_systemctl():
+        # macOS ships no systemd and Windows registers a scheduled task, so
+        # there is no unit to restart. Probe the platform (CONTRIBUTING) instead
+        # of failing on a missing systemctl binary.
         return False
     name = "proofmesh-" + Path(target).parent.name
     try:
