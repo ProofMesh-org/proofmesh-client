@@ -204,6 +204,13 @@ def update(release, name=None, *, restart=False):
     entries = [item for item in components.load()["workers"] if name is None or item.get("name") == name]
     if not entries:
         raise ValueError("no matching Verifier Worker is installed")
+    if release is None:
+        for current in entries:
+            if not current.get("compose_file"):
+                raise ValueError("provide --release to update a directly installed Worker")
+            if current.get("bundle_override"):
+                raise ValueError("provide --release to update a custom Worker bundle")
+
     results = []
     for current in entries:
         if current.get("compose_file"):
@@ -211,8 +218,6 @@ def update(release, name=None, *, restart=False):
             # `up -d --pull always` is how a new release (or a refreshed tag) lands.
             results.append(docker_worker.update(current, release))
             continue
-        if release is None:
-            raise ValueError("provide --release to update a directly installed Worker")
         manifest = _manifest(release)
         artifact = _artifact(release, manifest)
         expected = manifest["files"][manifest["artifact"]]["sha256"]

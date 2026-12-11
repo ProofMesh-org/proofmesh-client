@@ -49,6 +49,35 @@ def test_worker_install_writes_private_token_and_ledger(root, tmp_path):
     assert any(row["type"] == "worker" and row["name"] == "gpu-1" for row in rows)
 
 
+@pytest.mark.parametrize("requires_release, message", [
+    ({"name": "direct"}, "directly installed Worker"),
+    ({"name": "override", "compose_file": "override.yml", "bundle_override": True},
+     "custom Worker bundle"),
+])
+@pytest.mark.parametrize("image_first", [True, False])
+def test_worker_update_requires_release_before_any_redeploy(
+        root, monkeypatch, requires_release, message, image_first):
+    image_worker = {"name": "image", "compose_file": "image.yml"}
+    entries = [image_worker, requires_release] if image_first else [requires_release, image_worker]
+    for entry in entries:
+        components.upsert_worker(entry)
+    redeploys = []
+
+    def redeploy(entry, source):
+        redeploys.append((entry, source))
+        return entry
+
+    monkeypatch.setattr(worker.docker_worker, "update", redeploy)
+
+    with pytest.raises(ValueError, match=f"provide --release to update a {message}"):
+        worker.update(None)
+
+    assert redeploys == []
+    assert components.load()["workers"] == entries
+    assert worker.update(None, name="image") == [image_worker]
+    assert redeploys == [(image_worker, None)]
+
+
 def test_worker_update_retries_a_failed_restart(root, tmp_path, monkeypatch, capsys):
     token = tmp_path / "token"
     token.write_text("verifier-token\n")
