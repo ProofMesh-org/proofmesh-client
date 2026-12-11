@@ -966,7 +966,7 @@ def main(argv=None):
         except (ValueError, AttributeError):
             message = exc.reason
         print(f"Host HTTP {exc.code}: {message}", file=sys.stderr)
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f"proofmesh-client: {exc}", file=sys.stderr)
     return 1
 

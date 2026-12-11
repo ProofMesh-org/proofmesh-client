@@ -12,7 +12,6 @@ macOS machine.
 
 import shutil
 import subprocess
-import types
 
 import pytest
 
@@ -67,11 +66,68 @@ def test_remove_user_unit_keeps_the_unit_when_the_stop_fails(no_systemd, monkeyp
     def refuse(*args, **kwargs):
         raise subprocess.TimeoutExpired(cmd="systemctl", timeout=30)
 
-    monkeypatch.setattr(service, "subprocess", types.SimpleNamespace(
-        run=refuse, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError))
+    monkeypatch.setattr(service.subprocess, "run", refuse)
     with pytest.raises(subprocess.TimeoutExpired):
         service.remove_user_unit("proofmesh-worker-gpu-1")
     assert unit.exists()
+
+
+@pytest.mark.parametrize(
+    ("failed_command", "expected_commands"),
+    [
+        ("stop", ["stop"]),
+        ("disable", ["stop", "disable"]),
+        ("daemon-reload", ["stop", "disable", "daemon-reload"]),
+    ],
+)
+def test_remove_user_unit_keeps_the_unit_on_nonzero_exit(
+    no_systemd, monkeypatch, failed_command, expected_commands,
+):
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+    units = units_dir(no_systemd)
+    units.mkdir(parents=True)
+    unit = units / "proofmesh-worker-gpu-1.service"
+    definition = b"[Service]\nExecStart=/bin/false\n"
+    unit.write_bytes(definition)
+    called = []
+
+    def run(command, *, check=False, **_):
+        verb = command[3] if command[2] == "--no-reload" else command[2]
+        called.append(verb)
+        if verb == "daemon-reload":
+            assert not unit.exists()
+        result = subprocess.CompletedProcess(command, int(verb == failed_command))
+        if check:
+            result.check_returncode()
+        return result
+
+    monkeypatch.setattr(service.subprocess, "run", run)
+    with pytest.raises(subprocess.CalledProcessError):
+        service.remove_user_unit("proofmesh-worker-gpu-1")
+    assert called == expected_commands
+    assert unit.read_bytes() == definition
+
+    called.clear()
+    failed_command = None
+    assert service.remove_user_unit("proofmesh-worker-gpu-1") is True
+    assert called == ["stop", "disable", "daemon-reload"]
+    assert not list(units.iterdir())
+
+
+def test_remove_user_unit_accepts_an_already_removed_unit(no_systemd, monkeypatch):
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+    called = []
+
+    def run(command, *, check=False, **_):
+        called.append(command[2])
+        result = subprocess.CompletedProcess(command, 5 if command[2] == "stop" else 0)
+        if check:
+            result.check_returncode()
+        return result
+
+    monkeypatch.setattr(service.subprocess, "run", run)
+    assert service.remove_user_unit("proofmesh-worker-gpu-1") is True
+    assert called == ["stop", "daemon-reload"]
 
 
 def test_register_service_refuses_without_systemd(no_systemd):

@@ -7,6 +7,7 @@ independent from the client process.
 
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import shutil
 import subprocess
 
@@ -55,21 +56,40 @@ def register_user_unit(name, description, argv):
 
 
 def remove_user_unit(name):
-    """Stop and delete a systemd --user unit; True once the unit file is gone."""
+    """Stop and delete a systemd --user unit; raise if removal must be retried."""
     path = unit_dir() / (name + ".service")
     if not has_systemctl():
         # macOS has no systemd user session: drop a leftover unit file that
         # nothing can run, without asking systemctl to do it.
         path.unlink(missing_ok=True)
         return True
-    # A unit that does not stop keeps its file: the caller then leaves the
-    # worker in place instead of dropping a still running process.
-    for args in (["stop", path.name], ["disable", path.name]):
-        subprocess.run(["systemctl", "--user", *args], check=False, timeout=30,
+    def systemctl(*args):
+        subprocess.run(["systemctl", "--user", *args], check=True, timeout=30,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    path.unlink(missing_ok=True)
-    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, timeout=30,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    try:
+        systemctl("stop", path.name)
+    except subprocess.CalledProcessError as error:
+        # systemctl stop returns 5 when the unit is not installed. Accept it
+        # only if the local unit has already been removed.
+        if error.returncode != 5 or os.path.lexists(path):
+            raise
+    else:
+        systemctl("--no-reload", "disable", path.name)
+
+    if not os.path.lexists(path):
+        systemctl("daemon-reload")
+        return True
+
+    # Keep the original file until the manager has reloaded the new state,
+    # so another invocation can retry if the reload fails.
+    with TemporaryDirectory(prefix=".proofmesh-remove-", dir=path.parent) as directory:
+        backup = path.rename(Path(directory) / path.name)
+        try:
+            systemctl("daemon-reload")
+        except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
+            backup.replace(path)
+            raise
     return True
 
 
