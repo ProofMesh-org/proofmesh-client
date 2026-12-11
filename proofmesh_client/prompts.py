@@ -63,8 +63,14 @@ def _fill(text, agent, tier):
     return text.replace("{agent}", agent).replace("{tier}", tier)
 
 
+def _normalize_newlines(text):
+    """Normalize CRLF (and lone CR) to LF so checkouts and TOML cannot leak CR."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def parse(text, source="builtin"):
     """Parse prompt TOML and reject unknown tier keys and non-string text."""
+    text = _normalize_newlines(text)
     try:
         document = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
@@ -91,14 +97,15 @@ def parse(text, source="builtin"):
 
 
 def builtin_text():
-    """Return the packaged default TOML, also inside the ``client.pyz`` zipapp."""
+    """Return the packaged default TOML as LF text, also inside the ``client.pyz`` zipapp."""
     try:
         data = pkgutil.get_data(__package__, DEFAULTS_NAME)
     except OSError as exc:
         raise ValueError(f"cannot read the built-in {DEFAULTS_NAME}: {exc}") from exc
     if data is None:
         raise ValueError(f"the built-in {DEFAULTS_NAME} is missing from this installation")
-    return data.decode("utf-8")
+    # A Windows checkout or archive may carry CRLF; the prompt must stay LF.
+    return _normalize_newlines(data.decode("utf-8"))
 
 
 def global_path():

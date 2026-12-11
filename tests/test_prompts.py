@@ -241,7 +241,8 @@ def test_cli_prover_prompt_init_show_and_force(capsys, prompt_root):
     status, output = _run(capsys, ["prover-prompt", "init"])
     assert status == 0
     assert output.out.strip() == str(path)
-    assert path.read_text(encoding="utf-8") == prompts.builtin_text()
+    assert path.read_bytes().decode("utf-8").splitlines() == prompts.builtin_text().splitlines()
+    assert b"\r" not in path.read_bytes()
     if os.name != "nt":
         assert path.stat().st_mode & 0o777 == 0o600
 
@@ -273,4 +274,39 @@ def test_cli_prover_prompt_init_show_and_force(capsys, prompt_root):
 
     status, output = _run(capsys, ["prover-prompt", "init", "--force"])
     assert status == 0
-    assert path.read_text(encoding="utf-8") == prompts.builtin_text()
+    assert path.read_bytes().decode("utf-8").splitlines() == prompts.builtin_text().splitlines()
+    assert b"\r" not in path.read_bytes()
+
+
+def test_builtin_text_is_lf(prompt_root):
+    assert "\r" not in prompts.builtin_text()
+
+
+def test_init_and_show_stay_lf_when_package_data_has_crlf(capsys, prompt_root, monkeypatch):
+    lf = prompts.builtin_text()
+    crlf = lf.replace("\n", "\r\n").encode("utf-8")
+    # A Windows checkout or archive can hand the package CRLF bytes.
+    monkeypatch.setattr(prompts.pkgutil, "get_data", lambda package, name: crlf)
+    status, output = _run(capsys, ["prover-prompt", "init"])
+    assert status == 0
+    path = prompt_root / prompts.CONFIG_NAME
+    raw = path.read_bytes()
+    assert b"\r" not in raw
+    assert raw.decode("utf-8") == lf
+    expected = prompts.resolve().body("p-9", "S")
+    status, output = _run(capsys, ["prover-prompt", "show", "--tier", "S", "--agent", "p-9"])
+    assert status == 0
+    assert "\r" not in output.out
+    assert output.out.rstrip("\n") == expected
+
+
+def test_crlf_config_text_is_normalized(prompt_root):
+    lf = prompts.builtin_text()
+    config = prompts.parse(lf.replace("\n", "\r\n"), "crlf.toml")
+    assert "\r" not in config.build("p-7", "S", {"node_id": "n"})
+    path = prompt_root / prompts.CONFIG_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes('[common]\r\ntext = "C"\r\n[tiers]\r\nS = "S"\r\n'.encode("utf-8"))
+    resolved = prompts.resolve()
+    assert resolved.source == str(path)
+    assert "\r" not in resolved.build("p", "S", {"node_id": "n"})

@@ -682,7 +682,7 @@ def prover_prompt_command(args):
         path = prompts.global_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            atomic_write(path, prompts.builtin_text(), replace=args.force)
+            atomic_write(path, prompts.builtin_text(), replace=args.force, newline="\n")
         except FileExistsError:
             print(f"{path} already exists; pass --force to overwrite it", file=sys.stderr)
             return 2
