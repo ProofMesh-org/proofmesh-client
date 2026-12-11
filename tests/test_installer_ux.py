@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import types
 from pathlib import Path
 
@@ -662,3 +663,89 @@ def test_worker_release_keeps_https_base_and_local_directory(value, is_url, monk
     else:
         assert source == Path(value)
 
+
+# The CI matrix runs this suite on macos-latest too: POSIX without systemd.
+# These cases model that host on every runner by overriding the probe
+# (CONTRIBUTING.md), so the Linux legs exercise the macOS branch as well
+# instead of skipping it.
+@pytest.fixture
+def macos(monkeypatch):
+    """Model macOS: sys.platform is darwin and no systemctl binary exists."""
+    if os.name == "nt":
+        # A Windows host cannot stand in for POSIX: there os.name selects the
+        # DPAPI store and msvcrt locks, so these cases would run another product
+        # branch. The macOS leg runs them natively instead.
+        pytest.skip("Windows 的 os.name 会改走 DPAPI/msvcrt 分支，无法模拟 POSIX 主机")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(service, "has_systemctl", lambda: False)
+    monkeypatch.setattr(client_setup, "has_systemctl", lambda: False)
+
+
+def test_macos_wizard_skips_the_verifier_and_still_installs_planner(
+        macos, sandbox, fake_host, monkeypatch, capsys):
+    """macOS offers Planner, interactive Prover and Verifier: no Prover entry."""
+    monkeypatch.setattr(client_setup.agent_discovery, "discover",
+                        lambda: [_agent(sandbox.tmp_path)])
+    _patch_install_writes(monkeypatch)
+    monkeypatch.setattr(client_setup, "_stdin_interactive", lambda: True)
+    monkeypatch.setattr(client_setup, "probe_verifier_environment",
+                        lambda: _environment(lean=True))
+    monkeypatch.setattr(client_setup, "ask_lean_directory", lambda *, automatic: None)
+    # No Prover entry, so 1 is Planner and 3 is Verifier.
+    answers = ["", "1,3", "", "1", "y"]
+    monkeypatch.setattr(client_setup, "_readline", lambda prompt: answers.pop(0))
+    fake_host.roles = ["planner", "draft_verifier"]
+    with fake_host as host:
+        status = client_setup.main(["install", host.origin, "--with-verifier",
+                                    "--worker-release", str(_release(sandbox.tmp_path)),
+                                    "--worker-name", "gpu-1"])
+    output = capsys.readouterr().out
+    assert status == 0, output
+    assert "当前平台仅支持交互式 MCP" in output  # the platform limit is stated
+    assert "已按跳过处理" in output
+    roles = [json.loads(path.read_text(encoding="utf-8"))["role"]
+             for path in client_setup.profile_root().glob("*/profile.json")]
+    assert roles == ["planner"]
+    assert components.load()["workers"] == []
+    units = Path(os.environ["XDG_CONFIG_HOME"]) / "systemd/user"
+    assert list(units.glob("proofmesh-worker-*.service")) == []
+
+
+def test_macos_yes_refuses_the_background_prover(macos, sandbox, fake_host, monkeypatch,
+                                                 capsys):
+    """#20: no background service, so the Prover role is refused, not degraded."""
+    monkeypatch.setattr(client_setup.agent_discovery, "discover",
+                        lambda: [_agent(sandbox.tmp_path)])
+    _patch_install_writes(monkeypatch)
+    fake_host.roles = ["planner", "prover"]
+    with fake_host as host:
+        status = client_setup.main(["install", host.origin, "--yes", "--role", "prover",
+                                    "--model", "gpt-5.4"])
+    captured = capsys.readouterr()
+    # 1 is "refused or failed"; 2 would claim the installer did nothing on
+    # purpose, which is the preview branch, not a platform rejection.
+    assert status == 1, captured.out + captured.err
+    assert "当前平台仅支持交互式 MCP" in captured.out
+    assert "当前平台不支持后台 Prover 服务" in captured.err
+    assert list(client_setup.profile_root().glob("*/profile.json")) == []
+    assert components.load()["clients"] == []
+
+
+def test_macos_verifier_worker_reports_a_manual_service(macos, sandbox, fake_host,
+                                                        monkeypatch, capsys):
+    """A Worker install without a service unit says "manual", never silently."""
+    _patch_install_writes(monkeypatch, fake_services=False)
+    monkeypatch.setattr(client_setup, "probe_verifier_environment",
+                        lambda: _environment(docker=True))
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        status = client_setup.main(["install", host.origin, "--yes", "--role", "verifier",
+                                    "--worker-release", str(_release(sandbox.tmp_path)),
+                                    "--worker-name", "gpu-1"])
+    output = capsys.readouterr().out
+    assert status == 0, output
+    assert "手动启动" in output
+    worker = components.load()["workers"][0]
+    assert worker["service"] == "" and worker["manual"] is True
+    units = Path(os.environ["XDG_CONFIG_HOME"]) / "systemd/user"
+    assert not units.exists()
