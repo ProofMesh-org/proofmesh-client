@@ -419,3 +419,55 @@ def install(*, release, host, name, role, token_file, image=None):
     _start(entry)
     components.upsert_worker(entry)
     return entry
+
+
+def update(entry, release):
+    """Redeploy an installed Docker Worker, possibly from a newer release.
+
+    The image reference comes from the new hand-off when it declares one for the
+    tier, otherwise the installed reference is kept. The project is always
+    re-raised with ``--pull always``: that is this mode's "restart".
+    """
+    from .worker import read_token_file, release_manifest
+
+    manifest = release_manifest(release)
+    runtime = manifest.get("runtime")
+    images = runtime.get("images") if isinstance(runtime, dict) else None
+    key = TIER_IMAGE_KEYS.get(tier_of(manifest))
+    declared = images.get(key) if isinstance(images, dict) and key else None
+    reference = declared if isinstance(declared, str) and declared.strip() else entry.get("image")
+    written = write_project(name=entry["name"], host=entry["host"], manifest=manifest,
+                            token=read_token_file(entry["token_file"]), image=reference)
+    updated = {**_entry(name=entry["name"], role=entry["role"], host=entry["host"],
+                        manifest=manifest, written=written)}
+    _start(updated)
+    components.upsert_worker(updated, previous=entry)
+    return {"name": updated["name"], "version": updated["version"],
+            "updated": updated["version"] != entry.get("version")
+                       or updated["image"] != entry.get("image"),
+            "redeployed": True, "ok": True, "mode": "docker", "service": ""}
+
+
+def remove_directory(name):
+    """Delete the managed project directory (compose file and token copy)."""
+    target = directory(name)
+    if target.parent != verifier_root(name).parent:
+        raise ValueError("refusing to remove a directory outside the managed root")
+    shutil.rmtree(target, ignore_errors=True)
+    return target
+
+
+def remove(entry):
+    """Stop the Compose project and delete the managed directory.
+
+    The stop comes first: a project that does not stop keeps its directory, its
+    token copy and its ledger record, exactly like a Worker unit that does not
+    stop (issue #20).
+    """
+    compose_file, project = entry["compose_file"], entry["project"]
+    result = _compose(["down"], compose_file=compose_file, project=project)
+    if result.returncode != 0:
+        raise ComposeError(
+            f"无法停止 Compose 项目 {project}；受管目录与账本已保留。\n"
+            f"请手动执行 docker compose -f {compose_file} -p {project} down 后重试")
+    remove_directory(entry["name"])

@@ -750,7 +750,19 @@ def uninstall_agents(host):
         if service and unregister_service(service):
             services += 1
     worker_services = 0
+    stopped_containers = 0
+    kept_containers = []
     for item in workers:
+        if item.get("mode") == "docker":
+            # Stop what this install started before dropping any record: a
+            # project that will not stop keeps its directory, token and ledger.
+            try:
+                from . import verifier_container
+                verifier_container.remove(item)
+                stopped_containers += 1
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                kept_containers.append((item.get("name") or "worker", str(exc)))
+            continue
         service = item.get("service") or ""
         if service and remove_user_unit(service):
             worker_services += 1
@@ -764,7 +776,10 @@ def uninstall_agents(host):
         removed, manual, skipped = agent_config.legacy_uninstall(
             discover(), host, protected_paths, protected_entries)
     components.remove_clients(host)
+    kept_names = {name for name, _ in kept_containers}
     for item in workers:
+        if item.get("name") in kept_names:
+            continue
         components.remove_worker(item["name"])
     for path in restored:
         print(f"已撤销 Agent 配置：{_display_path(path)}")
@@ -781,21 +796,28 @@ def uninstall_agents(host):
               f"（{name or '未知条目'}；{reason}）", file=sys.stderr)
     if services:
         print(f"已移除 {services} 个客户端服务单元。")
+    if stopped_containers:
+        print(f"已停止 {stopped_containers} 个 Docker 部署的 Verifier 容器并删除受管目录。")
+    for name, message in kept_containers:
+        print(f"Docker 部署的 Verifier 容器未能停止（{name}）；" + message, file=sys.stderr)
+    host_workers = [item for item in workers if item.get("mode") != "docker"]
     if worker_services:
         print(f"已移除 {worker_services} 个 Verifier Worker 服务单元。")
-    elif workers:
-        print(f"已移除 {len(workers)} 个 Verifier Worker 组件记录（未注册服务单元）。")
+    elif host_workers:
+        print(f"已移除 {len(host_workers)} 个 Verifier Worker 组件记录（未注册服务单元）。")
     changed = bool(restored or conflicts or removed or manual or services or workers)
     if changed:
         if profiles:
             print("设备凭据已保留；重新安装会沿用设备名并轮换凭据。")
-        if workers or retained_workers:
+        if host_workers or retained_workers:
             print("Verifier Worker 的设备凭据与制品目录已保留；重新部署会沿用设备名。")
+        elif stopped_containers:
+            print("Verifier Worker 的设备凭据已保留；Compose 受管目录（含 token 副本）已删除。")
     elif profiles or retained_workers:
         print("没有需要撤销的配置或服务；设备凭据仍保留，重新安装会沿用设备名。")
     else:
         print("当前 Host 没有需要撤销的配置或服务。")
-    return 1 if conflicts or manual else 0
+    return 1 if conflicts or manual or kept_containers else 0
 
 
 ROLE_HELP = ("角色决定要写哪些配置：Planner / 交互式 Prover 只注册 MCP，"

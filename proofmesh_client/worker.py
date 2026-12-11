@@ -181,12 +181,18 @@ def install(release, host, name, role, token_file, *, python=None, service=True,
     return entry
 
 
-def update(release, name=None):
+def update(release, name=None, *, restart=False):
     entries = [item for item in components.load()["workers"] if name is None or item.get("name") == name]
     if not entries:
         raise ValueError("no matching Verifier Worker is installed")
     results = []
     for current in entries:
+        if current.get("mode") == "docker":
+            # Docker mode has no unit to restart: redeploying the project with
+            # `up -d --pull always` is how a new release (or a refreshed tag) lands.
+            from . import verifier_container
+            results.append(verifier_container.update(current, release))
+            continue
         manifest = _manifest(release)
         artifact = _artifact(release, manifest)
         expected = manifest["files"][manifest["artifact"]]["sha256"]
@@ -219,6 +225,13 @@ def update(release, name=None):
             else:
                 result["ok"] = False
                 result["error"] = "worker service did not restart; retry the update or restart it manually"
+        elif restart and service_name:
+            # `worker update --restart` forces a restart even when the artifact
+            # did not change (for example after an operator-side config edit).
+            result["restarted"] = restart_user_unit(service_name)
+            if not result["restarted"]:
+                result["ok"] = False
+                result["error"] = "worker service did not restart; retry the update or restart it manually"
         elif artifact_updated:
             result["restarted"] = False
         results.append(result)
@@ -230,6 +243,13 @@ def remove(name):
     current = next((item for item in document["workers"] if item.get("name") == name), None)
     if current is None:
         raise ValueError("Verifier Worker is not installed: " + name)
+    if current.get("mode") == "docker":
+        # The Compose project owns the container, the token copy and the
+        # artifact; stopping it first keeps a project that refuses to stop.
+        from . import verifier_container
+        verifier_container.remove(current)
+        components.remove_worker(name)
+        return current
     if current.get("service"):
         remove_user_unit(current["service"])
     directory = Path(current["artifact"]).parent
