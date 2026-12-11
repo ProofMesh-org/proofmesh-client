@@ -37,6 +37,8 @@ def archive():
                b"from proofmesh_client.__main__ import main\nraise SystemExit(main())\n")
         for path in sorted(root.glob("*.py")):
             _write(bundle, f"{PACKAGE}/{path.name}", path.read_bytes())
+        for path in sorted(root.glob("*.toml")):
+            _write(bundle, f"{PACKAGE}/{path.name}", path.read_bytes())
         for path in sorted((root / "installers").glob("*")):
             if path.is_file():
                 _write(bundle, f"{PACKAGE}/installers/{path.name}", path.read_bytes())
