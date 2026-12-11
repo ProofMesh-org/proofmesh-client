@@ -41,6 +41,7 @@ passed through ``environment``: it would otherwise show up in
 
 import json
 import os
+from pathlib import Path
 from datetime import datetime, timezone
 import re
 import shutil
@@ -68,6 +69,10 @@ DEFAULT_TIER = "basic"
 INTERPRETER = "python3"
 TOKEN_NAME = "token"
 COMPOSE_NAME = "compose.yml"
+# The update candidate. A redeploy starts this file first and only publishes it
+# as compose.yml once the container is running, so a failed update never
+# replaces the Compose revision the old container was started from.
+CANDIDATE_NAME = "compose.next.yml"
 # Inside the container. The token is a read-only file mount.
 TOKEN_TARGET = "/run/proofmesh/token"
 PROJECT_TARGET = "/project"
@@ -225,12 +230,13 @@ def _private_directory(path):
     return path
 
 
-def write_project(*, name, host, manifest, token, image=None):
-    """Write the managed project files and describe what was written.
+def _project(*, name, host, manifest, token, image=None):
+    """Render the managed project and publish its private token copy.
 
-    ``token`` is already validated by the caller (private device token file);
-    this publishes it with private permissions next to the generated
-    ``compose.yml``.
+    Returns the Compose text and every path it binds. ``write_project()`` is
+    the first-install path; an update starts the text from a candidate file and
+    only publishes it after the container is running, so the binding stays out
+    of ``compose.yml`` until the new revision is the one that runs.
     """
     tier = tier_of(manifest)
     argv = container_argv(manifest, host, tier)
@@ -239,14 +245,37 @@ def write_project(*, name, host, manifest, token, image=None):
     target = _private_directory(directory(name))
     token_path = target / TOKEN_NAME
     write_private(token_path, str(token).encode("utf-8"))
-    compose_file = target / COMPOSE_NAME
-    atomic_write(compose_file, compose_text(project=project, image=reference, argv=argv,
-                                            token_file=str(token_path)))
+    text = compose_text(project=project, image=reference, argv=argv, token_file=str(token_path))
+    return {"directory": str(target), "token": str(token_path), "project": project,
+            "image": reference, "tier": tier, "argv": argv, "text": text}
+
+
+def _written(planned):
+    """The public description of a rendered project (no Compose text)."""
+    written = {key: value for key, value in planned.items() if key != "text"}
+    written["compose"] = str(Path(planned["directory"]) / COMPOSE_NAME)
+    return written
+
+
+def _publish(planned):
+    """Write the rendered project to the managed ``compose.yml``."""
+    compose_file = Path(planned["directory"]) / COMPOSE_NAME
+    atomic_write(compose_file, planned["text"])
     if os.name != "nt":
         os.chmod(compose_file, 0o600)
-    return {"directory": str(target), "compose": str(compose_file),
-            "token": str(token_path), "project": project, "image": reference,
-            "tier": tier, "argv": argv}
+    return compose_file
+
+
+def write_project(*, name, host, manifest, token, image=None):
+    """Write the managed project files for a first install and describe them.
+
+    ``token`` is already validated by the caller (private device token file);
+    this publishes it with private permissions next to the generated
+    ``compose.yml``.
+    """
+    planned = _project(name=name, host=host, manifest=manifest, token=token, image=image)
+    _publish(planned)
+    return _written(planned)
 
 
 def _entry(*, name, role, host, manifest, written):
@@ -366,7 +395,14 @@ def _failure_message(project, compose_file, label):
         "（镜像 USER verifier 是 uid 1000），请让运行安装器的用户 uid 与镜像用户一致。")
 
 
-def _wait_running(*, compose_file, project):
+def _update_failure_message(project, compose_file, label):
+    """What a failed redeploy reports before the rollback outcome is added."""
+    return (
+        f"Compose 项目 {project} 的新配置没有进入运行状态（最后状态：{label}）。\n"
+        f"排查：docker compose -f {compose_file} -p {project} logs --tail 50")
+
+
+def _wait_running(*, compose_file, project, message=_failure_message):
     """Poll until every container of the project is running, or give up."""
     deadline = time.monotonic() + POLL_TIMEOUT
     label = "尚未创建"
@@ -376,7 +412,7 @@ def _wait_running(*, compose_file, project):
         if running:
             return label
         if broken or time.monotonic() >= deadline:
-            raise ComposeError(_failure_message(project, compose_file, label))
+            raise ComposeError(message(project, compose_file, label))
         time.sleep(POLL_INTERVAL)
 
 
@@ -388,22 +424,91 @@ def _down(compose_file, project):
         pass
 
 
+def _up(*, compose_file, project, force_recreate=False, message=_failure_message):
+    """`up -d --pull always` one revision, then verify it keeps running.
+
+    ``compose_file`` may be the candidate file: the project name is pinned with
+    ``-p``, so Compose treats both revisions as the same project and replaces
+    the running container instead of starting a second one.
+    """
+    args = ["up", "-d", "--pull", "always"]
+    if force_recreate:
+        # The candidate lives at a different path; recreate rather than let
+        # Compose decide the running container is close enough to keep.
+        args.append("--force-recreate")
+    result = _compose(args, compose_file=compose_file, project=project)
+    if result.returncode != 0:
+        raise ComposeError(message(project, compose_file, "up 返回非零"))
+    _wait_running(compose_file=compose_file, project=project, message=message)
+
+
 def _start(entry):
-    """`up -d --pull always`, then verify the container keeps running."""
+    """First install: start the project; on failure remove what this run created."""
     compose_file = entry["compose_file"]
     project = entry["project"]
     print(f"启动 Verifier 容器（Compose 项目 {project}）…", flush=True)
     try:
-        result = _compose(["up", "-d", "--pull", "always"],
-                          compose_file=compose_file, project=project)
-        if result.returncode != 0:
-            raise ComposeError(_failure_message(project, compose_file, "up 返回非零"))
-        _wait_running(compose_file=compose_file, project=project)
+        _up(compose_file=compose_file, project=project)
     except BaseException:
         # A half-started project would keep a failing container (and its
         # restart policy) around; remove exactly what this run created.
         _down(compose_file, project)
         raise
+
+
+def _restore_previous(entry):
+    """Bring the ledger's revision back up after a failed update; never raises.
+
+    ``entry["compose_file"]`` was not touched by the failed update, so this is
+    the exact revision that was running before. It must be an ``up``, never a
+    ``down``: a down would delete the old service the update has to preserve.
+    """
+    compose_file, project = entry["compose_file"], entry["project"]
+    try:
+        result = _compose(["up", "-d", "--force-recreate"],
+                          compose_file=compose_file, project=project)
+        if result.returncode != 0:
+            return False
+        _wait_running(compose_file=compose_file, project=project,
+                      message=_update_failure_message)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def _redeploy(previous, *, entry, planned):
+    """Replace a running project with a candidate revision.
+
+    The candidate is started from ``compose.next.yml`` and only published as
+    ``compose.yml`` once its container runs. A failure re-raises the old
+    revision with ``up -d`` (never ``down``) and leaves the ledger untouched, so
+    the previously healthy service and its record survive a bad update.
+    """
+    compose_file = Path(planned["directory"]) / COMPOSE_NAME
+    candidate = compose_file.with_name(CANDIDATE_NAME)
+    atomic_write(candidate, planned["text"])
+    if os.name != "nt":
+        os.chmod(candidate, 0o600)
+    project = planned["project"]
+    print(f"更新 Verifier 容器（Compose 项目 {project}）…", flush=True)
+    try:
+        _up(compose_file=candidate, project=project, force_recreate=True,
+            message=_update_failure_message)
+    except BaseException as failure:
+        restored = _restore_previous(previous)
+        candidate.unlink(missing_ok=True)
+        if not isinstance(failure, ComposeError):
+            raise
+        if restored:
+            note = "更新失败，已用上一个 compose.yml 重新启动旧服务；账本仍记录旧版本。"
+        else:
+            note = ("更新失败，并且用上一个 compose.yml 恢复旧服务也失败了；请手动执行 "
+                    f"docker compose -f {previous['compose_file']} -p "
+                    f"{previous['project']} up -d")
+        raise ComposeError(
+            f"更新 Verifier Worker 失败：{failure}\n{note}") from failure
+    os.replace(candidate, compose_file)
+    components.upsert_worker(entry, previous=previous)
 
 
 def install(*, release, host, name, role, token_file, image=None):
@@ -413,9 +518,18 @@ def install(*, release, host, name, role, token_file, image=None):
     validate_host_url(host, secure_for="verifier enrollment")
     _check_name(name)
     manifest = release_manifest(release)
-    written = write_project(name=name, host=host, manifest=manifest,
-                            token=read_token_file(token_file), image=image)
-    entry = _entry(name=name, role=role, host=host, manifest=manifest, written=written)
+    planned = _project(name=name, host=host, manifest=manifest,
+                       token=read_token_file(token_file), image=image)
+    entry = _entry(name=name, role=role, host=host, manifest=manifest, written=_written(planned))
+    previous = next((item for item in components.load()["workers"]
+                     if item.get("name") == name and item.get("mode") == "docker"), None)
+    if previous is not None:
+        # A re-run of the installer over an installed project is an update: the
+        # same candidate/rollback path keeps a failing revision from tearing
+        # down the running one.
+        _redeploy(previous, entry=entry, planned=planned)
+        return entry
+    _publish(planned)
     _start(entry)
     components.upsert_worker(entry)
     return entry
@@ -436,12 +550,11 @@ def update(entry, release):
     key = TIER_IMAGE_KEYS.get(tier_of(manifest))
     declared = images.get(key) if isinstance(images, dict) and key else None
     reference = declared if isinstance(declared, str) and declared.strip() else entry.get("image")
-    written = write_project(name=entry["name"], host=entry["host"], manifest=manifest,
-                            token=read_token_file(entry["token_file"]), image=reference)
-    updated = {**_entry(name=entry["name"], role=entry["role"], host=entry["host"],
-                        manifest=manifest, written=written)}
-    _start(updated)
-    components.upsert_worker(updated, previous=entry)
+    planned = _project(name=entry["name"], host=entry["host"], manifest=manifest,
+                       token=read_token_file(entry["token_file"]), image=reference)
+    updated = _entry(name=entry["name"], role=entry["role"], host=entry["host"],
+                     manifest=manifest, written=_written(planned))
+    _redeploy(entry, entry=updated, planned=planned)
     return {"name": updated["name"], "version": updated["version"],
             "updated": updated["version"] != entry.get("version")
                        or updated["image"] != entry.get("image"),

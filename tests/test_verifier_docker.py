@@ -56,14 +56,20 @@ if sub == "ps":
     if state in ("empty", "none"):
         print("[]")
         sys.exit(0)
-    health = os.environ.get("FAKE_DOCKER_HEALTH", "healthy")
+    healths = [item for item in os.environ.get("FAKE_DOCKER_HEALTH", "healthy").split(",") if item]
+    health = healths[min(seen, len(healths) - 1)] if healths else "none"
     row = {"Name": "fake-1", "State": state}
     if health != "none":
         row["Health"] = health
     print(json.dumps([row]))
     sys.exit(0)
 if sub == "up":
-    sys.exit(1 if os.environ.get("FAKE_DOCKER_UP_FAIL") == "1" else 0)
+    failure = os.environ.get("FAKE_DOCKER_UP_FAIL") == "1"
+    target = os.environ.get("FAKE_DOCKER_UP_FAIL_FILE")
+    if target:
+        files = [rest[index + 1] for index, item in enumerate(rest) if item == "-f"]
+        failure = failure or any(str(path).endswith(target) for path in files)
+    sys.exit(1 if failure else 0)
 if sub == "down":
     sys.exit(1 if os.environ.get("FAKE_DOCKER_DOWN_FAIL") == "1" else 0)
 sys.exit(0)
@@ -298,8 +304,13 @@ def test_failed_up_cleans_the_project_and_keeps_credentials_out_of_output(
     captured = capsys.readouterr()
     assert status == 1
     calls = fake_docker.calls()
-    assert any("up" in call for call in calls)
+    ups = [call for call in calls if "up" in call]
+    assert len(ups) == 1
+    assert ups[0][ups[0].index("-f") + 1].endswith("compose.yml")
     assert any("down" in call for call in calls)
+    # A first install has no previous revision to fall back to: no candidate
+    # file is created and the failed project is torn down, not "restored".
+    assert not list(home.rglob("compose.next.yml"))
     assert "docker compose" in captured.err and "logs" in captured.err
     assert TOKEN_VALUE not in captured.out + captured.err
     assert components.load()["workers"] == []
@@ -450,7 +461,11 @@ def test_worker_remove_stops_the_container(home, fake_docker, fake_host, monkeyp
 
 def test_worker_update_redeploys_the_compose_project(home, fake_docker, fake_host, capsys,
                                                      monkeypatch):
-    """Docker update = `up -d --pull always`, never `systemctl restart`."""
+    """Docker update = candidate `up -d --pull always`, never `systemctl restart`.
+
+    The new revision starts from compose.next.yml and only replaces compose.yml
+    once its container is running (the old file is what a failure falls back to).
+    """
     from proofmesh_client import cli, worker
 
     monkeypatch.setenv("FAKE_DOCKER_PS", "running")
@@ -468,15 +483,125 @@ def test_worker_update_redeploys_the_compose_project(home, fake_docker, fake_hos
     output = capsys.readouterr().out
     assert "compose project redeployed" in output
     assert restarts == []
-    ups = [call for call in fake_docker.calls() if "up" in call]
-    assert ups and ups[-1][ups[-1].index("up"):] == ["up", "-d", "--pull", "always"]
+    calls = fake_docker.calls()
+    ups = [call for call in calls if "up" in call]
+    assert len(ups) == 1
+    assert ups[0][ups[0].index("-f") + 1].endswith("compose.next.yml")
+    assert ups[0][ups[0].index("up"):] == ["up", "-d", "--pull", "always", "--force-recreate"]
+    assert not any("down" in call for call in calls)
 
     row = components.load()["workers"][0]
     assert row["mode"] == "docker"
     assert row["version"] == "1.1.0"
     assert row["image"] == newer_image
-    text = Path(row["compose_file"]).read_text(encoding="utf-8")
+    compose_file = Path(row["compose_file"])
+    text = compose_file.read_text(encoding="utf-8")
     assert json.dumps(newer_image) in text
+    # The candidate was published over compose.yml and does not linger.
+    assert not compose_file.with_name("compose.next.yml").exists()
+
+
+def newer_release(home):
+    """A 1.1.0 hand-off that also changes the image reference."""
+    return release(home, runtime={"backend": "lean", "tier": "basic",
+                                  "images": {"l1": "ghcr.io/proofmesh/proofmesh-verifier@sha256:"
+                                                   + "d" * 64}},
+                   version="1.1.0", payload=b"worker-v2", name="worker-release-2")
+
+
+def assert_failed_update_rolled_back(captured, entry, fake_docker, old_file, old_bytes):
+    """A failed update must restore the running revision, not remove it."""
+    assert "更新 Verifier Worker 失败" in captured.err
+    assert "已用上一个 compose.yml 重新启动旧服务" in captured.err
+    calls = fake_docker.calls()
+    assert [call for call in calls if "down" in call] == []
+    assert old_file.read_bytes() == old_bytes
+    ups = [call for call in calls if "up" in call]
+    assert len(ups) == 2
+    assert ups[0][ups[0].index("-f") + 1].endswith("compose.next.yml")
+    assert ups[1][ups[1].index("-f") + 1].endswith("compose.yml")
+    assert ups[1][ups[1].index("up"):] == ["up", "-d", "--force-recreate"]
+    assert components.load()["workers"] == [entry]
+    assert not old_file.with_name("compose.next.yml").exists()
+
+
+# Blocking (PR #17 round 3, zhu-chen 2026-12-11): update() used to overwrite the
+# project's compose.yml and then `down` the same project when the new `up`
+# failed. The running old instance was destroyed while the ledger still named
+# the old version and the disk held the candidate. The candidate now starts
+# from compose.next.yml; a failure re-raises the untouched compose.yml with
+# `up -d` and never runs `down`.
+def test_failed_update_restores_the_old_project_and_never_downs_it(
+        home, fake_docker, fake_host, capsys, monkeypatch):
+    from proofmesh_client import cli
+
+    monkeypatch.setenv("FAKE_DOCKER_PS", "running")
+    entry = deploy_command(home, fake_docker, fake_host)
+    old_file = Path(entry["compose_file"])
+    old_bytes = old_file.read_bytes()
+    fake_docker.log.unlink()
+    # Only the candidate's `up` fails; the rollback `up` of the old file works.
+    monkeypatch.setenv("FAKE_DOCKER_UP_FAIL_FILE", "compose.next.yml")
+
+    status = cli.main(["worker", "update", "--release", str(newer_release(home)),
+                       "--name", entry["name"], "--restart"])
+
+    captured = capsys.readouterr()
+    assert status == 1
+    assert_failed_update_rolled_back(captured, entry, fake_docker, old_file, old_bytes)
+
+
+# The same rollback applies when `up` itself succeeds but the container never
+# becomes healthy: a candidate that exits, reports unhealthy or never appears
+# before the timeout must not take the old service down with it.
+@pytest.mark.parametrize("states,health,timeout", [
+    ("running,exited,running", "healthy", 0),
+    ("running,running,running", "healthy,unhealthy,healthy", None),
+    ("running,empty,running", "healthy", 0),
+])
+def test_update_rolls_back_when_the_candidate_never_runs(
+        states, health, timeout, home, fake_docker, fake_host, capsys, monkeypatch):
+    from proofmesh_client import cli
+
+    # Index 0 is the first install's probe; the candidate sees index 1 and the
+    # rollback sees index 2 (the fake advances one step per `ps`).
+    monkeypatch.setenv("FAKE_DOCKER_PS", states)
+    monkeypatch.setenv("FAKE_DOCKER_HEALTH", health)
+    entry = deploy_command(home, fake_docker, fake_host)
+    old_file = Path(entry["compose_file"])
+    old_bytes = old_file.read_bytes()
+    fake_docker.log.unlink()
+    if timeout is not None:
+        monkeypatch.setattr(verifier_container, "POLL_TIMEOUT", timeout)
+
+    status = cli.main(["worker", "update", "--release", str(newer_release(home)),
+                       "--name", entry["name"], "--restart"])
+
+    captured = capsys.readouterr()
+    assert status == 1
+    assert_failed_update_rolled_back(captured, entry, fake_docker, old_file, old_bytes)
+
+
+# The installer's re-run over an installed project reaches install(), not
+# update(); it is the same replacement and must not tear the running revision
+# down either.
+def test_reinstall_over_a_running_project_rolls_back_the_same_way(
+        home, fake_docker, fake_host, capsys, monkeypatch):
+    entry = deploy_command(home, fake_docker, fake_host)
+    old_file = Path(entry["compose_file"])
+    old_bytes = old_file.read_bytes()
+    fake_docker.log.unlink()
+    monkeypatch.setenv("FAKE_DOCKER_UP_FAIL_FILE", "compose.next.yml")
+    source = release(home, runtime=image_runtime(), version="1.1.0", payload=b"worker-v2",
+                     name="worker-release-2")
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        status = install_verifier(host, "--verifier-mode", "docker", "--verifier-image", IMAGE,
+                                  "--worker-release", str(source), "--worker-name", "gpu-1")
+
+    captured = capsys.readouterr()
+    assert status == 1
+    assert_failed_update_rolled_back(captured, entry, fake_docker, old_file, old_bytes)
 
 
 def test_components_describe_names_the_compose_supervisor(home, fake_docker, fake_host,
