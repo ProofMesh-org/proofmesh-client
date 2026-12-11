@@ -435,7 +435,14 @@ if ((Get-ScheduledTask -TaskName $env:PM_TASK).State -ne 'Running') { throw 'Tas
 
 
 def unregister_service(service):
-    """Stop and remove one client service; missing units are a no-op."""
+    """Stop and remove one client service; True once the service is gone.
+
+    Where systemd exists, a stop that cannot run (a timeout, or a systemctl
+    that disappeared) propagates: the caller must keep this profile and report
+    a still running service instead of deleting configuration for a live
+    process. Where no systemd exists at all (macOS), remove_user_unit() drops
+    the leftover unit file and the removal counts as done.
+    """
     if not service:
         return False
     if os.name == "nt":
@@ -453,10 +460,7 @@ if (Get-ScheduledTask -TaskName $env:PM_TASK -ErrorAction SilentlyContinue) {
         except (OSError, subprocess.SubprocessError):
             return False
         return output.strip().lower() == "true"
-    try:
-        return remove_user_unit(service.removesuffix(".service"))
-    except (OSError, subprocess.SubprocessError):
-        return False
+    return remove_user_unit(service.removesuffix(".service"))
 
 
 @contextmanager

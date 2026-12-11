@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import types
 from pathlib import Path
 
@@ -560,6 +561,66 @@ def test_broken_systemctl_leaves_no_orphan_unit_and_never_raises(
         assert service.remove_user_unit("proofmesh-worker-gpu-1") is True
         assert client_setup.install(host.origin, uninstall=True) == 0
     assert [row.get("name") for row in components.load()["workers"]] == []
+
+
+# Blocking: 83773c1 swallowed the `systemctl --user stop` timeout in
+# remove_user_unit(), so a live Worker still lost its unit file, its artifacts
+# and its ledger row while --uninstall reported success. #20 restores the raise
+# inside remove_user_unit() itself; these pin the callers that used to eat it.
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_unregister_service_does_not_swallow_a_stop_timeout(sandbox, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(sandbox.tmp_path / "config"))
+    monkeypatch.setattr(service, "has_systemctl", lambda: True)
+
+    def refuse(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd="systemctl", timeout=30)
+
+    monkeypatch.setattr(service.subprocess, "run", refuse)
+    with pytest.raises(subprocess.TimeoutExpired):
+        client_setup.unregister_service("proofmesh-test")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_unregister_service_drops_the_leftover_unit_without_systemctl(sandbox, monkeypatch):
+    """macOS: no systemd at all still removes the file it can never run."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(sandbox.tmp_path / "config"))
+    unit = service.unit_dir() / "proofmesh-leftover.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text("[Unit]\n", encoding="utf-8")
+    monkeypatch.setattr(service, "has_systemctl", lambda: False)
+    assert client_setup.unregister_service("proofmesh-leftover") is True
+    assert not unit.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_uninstall_keeps_the_worker_when_the_stop_times_out(sandbox, fake_host, monkeypatch,
+                                                            capsys):
+    """--uninstall must abort on a stop timeout, not claim the Worker is gone."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(sandbox.tmp_path / "config"))
+    monkeypatch.setattr(worker_component, "register_user_unit", lambda *args, **kwargs: True)
+    token = sandbox.tmp_path / "worker-token"
+    token.write_text("verifier-token\n")
+    token.chmod(0o600)
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        entry = worker_component.install(_release(sandbox.tmp_path), host.origin, "gpu-1",
+                                         "draft_verifier", token)
+        assert entry["service"] == "proofmesh-worker-gpu-1"
+
+        def refuse(*args, **kwargs):
+            raise subprocess.TimeoutExpired(cmd="systemctl", timeout=30)
+
+        monkeypatch.setattr(service, "has_systemctl", lambda: True)
+        monkeypatch.setattr(service.subprocess, "run", refuse)
+        capsys.readouterr()
+        assert client_setup.main(["install", host.origin, "--uninstall"]) == 1
+    captured = capsys.readouterr()
+    assert "timed out" in captured.err
+    assert "已移除" not in captured.out
+    # Artifacts, token and ledger row all survive for a retry.
+    assert Path(entry["artifact"]).exists()
+    assert Path(entry["token_file"]).read_text(encoding="utf-8") == "verifier-token"
+    assert [row.get("name") for row in components.load()["workers"]] == ["gpu-1"]
 
 
 # Blocking: --worker-release documents "directory or HTTPS base"; argparse must
