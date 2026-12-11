@@ -305,7 +305,7 @@ def device_login(host, *, interactive=None):
     raise ValueError("授权码已过期，请重新运行安装程序")
 
 
-def member_account(setup):
+def member_account(setup, *, verifier_only=False):
     account = setup.request("/auth/github/account", {})
     print("GitHub 用户", account["login"])
     while not account["member_id"]:
@@ -318,9 +318,9 @@ def member_account(setup):
         elif select("加入团队", [("invite", "使用邀请码注册"), ("token", "申请绑定旧 Token")],
                     help_text=("还没有成员身份时，用团队邀请码注册，或绑定一个已有的具名成员 Token。"
                                "两者都会先提交给 Host 审批。")) == "invite":
-            roles = select("申请的团队角色", [(role, label) for role, label in ROLE_NAMES.items()
-                                         if role in ("prover", "planner")], multiple=True,
-                           help_text="只选择你确实需要的角色；管理员可能按团队策略授予。")
+            roles = ["verifier"] if verifier_only else select(
+                "申请的团队角色", [(role, ROLE_NAMES[role]) for role in ("prover", "planner", "verifier")],
+                multiple=True, help_text="只选择你确实需要的角色；管理员可能按团队策略授予。")
             data = dict(code=_secret_prompt("邀请码：", help_text=(
                 "邀请码由团队管理员提供，输入时不回显。")),
                 member_id=_prompt("成员 ID：", help_text=(
@@ -1111,7 +1111,14 @@ def install(host, *, clients="auto", yes=False, dry_run=False, uninstall=False, 
     check_host(host)
     setup = device_login(host, interactive=interactive and not yes)
     account = (setup.request("/auth/github/account", {}) if automatic
-               else member_account(setup))
+               else member_account(setup, verifier_only=role == "verifier"))
+    if automatic and role == "verifier" and not account.get("member_id"):
+        print(f"请本人在 {host}/join 完成 GitHub 成员绑定并选择 Verifier。安装程序会等待 5 分钟。",
+              flush=True)
+        deadline = time.monotonic() + 300
+        while not account.get("member_id") and time.monotonic() < deadline:
+            time.sleep(5)
+            account = setup.request("/auth/github/account", {})
     if not account.get("member_id"):
         raise ValueError(f"请先在 {host}/join 完成 GitHub 成员绑定，再运行同一安装命令")
     client_grants = set(available_roles(account["roles"]))

@@ -177,3 +177,18 @@ def test_install_with_verifier_enrolls_and_registers_worker(tmp_path, fake_host,
     worker_row = next(row for row in rows if row["type"] == "worker" and row["name"] == "gpu-1")
     assert worker_row["role"] == "draft_verifier"
     assert Path(worker_row["token_file"]).exists()
+
+
+def test_first_verifier_invite_requests_only_verifier(monkeypatch):
+    class Enrollment:
+        def request(self, path, data):
+            assert path == "/auth/github/account"
+            if not data:
+                return {"login": "demo", "member_id": None, "pending": None}
+            assert data == {"code": "fixture", "member_id": "alice", "roles": ["verifier"]}
+            return {"member_id": "alice", "roles": ["draft_verifier"]}
+
+    monkeypatch.setattr(client_setup, "select", lambda *args, **kwargs: "invite")
+    monkeypatch.setattr(client_setup, "_secret_prompt", lambda *args, **kwargs: "fixture")
+    monkeypatch.setattr(client_setup, "_prompt", lambda *args, **kwargs: "alice")
+    assert client_setup.member_account(Enrollment(), verifier_only=True)["roles"] == ["draft_verifier"]
