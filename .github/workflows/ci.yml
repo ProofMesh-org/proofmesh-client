@@ -64,6 +64,23 @@ jobs:
           print("remote client import closure is Engine-free")
           PY
 
+  file-modes:
+    # A merge can silently bring back the executable bit (100755) on Python and
+    # Markdown sources — the installer branch inherited exactly that from a merge
+    # once. Real scripts and installers keep their mode; these files must not.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Python and Markdown sources must not be executable
+        run: |
+          modes=$(git ls-files -s -- '*.py' '*.md' | awk '$1 == "100755"')
+          if [ -n "$modes" ]; then
+            echo "::error::这些 .py/.md 文件以可执行位（100755）提交，请执行 git update-index --chmod=-x <路径> 后重新提交："
+            printf '%s\n' "$modes" | sed 's/^/  /'
+            exit 1
+          fi
+          echo "Python and Markdown sources are 100644"
+
   engine-smoke:
     runs-on: ubuntu-latest
     services:
