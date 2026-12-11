@@ -59,8 +59,98 @@ def unit_dir():
     return Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd/user"
 
 
+_ENABLED_STATES = frozenset({"enabled", "enabled-runtime"})
+
+
+def _unit_snapshot(path):
+    """Remember what replacing ``path`` is about to destroy; None for a new unit.
+
+    A masked user unit is a symlink (to /dev/null), so its "content" is the link
+    target: restoring bytes would silently unmask it. Everything else is a
+    regular file and is kept byte for byte.
+    """
+    if path.is_symlink():
+        return ("symlink", os.readlink(path))
+    if path.exists():
+        return ("file", path.read_bytes())
+    return None
+
+
+def _unit_enabled(unit):
+    """Return systemd's is-enabled verdict for an existing unit, or None.
+
+    ``systemctl is-enabled`` prints enabled/disabled/static/masked/... and its
+    exit code alone does not separate them: systemd 257 exits 0 for ``static``
+    too. Only the enabled states mean an autostart link exists. Non-zero exits
+    (``disabled``, ``masked``, ``not-found``) all mean "not enabled"; None means
+    systemd could not be asked at all, so the restore leaves enablement alone
+    instead of guessing.
+    """
+    try:
+        result = subprocess.run(["systemctl", "--user", "is-enabled", unit],
+                                capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        LOG.debug("systemctl --user is-enabled failed with %s", type(exc).__name__)
+        return None
+    return (result.stdout or "").strip() in _ENABLED_STATES
+
+
+def _run_systemctl(*args):
+    """Run one ``systemctl --user`` subcommand; False when it did not succeed."""
+    try:
+        result = subprocess.run(["systemctl", "--user", *args], capture_output=True,
+                                text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        # Log only the action and failure kind: raw systemctl output and
+        # exception text can contain paths and must not be logged.
+        LOG.debug("systemctl --user %s failed with %s", args[0], type(exc).__name__)
+        return False
+    if result.returncode == 0:
+        return True
+    LOG.debug("systemctl --user %s failed with exit code %s", args[0], result.returncode)
+    return False
+
+
+def _restore_unit(path, snapshot):
+    """Put the previous unit definition back; best effort and never raises."""
+    kind, value = snapshot
+    temporary = path.with_name("." + path.name + ".tmp")
+    try:
+        if kind == "symlink":
+            temporary.unlink(missing_ok=True)
+            os.symlink(value, temporary)
+        else:
+            temporary.write_bytes(value)
+        os.replace(temporary, path)
+    except OSError as exc:
+        LOG.debug("restore unit definition failed with %s", type(exc).__name__)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _restore_enablement(unit, enabled, enable_attempted):
+    """Return the autostart link to the state it had before this run."""
+    if enabled is True:
+        # Recreate the link an earlier enable may not have touched; enable is
+        # idempotent, and the previous definition is already back on disk.
+        _run_systemctl("enable", unit)
+    elif enabled is False and enable_attempted:
+        # The run had already enabled the new definition; take the link back
+        # down for a unit that was disabled. For a static or masked unit
+        # disable is a no-op, which is exactly the state to restore.
+        _run_systemctl("disable", unit)
+
+
 def register_user_unit(name, description, argv, *, working_directory=None):
-    """Install and start a systemd --user unit; False where unsupported."""
+    """Install and start a systemd --user unit; False where unsupported.
+
+    An existing unit of the same name is the user's previous installation (a
+    re-run of the installer or a Worker update). Replacing it may only succeed
+    or leave it exactly as it was: on a systemctl failure the old definition
+    and its autostart link are restored, so the service the user already had
+    keeps starting after the next login. Only a first install has no previous
+    definition, and only then does a failure remove the file this run added.
+    """
     if not has_systemctl():
         # macOS has no systemd user session. Report "unsupported" instead of
         # leaving behind a unit file that nothing can ever read.
@@ -68,28 +158,39 @@ def register_user_unit(name, description, argv, *, working_directory=None):
     units = unit_dir()
     units.mkdir(parents=True, exist_ok=True)
     path = units / (name + ".service")
+    # Capture the old definition and enablement before the atomic replace
+    # below destroys the file they describe.
+    previous = _unit_snapshot(path)
+    enabled = _unit_enabled(path.name) if previous is not None else False
     temporary = path.with_name("." + path.name + ".tmp")
     try:
         temporary.write_text(unit_text(description, argv, working_directory), encoding="utf-8")
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+    enable_attempted = False
     for args in (["daemon-reload"], ["enable", path.name], ["restart", path.name]):
-        try:
-            result = subprocess.run(["systemctl", "--user", *args], capture_output=True,
-                                    text=True, timeout=30, check=False)
-        except (OSError, subprocess.SubprocessError) as exc:
-            # Log only the action and failure kind: raw systemctl output and
-            # exception text can contain paths and must not be logged.
-            LOG.debug("systemctl --user %s failed with %s", args[0], type(exc).__name__)
+        if args[0] == "enable":
+            # Set before the call: a failed enable may still have created part
+            # of the autostart link, and a disabled unit must not keep it.
+            enable_attempted = True
+        if _run_systemctl(*args):
+            continue
+        if previous is None:
+            # Never leave an orphan unit behind: the ledger records the worker
+            # as manual and --uninstall would otherwise never find this file.
+            if enable_attempted:
+                # The failed run may already have created the autostart link;
+                # drop it while systemd can still resolve the unit.
+                _run_systemctl("disable", path.name)
+            path.unlink(missing_ok=True)
         else:
-            if result.returncode == 0:
-                continue
-            LOG.debug("systemctl --user %s failed with exit code %s", args[0],
-                      result.returncode)
-        # Never leave an orphan unit behind: the ledger records the worker as
-        # manual and --uninstall would otherwise never find this file again.
-        path.unlink(missing_ok=True)
+            # An update must not trade a working service definition (and its
+            # autostart entry) for a broken one: put the old unit back first,
+            # then re-read it and bring its enablement back.
+            _restore_unit(path, previous)
+            _run_systemctl("daemon-reload")
+            _restore_enablement(path.name, enabled, enable_attempted)
         print("未能注册用户服务（无 systemd 用户会话），已改为手动启动方式", file=sys.stderr)
         return False
     return True

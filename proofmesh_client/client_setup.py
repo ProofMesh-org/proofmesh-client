@@ -33,7 +33,7 @@ from .device_login import available_roles, enroll_device, enrollment_token, work
 from .components import record_client
 from .paths import profile_root, worker_host_root
 from .provider import Connection
-from .service import has_systemctl, remove_user_unit, unit_dir
+from .service import has_systemctl, remove_user_unit
 
 ROLE_NAMES = {"prover": "Prover（后台证明服务）", "planner": "Planner（交互式 MCP）",
               "interactive_prover": "Prover（仅注册交互式 MCP，不启动后台服务）",
@@ -1001,16 +1001,21 @@ def prepare_verifier(*, automatic, grants, mode_preference, lean_dir, release, n
 
 
 def _registered_worker_unit(name):
-    """The user unit this run registered, or "" when the platform has none.
+    """The user unit this run registered, or "" when it starts manually.
 
-    The unit name is derived from the Worker name and the file is only present
-    when register_user_unit() succeeded (a failed registration removes it), so
-    reporting does not have to read the token_file-bearing worker entry.
+    The unit file alone can no longer answer this: an update that fails after
+    replacing the definition restores the previous unit, so the file exists even
+    though register_user_unit() returned False. worker.install() records the
+    outcome in the ledger (service="" and manual=True on failure), so that row
+    is the source of truth and the message cannot claim a service the ledger
+    does not manage.
     """
     if os.name == "nt":
         return ""
     unit = "proofmesh-worker-" + name
-    return unit if (unit_dir() / (unit + ".service")).is_file() else ""
+    row = next((item for item in components.load()["workers"]
+                if item.get("name") == str(name)), None)
+    return unit if row and row.get("service") else ""
 
 
 def install_worker_release(host, setup, account, *, release, name, role, token_file,
