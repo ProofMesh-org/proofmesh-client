@@ -13,6 +13,9 @@ build/
 *.log
 .env
 .env.*
+# ...except the documented template that ships with the compose asset: it has
+# empty values only and is the file operators copy to `.env`.
+!deploy/verifier/.env.example
 secrets/
 
 # OS & editors

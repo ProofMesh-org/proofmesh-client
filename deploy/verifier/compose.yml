@@ -1,0 +1,42 @@
+# ProofMesh 参与式 Verifier —— 手写的下载即用 Compose 资产。
+#
+#   1. proofmesh-client worker enroll ... --token-out token.txt
+#   2. cp .env.example .env && chmod 600 .env     # 填 PROOFMESH_TOKEN / PROOFMESH_URL
+#   3. docker compose up -d                       # docker compose ps 的 health 即就绪判据
+#
+# 这份文件没有受管状态：不带 volumes，镜像里已经烘进 worker.pyz，令牌只经 .env
+# 进入容器环境（compose 的 environment 与 env_file 都指向同一个 PROOFMESH_TOKEN）。
+services:
+  verifier:
+    image: ${PROOFMESH_VERIFIER_IMAGE:-ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1}
+    restart: unless-stopped
+    env_file: [.env]
+    environment:
+      HOME: /tmp
+      # 令牌只来自 .env；这里是必填声明，缺 PROOFMESH_TOKEN 时 config/up 直接失败，
+      # 而不是把容器拉起来再超时。它不进 command，因此不会出现在 argv / docker ps 里。
+      PROOFMESH_TOKEN: ${PROOFMESH_TOKEN:?set PROOFMESH_TOKEN in .env (proofmesh-client worker enroll)}
+      # healthcheck 从容器环境读这两项，所以把解析后的值固化进环境。
+      PROOFMESH_URL: ${PROOFMESH_URL:?set PROOFMESH_URL in .env}
+      PROOFMESH_WORKER_ID: ${PROOFMESH_WORKER_ID:-proofmesh-verifier}
+    command:
+      - --url
+      - ${PROOFMESH_URL:?set PROOFMESH_URL in .env}
+      - --tier
+      - ${PROOFMESH_IMAGE_TIER:-basic}
+      - --sandbox-external
+      - --worker-id
+      - ${PROOFMESH_WORKER_ID:-proofmesh-verifier}
+      - ${PROOFMESH_WORKER_FLAGS:---only-own}
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      # 单行 python（仅标准库）：带 Bearer token 查 Host 的 /api/verifiers，
+      # 只有本 Worker 的 worker_id 以 status == "ONLINE" 出现才 exit 0。
+      # 网络错误 / 401 / 缺字段都会 exit 1（sys.excepthook 吃掉 traceback，不打印 token）。
+      test: ["CMD", "python3", "-c", "import json,os,sys,urllib.request;sys.excepthook=lambda *a:None;e=os.environ;q=urllib.request.Request(e['PROOFMESH_URL'].rstrip('/')+'/api/verifiers',headers={'Authorization':'Bearer '+e['PROOFMESH_TOKEN']});d=json.load(urllib.request.urlopen(q,timeout=5));sys.exit(0 if any(w.get('worker_id')==e['PROOFMESH_WORKER_ID'] and w.get('status')=='ONLINE' for w in d.get('workers',[])) else 1)"]
+      interval: 30s
+      timeout: 10s
+      # 镜像首次启动要做 Mathlib 自检，300s 之内不判死。
+      start_period: 300s
+      retries: 3
