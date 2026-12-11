@@ -138,6 +138,11 @@ def install(release, host, name, role, token_file, *, python=None, service=True,
         raise ValueError("worker name must start with a letter/digit and use letters, digits, '.', '_' or '-'")
     if not ROLE.fullmatch(role or ""):
         raise ValueError("worker role must be draft_verifier or trusted_verifier")
+    # The ledger is keyed by name, so this is the row an install with the same
+    # name replaces. It decides whether a failed registration is a first
+    # install or a failed update of a service the user already runs.
+    previous = next((item for item in components.load()["workers"]
+                     if item.get("name") == name), None)
     project = project_directory(project_dir) if project_dir is not None else None
     token = _token(token_file)
     manifest = _manifest(release)
@@ -175,6 +180,20 @@ def install(release, host, name, role, token_file, *, python=None, service=True,
         except (OSError, subprocess.SubprocessError):
             registered = False
         if not registered:
+            if previous is not None and previous.get("service"):
+                # This run was updating a Worker that already had a service.
+                # register_user_unit() has just put the previous definition and
+                # its autostart link back, so the unit on disk is the one the
+                # old ledger row points at. Keep that row untouched (service,
+                # artifact, token and project_dir) and fail loudly: rewriting it
+                # as manual would hide the restored unit from worker.remove()/
+                # --uninstall, leaving it enabled outside the ledger.
+                raise ValueError(
+                    f"未能更新 Verifier Worker {name} 的用户服务：systemd 拒绝了新的单元定义，"
+                    "已恢复上一个单元及其原来的自启状态；账本仍保留原来的服务记录。"
+                    "请检查 systemd --user 后重试安装。")
+            # A first install (no row, or a row that was already manual) falls
+            # back to the documented manual mode instead of failing the install.
             entry["service"] = ""
             entry["manual"] = True
     _record(entry)

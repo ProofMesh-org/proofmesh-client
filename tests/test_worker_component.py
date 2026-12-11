@@ -220,3 +220,55 @@ def test_worker_install_accepts_tier_argv_without_image_args(root, tmp_path):
     assert "--tier" in entry["argv"]
     assert "heavy" in entry["argv"]
     assert not any("--l1-image" == item or "--l2-image" == item for item in entry["argv"])
+
+
+# Blocking (PR #17 round 3, zhu-chen 2026-12-11): register_user_unit() restores
+# the previous unit when an update fails, but install() used to overwrite the
+# ledger with service="" / manual=True anyway. worker.remove() then skipped
+# remove_user_unit(), deleted this mechanism's artifacts and left the restored
+# unit enabled and running. A failed update of a registered service must keep
+# the old row and fail visibly instead.
+def test_update_of_an_existing_service_that_cannot_restart_keeps_the_old_row(
+        root, tmp_path, monkeypatch):
+    token = tmp_path / "token"
+    token.write_text("verifier-token\n")
+    token.chmod(0o600)
+    worker.install(release(tmp_path, "1.0.0"), "https://team.example", "gpu-1",
+                   "draft_verifier", token)
+    before = components.load()["workers"][0]
+    assert before["service"] == "proofmesh-worker-gpu-1"
+
+    monkeypatch.setattr(worker, "register_user_unit", lambda *args, **kwargs: False)
+    with pytest.raises(ValueError) as failure:
+        worker.install(release(tmp_path, "1.1.0", b"worker-v2"), "https://team.example",
+                       "gpu-1", "draft_verifier", token)
+    assert "账本仍保留原来的服务记录" in str(failure.value)
+
+    after = components.load()["workers"][0]
+    assert after == before
+    assert after["service"] == "proofmesh-worker-gpu-1" and after.get("manual") is not True
+    assert after["version"] == "1.0.0"
+    # The new artifact and token copy were written, so a retry or remove can use them.
+    assert Path(after["artifact"]).is_file()
+    assert Path(after["token_file"]).is_file()
+
+
+def test_first_install_that_cannot_register_still_records_a_manual_worker(
+        root, tmp_path, monkeypatch):
+    """No service row before this run: keep the documented manual fallback.
+
+    The same applies when the existing row was already manual (a retry of a
+    fallback install), which is the other half of "first install".
+    """
+    monkeypatch.setattr(worker, "register_user_unit", lambda *args, **kwargs: False)
+    token = tmp_path / "token"
+    token.write_text("verifier-token\n")
+    token.chmod(0o600)
+    source = release(tmp_path, "1.0.0")
+    entry = worker.install(source, "https://team.example", "gpu-1", "draft_verifier", token)
+    assert entry["service"] == "" and entry["manual"] is True
+    assert components.load()["workers"] == [entry]
+
+    retry = worker.install(source, "https://team.example", "gpu-1", "draft_verifier", token)
+    assert retry["service"] == "" and retry["manual"] is True
+    assert components.load()["workers"] == [retry]

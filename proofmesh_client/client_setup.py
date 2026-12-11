@@ -1045,12 +1045,13 @@ def prepare_verifier(*, automatic, grants, mode_preference, lean_dir, release, n
 def _registered_worker_unit(name):
     """The user unit this run registered, or "" when it starts manually.
 
-    The unit file alone can no longer answer this: an update that fails after
-    replacing the definition restores the previous unit, so the file exists even
-    though register_user_unit() returned False. worker.install() records the
-    outcome in the ledger (service="" and manual=True on failure), so that row
-    is the source of truth and the message cannot claim a service the ledger
-    does not manage.
+    The unit file alone cannot answer this: a first install that fails after
+    replacing a stale definition restores it, so the file exists even though
+    register_user_unit() returned False; worker.install() records that case as
+    service="" / manual=True. A failed update of a service that was already in
+    the ledger is different: install() keeps the previous row and raises, so
+    this never reads a half-recorded state. The ledger row is the source of
+    truth and the message cannot claim a service the ledger does not manage.
     """
     if os.name == "nt":
         return ""

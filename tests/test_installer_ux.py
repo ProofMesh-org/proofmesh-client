@@ -36,12 +36,11 @@ def _agent(tmp_path, client_id="cursor", executable=None):
     return Agent(find(client_id), client_id, tmp_path / (client_id + ".json"), executable)
 
 
-def _release(tmp_path):
-    release = tmp_path / "worker-release"
+def _release(tmp_path, *, name="worker-release", version="1.0.0", payload=b"fake-worker"):
+    release = tmp_path / name
     release.mkdir()
-    payload = b"fake-worker"
     (release / "worker.pyz").write_bytes(payload)
-    manifest = {"schema": 1, "worker_version": "1.0.0", "artifact": "worker.pyz",
+    manifest = {"schema": 1, "worker_version": version, "artifact": "worker.pyz",
                 "argv": ["{python}", "-I", "{artifact}", "--url", "{host}",
                          "--token-file", "{token_file}"],
                 "files": {"worker.pyz": {"sha256": hashlib.sha256(payload).hexdigest()}}}
@@ -841,11 +840,12 @@ def test_macos_verifier_worker_reports_a_manual_service(macos, sandbox, fake_hos
 # the service definition the user already had. register_user_unit() snapshots
 # the old content and the is-enabled verdict before the atomic replace,
 # restores both after a failed daemon-reload/enable/restart, and only a first
-# install removes the unit it added. A failed update still returns False, so
-# the callers keep recording the Worker as manual. Since #23 the install steps
-# run systemctl with check=True (the same shape as remove_user_unit()), so the
-# fake below raises CalledProcessError like the real call and the failure names
-# the step that broke.
+# install removes the unit it added. Since #23 the install steps run systemctl
+# with check=True (the same shape as remove_user_unit()), so the fake below
+# raises CalledProcessError like the real call and the failure names the step
+# that broke. worker.install() alone decides what a False means: a first
+# install keeps the manual fallback below, while a failed update of a service
+# already in the ledger raises and keeps the old row (the last cases here).
 UNIT_NAME = "proofmesh-worker-gpu-1"
 OLD_UNIT = (b"[Unit]\nDescription=old worker \xe4\xb8\xad\xe6\x96\x87\n"
             b"[Service]\nExecStart=/usr/bin/old-worker\n"
@@ -1070,8 +1070,13 @@ def test_unanswerable_is_enabled_restores_the_definition_without_guessing(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
-def test_failed_update_keeps_the_worker_manual_and_the_old_unit(sandbox, monkeypatch):
-    """worker.install()'s ledger stays truthful after the old unit is restored."""
+def test_first_install_failure_with_a_stale_unit_stays_manual(sandbox, monkeypatch):
+    """No ledger row means a first install: keep the manual fallback, not an error.
+
+    The unit file that happens to share the name is not this run's registration
+    (it may be a leftover), so register_user_unit() restores it and install()
+    records a manual Worker instead of failing the whole install.
+    """
     unit = UNIT_NAME + ".service"
     path, fake = _unit_harness(sandbox, monkeypatch, enabled=True, fail=("restart",))
     token = sandbox.tmp_path / "worker-token"
@@ -1090,7 +1095,10 @@ def test_failed_update_keeps_the_worker_manual_and_the_old_unit(sandbox, monkeyp
 @pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
 def test_installer_reports_the_restored_unit_as_manual(sandbox, fake_host, monkeypatch,
                                                        capsys):
-    """The installer message follows the ledger, not the restored file on disk."""
+    """A first install (no ledger row) reports the restored unit as manual.
+
+    The installer message follows the ledger, not the restored file on disk.
+    """
     unit = UNIT_NAME + ".service"
     path, fake = _unit_harness(sandbox, monkeypatch, enabled=True, fail=("restart",))
     monkeypatch.setattr(client_setup, "has_systemctl", lambda: True)
@@ -1116,3 +1124,98 @@ def test_installer_reports_the_restored_unit_as_manual(sandbox, fake_host, monke
     assert UNIT_NAME not in captured.out   # only the ledger decides the message
     assert path.read_bytes() == OLD_UNIT
     assert fake.state(unit) == "enabled"
+
+
+def _install_worker_service(host, sandbox, monkeypatch, *, name="gpu-1"):
+    """Install one direct-mode Worker through the installer over a stale unit.
+
+    ``_unit_harness`` leaves an enabled unit that does not belong to the ledger,
+    so the first installer run replaces it and records the service row. Returns
+    the harness pieces the update-failure cases below break on purpose.
+    """
+    unit = "proofmesh-worker-" + name
+    path, fake = _unit_harness(sandbox, monkeypatch, enabled=True)
+    monkeypatch.setattr(client_setup, "has_systemctl", lambda: True)
+    monkeypatch.setattr(client_setup, "install_runtime", lambda directory: None)
+    monkeypatch.setattr(client_setup, "protect", lambda value: value)
+    monkeypatch.setattr(client_setup, "unprotect", lambda value: value)
+    project = _lean_project(sandbox.tmp_path)
+    monkeypatch.setattr(client_setup, "probe_verifier_environment",
+                        lambda: _environment(lean=True))
+    token = sandbox.tmp_path / "worker-token"
+    token.write_text("verifier-token\n")
+    token.chmod(0o600)
+    assert client_setup.main([
+        "install", host.origin, "--yes", "--role", "verifier", "--verifier-mode", "direct",
+        "--lean-dir", str(project), "--worker-release", str(_release(sandbox.tmp_path)),
+        "--worker-name", name, "--worker-token-file", str(token)]) == 0
+    row = components.load()["workers"][0]
+    assert row["service"] == unit
+    return types.SimpleNamespace(unit=unit, unit_file=path, fake=fake, project=project,
+                                 token=token, row=row)
+
+
+def _reinstall_command(host, sandbox, state, *, name="gpu-1", release=None):
+    """The same install again, from a newer release, for the failure cases."""
+    if release is None:
+        release = _release(sandbox.tmp_path, name="worker-release-2", version="1.1.0",
+                           payload=b"worker-v2")
+    return ["install", host.origin, "--yes", "--role", "verifier", "--verifier-mode", "direct",
+            "--lean-dir", str(state.project), "--worker-release", str(release),
+            "--worker-name", name, "--worker-token-file", str(state.token)]
+
+
+# Blocking (PR #17 round 3, zhu-chen 2026-12-11): a failed update of an
+# existing service must not rewrite the ledger as manual. install() used to
+# record service="" after register_user_unit() had already restored the old
+# unit, so a later `worker remove` skipped remove_user_unit(), deleted the
+# artifacts and left the restored unit enabled and running. The update now
+# fails loudly and the previous row survives byte for byte.
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_installer_fails_an_update_that_cannot_register_and_keeps_the_service_row(
+        sandbox, fake_host, monkeypatch, capsys):
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        state = _install_worker_service(host, sandbox, monkeypatch)
+        capsys.readouterr()
+        old_unit_bytes = state.unit_file.read_bytes()
+        state.fake.fail = {"restart"}
+
+        status = client_setup.main(_reinstall_command(host, sandbox, state))
+
+        captured = capsys.readouterr()
+        assert status == 1
+        assert "账本仍保留原来的服务记录" in captured.err
+        # The restored unit is exactly the one the surviving row points at.
+        assert state.unit_file.read_bytes() == old_unit_bytes
+        assert state.fake.state(state.unit_file.name) == "enabled"
+        row = components.load()["workers"][0]
+        assert row == state.row
+        assert row["service"] == state.unit and row.get("manual") is not True
+        assert row["version"] == "1.0.0"
+        # The new artifact and token copy are on disk so a retry or remove works.
+        assert Path(row["artifact"]).is_file()
+        assert Path(row["token_file"]).read_text(encoding="utf-8") == "verifier-token"
+
+
+# The preserved row must stay actionable: this is the half the old rewrite
+# broke, because worker.remove() only calls remove_user_unit() when the row
+# still names a service.
+@pytest.mark.skipif(os.name == "nt", reason="systemd user units are POSIX-only")
+def test_worker_remove_after_a_failed_update_stops_the_restored_unit(
+        sandbox, fake_host, monkeypatch, capsys):
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        state = _install_worker_service(host, sandbox, monkeypatch)
+        capsys.readouterr()
+        state.fake.fail = {"restart"}
+        assert client_setup.main(_reinstall_command(host, sandbox, state)) == 1
+        capsys.readouterr()
+        state.fake.calls.clear()
+
+        worker_component.remove("gpu-1")
+
+        assert ("stop", state.unit_file.name) in state.fake.calls
+        assert not state.unit_file.exists()
+        assert components.load()["workers"] == []
+        assert not Path(state.row["artifact"]).parent.exists()
