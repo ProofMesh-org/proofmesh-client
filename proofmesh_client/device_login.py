@@ -21,6 +21,9 @@ from . import stdio
 from .util import atomic_write
 from .validation import validate_host_url
 
+# login --publish renames the running zipapp. Its resource loader retains the
+# temporary filename, so read the bundled manifest while it is still available.
+COMPOSE = files("proofmesh_client").joinpath("installers", "compose.yml").read_text(encoding="utf-8")
 VERIFIER_DEVICES = {"draft_verifier", "trusted_verifier"}
 MODES = ("prover", "researcher", "planner", "verifier")
 MENU = """你想怎样参与？（可多选）
@@ -261,8 +264,7 @@ def deploy(url, path, direct):
     if not shutil.which("docker"):
         raise ValueError("未找到 Docker。请安装 Docker Compose 或准备本机 Lean 与 Worker 后使用 verifier --direct。")
     compose = path.with_name("compose.yml")
-    manifest = files("proofmesh_client").joinpath("installers", "compose.yml")
-    atomic_write(compose, manifest.read_text(encoding="utf-8"))
+    atomic_write(compose, COMPOSE)
     env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSE_")}
     env.update(PROOFMESH_URL=url, PROOFMESH_TOKEN=stdio.read_token_file(path), COMPOSE_DISABLE_ENV_FILE="1")
     project = f"pm-{path.parent.parent.name}-{path.parent.name}"

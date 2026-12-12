@@ -91,6 +91,22 @@ def test_real_installer_and_generated_command(home, fake_host, tmp_path):
         assert Path(args[1]).read_bytes() == old
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX installer")
+def test_verifier_manifest_survives_running_zipapp_rename(home, fake_host, tmp_path, monkeypatch):
+    fake_host.roles = ["verifier"]
+    fake_host.bundle = tmp_path / "dist"
+    bundle.build(fake_host.bundle)
+    docker = tmp_path / "docker"
+    docker.write_text('#!/bin/sh\ntest "$1" = compose && test -s "$5"\n')
+    docker.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    with fake_host as host:
+        script = (host.bundle / "install.sh").read_text().replace("__ORIGIN__", host.origin)
+        subprocess.run(["sh", "-s", "--", "4"], input=script, text=True, timeout=20, check=True)
+    assert next(home.rglob("compose.yml")).read_text() == device_login.COMPOSE
+    assert (home / ".local/share/ProofMesh/v3/client.pyz").is_file()
+
+
 def test_login_never_clobbers_existing_token(home, fake_host):
     token = home / "verifier.token"
     fake_host.roles = ["draft_verifier"]
