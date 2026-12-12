@@ -29,7 +29,8 @@ def package_root():
 
 def installer_files(revision=None):
     root = package_root() / "installers"
-    assets = {path.name: path.read_bytes() for path in root.iterdir() if path.is_file()}
+    # Keep POSIX scripts runnable and Compose identical on CRLF checkouts.
+    assets = {path.name: path.read_bytes().replace(b"\r\n", b"\n") for path in root.iterdir() if path.is_file()}
     if revision is None:
         return assets
     if not re.fullmatch("[0-9a-f]{40}", revision):

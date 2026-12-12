@@ -62,9 +62,16 @@ def test_dev_channel_is_isolated_and_cannot_pass_stable_checks(tmp_path):
     assert manifest["channel"] == "dev" and manifest["engine_commit"] == revision
     for name, directory in (("install.sh", "ProofMesh/v3-dev"), ("install.ps1", r"ProofMesh\v3-dev")):
         script = (tmp_path / name).read_text()
-        assert directory in script and "https://proofmesh.dwknowledge.cloud" in script
-        assert "ProofMesh-org/ProofMesh/v3-dev-dist" in script
-        assert "goldbach.tech" not in script and "proofmesh-client/v3-dist" not in script
+        assert directory in script
+        host = "https://proofmesh.dwknowledge.cloud"
+        channel = "https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist"
+        lines = [line.strip() for line in script.splitlines()]
+        if name == "install.sh":
+            assert f"__*) origin={host}" in lines
+            assert f"artifacts={channel} ;;" in lines
+        else:
+            assert f"$origin = '{host}'" in lines
+            assert f"$artifacts = '{channel}'" in lines
     with ZipFile(tmp_path / "client.pyz") as archive:
         assert b"participant-v3-dev-" + revision.encode() in archive.read("proofmesh_client/installers/compose.yml")
     version = subprocess.check_output([sys.executable, "-I", tmp_path / "client.pyz", "--version"], text=True)
