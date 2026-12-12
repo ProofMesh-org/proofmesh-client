@@ -22,7 +22,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request
 
-from .http_transport import build_opener
+from .http_transport import build_opener, open_query
 
 MAINTENANCE_ERROR = "host_maintenance"
 MAINTENANCE_MESSAGE = "Host is under maintenance."
@@ -179,14 +179,30 @@ class LeaseTracker:
             self.claims[key] = claim
 
 
+POLL_TOOLS = ("get_task_overview", "get_cluster_verifiers", "get_leaderboard",
+              "get_dispatch_queue", "list_tasks", "get_task_summary")
+
+
 def remote(url, token, message, timeout=1100):
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     if token:
         headers["Authorization"] = "Bearer " + token
     req = Request(url, data=json.dumps(message).encode(), headers=headers)
+    params = message.get("params") if isinstance(message, dict) else None
+    polling = (isinstance(params, dict) and message.get("method") == "tools/call"
+               and "id" in message and params.get("name") in POLL_TOOLS)
     try:
-        response = build_opener(NoRedirect()).open(req, timeout=timeout)
+        response = open_query(build_opener(NoRedirect()), req, timeout=timeout, retryable=polling)
     except HTTPError as exc:
+        if exc.code == 429 and polling:
+            with exc:
+                delay = exc.headers.get("Retry-After", "") if exc.headers else ""
+            reply = error(message["id"], -32013, "Query rate limit exceeded")
+            details = {"http_status": 429}
+            if re.fullmatch(r"[0-9]{1,9}", delay):
+                details["retry_after_seconds"] = int(delay)
+            reply["error"]["data"] = details
+            return reply, {"version": None, "tools_hash": None, "query_refused": True}
         if exc.code != 503:
             raise
         with exc:
@@ -346,7 +362,8 @@ def main(argv=None):
                         response = error(message["id"], -32010, budget_message) if "id" in message else None
                     else:
                         response, meta = remote(args.url, args.token, message)
-                        if tool_call and (meta.get("upgrade_refused") or meta.get("maintenance_refused")):
+                        if tool_call and (meta.get("upgrade_refused") or meta.get("maintenance_refused")
+                                          or meta.get("query_refused")):
                             calls -= 1
                         tools_hash = meta["tools_hash"]
                         if tools_hash:

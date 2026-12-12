@@ -27,7 +27,7 @@ from . import __version__
 from . import clients as client_adapters
 from . import components, prompts, provider, updater, worker as worker_component
 from .attribution import normalize_model_id
-from .http_transport import build_opener
+from .http_transport import build_opener, open_query
 from .stdio import NoRedirect
 from .util import atomic_write
 from .validation import validate_host_url
@@ -68,7 +68,11 @@ def request_json(args, path, data=None):
         headers["Content-Type"] = "application/json"
         body = json.dumps(data).encode("utf-8")
     request = Request(args.url.rstrip("/") + path, data=body, headers=headers)
-    with build_opener(NoRedirect).open(request, timeout=30) as response:
+    endpoint = urlsplit(path).path
+    polling = body is None and (endpoint in ("/api/tasks", "/api/dispatch/queue", "/api/cluster/live",
+                                             "/api/leaderboard", "/api/verifiers")
+                                or (endpoint.startswith("/api/tasks/") and endpoint.count("/") == 3))
+    with open_query(build_opener(NoRedirect), request, timeout=30, retryable=polling) as response:
         return json.load(response)
 
 
