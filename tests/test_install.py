@@ -1,3 +1,4 @@
+import io
 import itertools
 import json
 import os
@@ -208,6 +209,35 @@ def test_direct_verifier_only_uses_explicit_worker(home, fake_host, monkeypatch)
     assert str(worker) in command and "--only-own" in command and "--token-file" in command
     assert "--sandbox-external" not in command
     assert not any(path.startswith("/verifier/") for _, path, _ in host.requests)
+
+
+@pytest.mark.parametrize(("answers", "direct"), [("4\n\n", False), ("all\n1\n", False), ("1 4\n2\n", True)])
+def test_interactive_verifier_choice(home, fake_host, monkeypatch, capsys, answers, direct):
+    fake_host.roles = ["prover", "planner", "draft_verifier"]
+    launches = []
+    monkeypatch.setattr(sys, "stdin", io.StringIO(answers))
+    monkeypatch.setattr(device_login, "deploy", lambda url, path, mode: launches.append(mode))
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install"]) == 0
+    assert launches == [direct]
+    output = capsys.readouterr().out
+    assert output.count("Verifier 接入方式") == 1
+    assert "Docker 一键接入" in output and "复用本机已有环境" in output
+
+
+@pytest.mark.parametrize("answers", ["4\n3\n", "4\n"])
+def test_bad_or_interrupted_choice_stops_before_auth(home, fake_host, monkeypatch, answers):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(answers))
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install"]) == 1
+    assert not host.requests and not list(home.rglob("*.token"))
+
+
+def test_interactive_prover_skips_verifier_choice(home, fake_host, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("1\n"))
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install"]) == 0
+    assert "Verifier 接入方式" not in capsys.readouterr().out
 
 
 def test_interactive_cancel_does_not_replace_install(home, fake_host):

@@ -1,10 +1,10 @@
 # ProofMesh Client 3.0
 
-通过 MCP 让本机 Agent 参与 Lean 证明，或为团队贡献验证算力。客户端需要 Python 3.11+，只用标准库。使用团队提供的可信 HTTPS 地址。开放注册的站点只需 GitHub 授权，普通身份无需邀请码；私有站点按管理员要求加入。以下命令适用于已部署 v3 制品的 Host。
+通过 MCP 让本机 Agent 参与 Lean 证明，或在本机验证自己的证明草稿。客户端需要 Python 3.11+，只用标准库。使用团队提供的可信 HTTPS 地址。开放注册的站点只需 GitHub 授权，普通身份无需邀请码；私有站点按管理员要求加入。以下命令适用于已部署 v3 制品的 Host。
 
 ## 快速接入
 
-主站成员可直接使用 v3 独立分发渠道。需要 Python 3.11+，参与 Verifier 另需已启动的 Docker Compose v2。
+主站成员可直接使用 v3 独立分发渠道。需要 Python 3.11+，选择 Docker 接入 Verifier 时还需已启动的 Docker 和 Compose v2。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist/install.sh | sh
@@ -45,7 +45,9 @@ Researcher 与 Prover 共用一份凭据。未开放探索时可先做证明，�
 
 ## 贡献算力
 
-选择 Verifier 时默认用 Docker Compose v2 启动 Engine 的参与者镜像，限本人草稿。Compose 文件随 client.pyz 分发，镜像已包含 Worker、Lean 和 Mathlib。Host 确认两项自检后才会显示就绪。只装 Verifier 时无需配置 MCP。
+交互菜单选中 Verifier 后，输入 1 或回车使用 Docker 后台运行，输入 2 复用本机已有环境并在前台运行。两种方式都只验证本人草稿。
+
+直接传入身份会跳过方式选择。`sh install.sh verifier` 使用 Docker Compose v2 启动 Engine 的参与者镜像。Compose 文件随 client.pyz 分发，镜像已包含 Worker、Lean 和 Mathlib。Host 确认两项自检后才会显示就绪。只装 Verifier 时无需配置 MCP。
 已有合规 Linux 沙箱和 Lean 环境时，可设置 `PROOFMESH_LEAN_PROJECT`、`PROOFMESH_WORKER_PYZ` 绝对路径并执行 `sh install.sh verifier --direct`。若已安装 CLI，等价命令为 `proofmesh-client login --url "$PROOFMESH_URL" --install verifier --direct`。Worker 在前台运行。参见 [Engine 成员说明](https://github.com/ProofMesh-org/ProofMesh/blob/dev/docs/MEMBER_ONBOARDING.md)。
 
 ## CLI

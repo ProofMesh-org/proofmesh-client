@@ -93,12 +93,6 @@ def authorize(url):
 
 
 def select_modes(choices):
-    if not choices:
-        print(MENU, flush=True)
-        try:
-            choices = input("> ").split()
-        except EOFError:
-            raise ValueError("请显式传入身份，例如 sh install.sh prover") from None
     if choices == ["all"]:
         return set(MODES)
     numbers = dict(zip("1234", MODES))
@@ -149,13 +143,25 @@ def login(args):
     validate_host_url(args.url, secure_for="login")
     url = args.url.rstrip("/")
     install = args.install is not None
+    modes = set()
     if install:
         if ".dev" in __version__:
             print(f"[DEV 测试版 {__version__}] 仅用于预发站，使用独立安装目录。")
         print(f"ProofMesh · 加入团队\nHost  {url}\n")
-    modes = select_modes(args.install) if install else set()
-    if install and not modes:
-        return
+        try:
+            modes = select_modes(args.install or input(MENU + "\n> ").split())
+            if not modes:
+                return
+            if "verifier" in modes and not args.install and not args.direct:
+                print("\nVerifier 接入方式（仅验证本人的草稿）")
+                print("  1  Docker 一键接入（推荐）  自动下载镜像，在后台运行。")
+                print("  2  复用本机已有环境        需已配置 Linux 沙箱、Lean、Mathlib 和 Worker，在前台运行。")
+                choice = input("请输入编号，回车选择 1：").strip()
+                if choice not in ("", "1", "2"):
+                    raise ValueError("请选择 1 或 2")
+                args.direct = choice == "2"
+        except EOFError:
+            raise ValueError("输入中断，请重新运行或显式传入身份，例如 sh install.sh verifier") from None
     mapping = {"researcher": "prover", "verifier": "draft_verifier"}
     roles = {mapping.get(mode, mode) for mode in modes} if install else set(args.role or ["prover"])
     if args.direct and "verifier" not in modes:
@@ -168,10 +174,7 @@ def login(args):
         raise ValueError("凭据文件已存在，请指定新的 --token-out 路径")
     if install:
         print("已选  " + "、".join(mode.title() for mode in MODES if mode in modes))
-        if "verifier" in modes and not args.direct:
-            print("Verifier 将通过 Docker 在后台运行。")
-        print(f"\n[1/3] 检查环境\n  Python {sys.version.split()[0]} 可用")
-        print("[2/3] 检查设备授权")
+        print(f"\n[1/3] 检查环境\n  Python {sys.version.split()[0]} 可用\n[2/3] 检查设备授权")
     paths = device_paths(args, url, install, roles)
     if not install:
         for path in paths.values():
