@@ -87,49 +87,12 @@ class FakeHost:
                     name = path[1:]
                     return self._send(200, (owner.bundle / name).read_text().replace("__ORIGIN__", owner.origin),
                                       "text/plain")
-                if path == "/api/tasks":
-                    if not self._authorized():
-                        return self._send(401, {"error": "credential required"})
-                    return self._send(200, [{"task_id": "demo", "module_name": "Demo", "status": "ACTIVE",
-                                             "backend": "mock", "paused_count": 1}])
                 if path == "/api/tasks/demo":
                     return self._send(200, {"task_id": "demo", "module_name": "Demo", "status": "ACTIVE",
                                             "backend": "mock", "merge_error": None, "paused_count": 0,
                                             "pending_proposals": [],
                                             "nodes": [{"node_id": "n1", "status": "OPEN", "claimed_by": None,
                                                        "lease_expires_at": 0, "depends_on": []}]})
-                if path == "/api/cluster/live":
-                    return self._send(200, {
-                        "online": {"planners": {"count": 1}, "provers": {"count": 2},
-                                   "verifiers": {"verifier_mode": "remote", "backend": "mock",
-                                                 "online_workers": 1, "busy_slots": 0, "total_slots": 1}},
-                        "runtime": {"uptime_seconds": 10, "total_active_minutes": 1,
-                                    "total_compile_seconds": 0, "verify_pass_rate_pct": 100,
-                                    "verify_runs_total": 1},
-                        "outcomes": {"tasks_merged": 0, "tasks_total": 1, "verified_leaves": 0},
-                        "tokens": {"self_reported_total": 0}, "alerts": []})
-                if path == "/api/leaderboard":
-                    return self._send(200, {"leaderboard_markdown": "board-md"})
-                if path == "/api/verifiers":
-                    return self._send(200, {"mode": "remote", "workers": []})
-                if path == "/api/tasks/demo/credits":
-                    return self._send(200, {"attribution_markdown": "credits-md"})
-                if path == "/api/tasks/demo/merged":
-                    return self._send(200, {"status": "MERGED", "merge_error": None,
-                                            "merged_source": "theorem demo : True := by trivial\n"})
-                if path == "/api/tasks/demo/metacognition":
-                    return self._send(200, {"enabled": True, "task_id": "demo", "findings": []})
-                if path == "/api/tasks/demo/reflect":
-                    return self._send(200, {"task_id": "demo", "findings": []})
-                if path == "/api/tasks/demo/red-team":
-                    return self._send(200, {"task_id": "demo", "findings": [],
-                                            "summary": {"findings": 0, "highest_severity": "none"}})
-                if path == "/api/dispatch/queue":
-                    return self._send(200, {"backend": "mock", "paused_count": 0, "queue": []})
-                if path == "/api/models/tiers":
-                    return self._send(200, {"sources": ["test"], "tiers": {}})
-                if path == "/api/toolkit/search":
-                    return self._send(200, {"available": True, "entries": []})
                 return self._send(404, {"error": "not found"})
 
             def do_POST(self):
@@ -161,13 +124,8 @@ class FakeHost:
                 if path == "/auth/github/account":
                     return self._send(200, {"member_id": "m1", "roles": owner.roles,
                                             "verifier_mode": "remote", "login": "demo"})
-                if path.startswith("/api/me/agents"):
-                    if path.endswith("/attach"):
-                        return self._send(200, {"token": "pm_agent_test", "agent_id": "a1"})
-                    if path.endswith("/heartbeat"):
-                        return self._send(200, {"stop": False})
-                    if path.endswith("/disconnect"):
-                        return self._send(200, {"ok": True})
+                if path == "/api/echo":
+                    return self._send(200, body)
                 if path == "/mcp":
                     if not self._authorized():
                         return self._send(401, {"error": "credential required"})

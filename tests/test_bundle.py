@@ -44,11 +44,11 @@ def test_zipapp_runs_without_site_packages(tmp_path):
     assert result.stdout.strip() == __version__
 
 
-def test_zipapp_planner_watch(tmp_path, fake_host):
+def test_zipapp_api(tmp_path, fake_host):
     bundle.build(tmp_path)
     with fake_host as host:
-        result = subprocess.run([sys.executable, "-I", str(tmp_path / "client.pyz"), "planner-watch",
-                                 "--url", host.origin, "--task-id", "demo", "--once"],
+        result = subprocess.run([sys.executable, "-I", str(tmp_path / "client.pyz"), "api", "/api/tasks/demo",
+                                 "--url", host.origin],
                                 capture_output=True, text=True, check=True, timeout=10)
-        assert json.loads(result.stdout) == {"needs_replan_nodes": [], "pending_replan_proposals": []}
+        assert json.loads(result.stdout)["task_id"] == "demo"
         assert host.requests == [("GET", "/api/tasks/demo", None)]

@@ -258,35 +258,38 @@ def mcp_url(value):
     return value
 
 
+def add_credentials(parser):
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--token", default=None)
+    group.add_argument("--token-env", default="PROOFMESH_TOKEN", type=token_env_name,
+                        help="environment variable holding the member token")
+    group.add_argument("--token-file", type=Path,
+                        help="read the member token from a private file instead of the environment")
+
+
+def credential(args):
+    if args.token_file is not None:
+        return read_token_file(args.token_file)
+    return args.token if args.token is not None else os.getenv(args.token_env)
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description="Proxy line-delimited MCP to a ProofMesh Host.")
     parser.add_argument("--url", required=True, help="Host base URL or full /mcp endpoint")
-    parser.add_argument("--token", default=None)
-    parser.add_argument("--token-env", default="PROOFMESH_TOKEN", type=token_env_name,
-                        help="environment variable holding the member token")
-    parser.add_argument("--token-file", type=Path,
-                        help="read the member token from a private file instead of the environment")
+    add_credentials(parser)
     parser.add_argument("--max-minutes", type=float, default=os.getenv("PROOFMESH_MAX_MINUTES"))
     parser.add_argument("--max-calls", type=int, default=os.getenv("PROOFMESH_MAX_CALLS"))
     parser.add_argument("--auto-release", action="store_true",
                         default=os.getenv("PROOFMESH_AUTO_RELEASE") == "1",
                         help="release an active node lease with save_checkpoint(release=True) when the proxy exits")
-    parser.add_argument("--allow-agent-approve-replan", action="store_true",
-                        default=os.getenv("PROOFMESH_ALLOW_AGENT_APPROVE_REPLAN") == "1")
     args = parser.parse_args(argv)
     if args.max_minutes is not None and (not math.isfinite(args.max_minutes) or args.max_minutes < 0):
         parser.error("--max-minutes must be finite and non-negative")
     if args.max_calls is not None and args.max_calls < 0:
         parser.error("--max-calls must be non-negative")
-    if args.token_file is not None:
-        try:
-            args.token = read_token_file(args.token_file)
-        except ValueError as exc:
-            parser.error(str(exc))
-    elif args.token is None:
-        args.token = os.getenv(args.token_env)
     try:
+        args.token = credential(args)
         args.url = mcp_url(args.url)
     except ValueError as exc:
         parser.error(str(exc))
