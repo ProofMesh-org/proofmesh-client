@@ -22,7 +22,7 @@ from .validation import validate_host_url
 
 VERIFIER_DEVICES = {"draft_verifier", "trusted_verifier"}
 MODES = ("prover", "researcher", "planner", "verifier")
-MENU = """请选择参与身份（可多选）：
+MENU = """你想怎样参与？（可多选）
 
   1  Prover      领取证明节点，用 Lean 编写并提交证明。任何级别模型可参与
   2  Researcher  参与开放课题的探索，研究思路、寻找反例或提出拆解方案。高级模型可额外勾选
@@ -107,6 +107,8 @@ def login(args):
     validate_host_url(args.url, secure_for="login")
     url = args.url.rstrip("/")
     install = args.install is not None
+    if install:
+        print(f"ProofMesh · 加入团队\nHost  {url}\n")
     modes = select_modes(args.install) if install else set()
     if install and not modes:
         return
@@ -120,6 +122,12 @@ def login(args):
         raise ValueError("choose one verifier role")
     if args.token_out and args.token_out.expanduser().exists():
         raise ValueError("凭据文件已存在，请指定新的 --token-out 路径")
+    if install:
+        print("已选  " + "、".join(mode.title() for mode in MODES if mode in modes))
+        if "verifier" in modes and not args.direct:
+            print("Verifier 将通过 Docker 在后台运行。")
+        print(f"\n[1/3] 检查环境\n  Python {sys.version.split()[0]} 可用")
+        print("[2/3] GitHub 授权")
     setup = authorize(url)
     account = request(url, "/auth/github/account", setup, b"{}")
     member = account.get("member_id")
@@ -170,7 +178,14 @@ def login(args):
         for path in paths.values():
             print(path)
         return
-    print("ProofMesh 客户端安装完成。")
+    print("[3/3] 安装与检查")
+    if args.publish:
+        source = Path(sys.argv[0]).absolute()
+        target = source.with_name("client.pyz")
+        if not source.name.startswith(".client-"):
+            raise ValueError("无法识别安装脚本下载的临时文件")
+        os.replace(source, target)
+        sys.argv[0] = str(target)
     return finish_install(url, paths, modes, args.direct)
 
 
@@ -182,6 +197,7 @@ def show_config(url, role, path):
     print(f"""
 方式一：手动配置 MCP
 将下面的启动命令填入你的 Agent 的 MCP 配置，服务名称填 {name}，连接方式选 stdio。
+如果命令和参数分开填写，请按方式二中的 command 和 args 填写。
 {join([command, *argv])}
 
 方式二：将以下内容发给这台电脑上的 Agent（推荐）
@@ -204,7 +220,6 @@ def finish_install(url, paths, modes, direct):
     for role, path in paths.items():
         if role in VERIFIER_DEVICES:
             continue
-        show_config(url, role, path)
         try:
             for idx, method in enumerate(("initialize", "tools/list"), 1):
                 message = {"jsonrpc": "2.0", "id": idx, "method": method, "params": {}}
@@ -220,6 +235,11 @@ def finish_install(url, paths, modes, direct):
         except (HTTPException, OSError, ValueError, KeyError, TypeError):
             print(f"{role} 的 MCP 检查失败，请检查网络和设备授权。", file=sys.stderr)
             failed = True
+    if set(paths) - VERIFIER_DEVICES:
+        print("客户端安装完成。请选择一种方式接入你的 Agent。")
+        for role, path in paths.items():
+            if role not in VERIFIER_DEVICES:
+                show_config(url, role, path)
     if "draft_verifier" in paths:
         try:
             deploy(url, paths["draft_verifier"], direct)
@@ -255,6 +275,7 @@ def add_login(commands):
     parser.add_argument("--name", default="v3-" + uuid.uuid4().hex[:12])
     parser.add_argument("--token-out", type=Path)
     parser.add_argument("--direct", action="store_true")
+    parser.add_argument("--publish", action="store_true", help=argparse.SUPPRESS)
     roles = parser.add_mutually_exclusive_group()
     roles.add_argument("--role", action="append", choices=["prover", "planner", *sorted(VERIFIER_DEVICES)])
     roles.add_argument("--install", nargs="*", help=argparse.SUPPRESS)

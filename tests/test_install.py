@@ -3,6 +3,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -186,3 +187,33 @@ def test_direct_verifier_only_uses_explicit_worker(home, fake_host, monkeypatch)
     assert str(worker) in command and "--only-own" in command and "--token-file" in command
     assert "--sandbox-external" not in command
     assert not any(path.startswith("/verifier/") for _, path, _ in host.requests)
+
+
+def test_interactive_cancel_does_not_replace_install(home, fake_host):
+    target = home / "client.pyz"
+    target.write_bytes(b"previous installation")
+    bundle.build(home / "dist")
+    candidate = home / ".client-candidate"
+    candidate.write_bytes((home / "dist/client.pyz").read_bytes())
+    with fake_host as host:
+        result = subprocess.run([sys.executable, "-I", "-X", "utf8", str(candidate), "login",
+                                 "--publish", "--url", host.origin, "--install"],
+                                input="\n", capture_output=True, encoding="utf-8", check=True)
+    assert device_login.MENU in result.stdout
+    assert target.read_bytes() == b"previous installation"
+    assert not host.requests
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell installer")
+def test_powershell_install_and_reinstall(home, fake_host):
+    fake_host.bundle = home / "dist"
+    bundle.build(fake_host.bundle)
+    with fake_host as host:
+        script = (host.bundle / "install.ps1").read_text().replace("__ORIGIN__", host.origin)
+        installer = home / "install.ps1"
+        installer.write_text(script, encoding="utf-8-sig")
+        for _ in range(2):
+            subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                            "-File", str(installer), "1", "2"], timeout=40, check=True)
+            assert (home / "ProofMesh/v3/client.pyz").read_bytes() == (host.bundle / "client.pyz").read_bytes()
+    assert sum(path.endswith("/activate") for _, path, _ in host.requests) == 1

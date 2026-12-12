@@ -14,7 +14,6 @@ install_proofmesh() (
 with open(sys.argv[1],"rb") as f:
     if hashlib.file_digest(f,"sha256").hexdigest() != sys.argv[2].strip():
         sys.exit("client.pyz checksum mismatch")' "$tmp" "$digest"
-    mv -f "$tmp" "$dir/client.pyz"
     if [ "$#" -eq 0 ] && [ ! -t 0 ]; then
         if ! (: </dev/tty) 2>/dev/null; then
             echo 'No terminal. Specify roles, e.g. sh -s -- prover researcher' >&2
@@ -22,6 +21,6 @@ with open(sys.argv[1],"rb") as f:
         fi
         exec </dev/tty
     fi
-    python3 -I -X utf8 "$dir/client.pyz" login --url "$origin" --install "$@"
+    python3 -I -X utf8 "$tmp" login --publish --url "$origin" --install "$@"
 )
 install_proofmesh "$@"
