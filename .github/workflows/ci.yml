@@ -173,3 +173,22 @@ jobs:
           commit=$(git commit-tree "$tree" "${parent[@]}" -m "Client v3 from $GITHUB_SHA")
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
           git push origin "$commit:refs/heads/v3-dist"
+      - name: Check anonymous downloads from the public installer URLs
+        run: |
+          set -euo pipefail
+          channel=https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist
+          for attempt in {1..21}; do
+            ready=true
+            for file in dist/*; do
+              if ! curl -fsS --max-time 30 "$channel/${file##*/}" | cmp -s - "$file"; then
+                ready=false
+                break
+              fi
+            done
+            if "$ready"; then
+              echo "Public installer and bundle match the tested files."
+              exit 0
+            fi
+            sleep 15
+          done
+          exit 1
