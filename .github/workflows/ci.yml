@@ -97,7 +97,6 @@ jobs:
         run: python scripts/e2e_engine.py --engine engine --bundle dist/client.pyz
 
   participant-smoke:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [verify, import-isolation, engine-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -108,7 +107,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: ProofMesh-org/ProofMesh
-          ref: dev
+          ref: e81e6bc8d18c639308a083b6fe0930b9bafe77a1  # Engine #562
           path: engine
           persist-credentials: false
       - uses: actions/checkout@v7
@@ -121,7 +120,16 @@ jobs:
         with:
           python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run the packaged installer against the public participant image
+      - name: Build the matching candidate only for pre-merge verification
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          cd engine
+          image=$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)
+          python scripts/build_worker.py --out "$RUNNER_TEMP/worker"
+          chmod 644 "$RUNNER_TEMP/worker/worker.pyz"
+          docker build --network=none -f deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
+      - name: Exercise the packaged client with real Compose, Lean and Mathlib
         run: |
           set -euo pipefail
           cmp engine/deploy/verifier/compose.yml proofmesh_client/installers/compose.yml
@@ -132,6 +140,7 @@ jobs:
           python engine/scripts/e2e_participant.py --host engine/rust/target/debug/pm-host \
             --fallback fallback --client dist/client.pyz
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           name: tested-dist
           path: dist/
