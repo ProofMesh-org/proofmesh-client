@@ -45,7 +45,7 @@ Researcher 与 Prover 共用一份凭据。未开放探索时可先做证明，�
 
 ## 贡献算力
 
-交互菜单选中 Verifier 后，输入 1 或回车使用 Docker 后台运行，输入 2 复用本机已有环境并在前台运行。两种方式都只验证本人草稿。
+交互菜单选中 Verifier 后，输入 1 或回车使用 Docker 后台运行，输入 2 复用本机已有环境并在前台运行。自有环境默认只接本人草稿。Docker 通过 Host 的 Lean 和 Mathlib 自检后，可接本人和其他成员的共享草稿。开放派单课题的草稿源码可能送到其他成员的机器上。正式验证需管理员手动授予可信算力。
 
 直接传入身份会跳过方式选择。`sh install.sh verifier` 使用 Docker Compose v2 启动 Engine 的参与者镜像。Compose 文件随 client.pyz 分发，镜像已包含 Worker、Lean 和 Mathlib。Host 确认两项自检后才会显示就绪。只装 Verifier 时无需配置 MCP。
 已有合规 Linux 沙箱和 Lean 环境时，可设置 `PROOFMESH_LEAN_PROJECT`、`PROOFMESH_WORKER_PYZ` 绝对路径并执行 `sh install.sh verifier --direct`。若已安装 CLI，等价命令为 `proofmesh-client login --url "$PROOFMESH_URL" --install verifier --direct`。Worker 在前台运行。参见 [Engine 成员说明](https://github.com/ProofMesh-org/ProofMesh/blob/dev/docs/MEMBER_ONBOARDING.md)。

@@ -107,7 +107,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: ProofMesh-org/ProofMesh
-          ref: e81e6bc8d18c639308a083b6fe0930b9bafe77a1  # Engine #562
+          ref: 555aa3f7798135d2835ec24bff3ae556b7396da6  # Engine shared participant drafts
           path: engine
           persist-credentials: false
       - uses: actions/checkout@v7
