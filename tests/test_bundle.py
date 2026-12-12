@@ -17,7 +17,7 @@ def test_bundle_is_deterministic_and_matches_manifest(tmp_path):
     assert first["files"]["client.pyz"]["sha256"] == hashlib.sha256(left).hexdigest()
     assert second == first
     assert (tmp_path / "one" / "client.pyz.sha256").read_text().strip() == first["files"]["client.pyz"]["sha256"]
-    for name in ("install.sh", "install.ps1", "client-catalog.json", "client-bundle.json"):
+    for name in ("install.sh", "install.ps1", "client-bundle.json"):
         assert (tmp_path / "one" / name).is_file()
         if name in first["files"]:
             data = (tmp_path / "one" / name).read_bytes()
@@ -42,16 +42,6 @@ def test_zipapp_runs_without_site_packages(tmp_path):
     result = subprocess.run([sys.executable, "-I", str(tmp_path / "client.pyz"), "--version"],
                             capture_output=True, text=True, check=True)
     assert result.stdout.strip() == __version__
-
-
-def test_catalog_contains_adapters(tmp_path):
-    bundle.build(tmp_path)
-    document = json.loads((tmp_path / "client-catalog.json").read_text(encoding="utf-8"))
-    assert document["schema"] == 1
-    assert document["client_version"] == __version__
-    assert len(document["clients"]) >= 50
-    codex = next(item for item in document["clients"] if item["id"] == "codex")
-    assert codex["transport"] == "command"
 
 
 def test_zipapp_planner_watch(tmp_path, fake_host):

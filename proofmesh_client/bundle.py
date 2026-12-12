@@ -8,12 +8,10 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from . import CONTRACT_VERSION, __version__
-from .catalog import catalog
 
 PACKAGE = "proofmesh_client"
 ARCHIVE_NAME = "client.pyz"
 MANIFEST_NAME = "client-bundle.json"
-CATALOG_NAME = "client-catalog.json"
 
 
 def _write(bundle, name, data):
@@ -58,16 +56,14 @@ def manifest(artifacts):
 
 
 def build(outdir):
-    """Write client.pyz, its digest, installers, catalog and manifest to ``outdir``."""
+    """Write client.pyz, its digest, installers and manifest to ``outdir``."""
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     root = package_root()
-    catalog_bytes = (json.dumps(catalog(), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     artifacts = {
         ARCHIVE_NAME: archive(),
         "install.sh": (root / "installers" / "install.sh").read_bytes(),
         "install.ps1": (root / "installers" / "install.ps1").read_bytes(),
-        CATALOG_NAME: catalog_bytes,
     }
     for name, data in artifacts.items():
         (outdir / name).write_bytes(data)

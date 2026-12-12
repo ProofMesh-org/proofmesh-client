@@ -32,7 +32,6 @@ jobs:
             dist/client.pyz.sha256 \
             dist/install.sh \
             dist/install.ps1 \
-            dist/client-catalog.json \
             dist/client-bundle.json \
             --title "ProofMesh Client $GITHUB_REF_NAME" \
             --generate-notes
