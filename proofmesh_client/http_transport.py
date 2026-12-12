@@ -11,7 +11,7 @@ import time
 import urllib.request
 import zlib
 from collections import deque
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 IDLE_TIMEOUT = 45.0
 MAX_IDLE_PER_HOST = 8
@@ -476,3 +476,26 @@ def build_opener(*handlers, pool=None):
         _ProxyGzipHandler(),
         *handlers,
     )
+
+
+def open_query(opener, request, *, timeout, retryable=False):
+    """Replay only an explicitly allowed read, once, within its timeout."""
+    deadline = time.monotonic() + timeout
+    try:
+        return opener.open(request, timeout=timeout)
+    except HTTPError as exc:
+        if exc.code != 429 or not retryable:
+            raise
+        raw = (exc.headers.get("Retry-After", "") if exc.headers else "").strip()
+        if not (raw.isascii() and raw.isdigit() and len(raw) <= 2):
+            raise
+        delay = int(raw)
+        # Long waits must not hold the stdio reader and delay a lease renewal.
+        if not 1 <= delay <= 2 or deadline - time.monotonic() <= delay:
+            raise
+        exc.close()
+        time.sleep(delay)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise
+    return opener.open(request, timeout=remaining)
