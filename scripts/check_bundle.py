@@ -25,6 +25,8 @@ def main():
     if (root / "client.pyz.sha256").read_text().strip() != manifest["files"]["client.pyz"]["sha256"]:
         raise SystemExit("standalone digest mismatch")
     with ZipFile(root / "client.pyz") as archive:
+        if "proofmesh_client/installers/compose.yml" not in archive.namelist():
+            raise SystemExit("participant Compose manifest missing from client.pyz")
         if any(n != "__main__.py" and not n.startswith("proofmesh_client/") for n in archive.namelist()):
             raise SystemExit("unexpected package in client.pyz")
     print("bundle ok:", manifest["client_version"])

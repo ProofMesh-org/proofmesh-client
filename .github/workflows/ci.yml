@@ -95,3 +95,81 @@ jobs:
         env:
           PROOFMESH_E2E_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/proofmesh
         run: python scripts/e2e_engine.py --engine engine --bundle dist/client.pyz
+
+  participant-smoke:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [verify, import-isolation, engine-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ProofMesh-org/ProofMesh
+          ref: dev
+          path: engine
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ProofMesh-org/ProofMesh
+          ref: ff7e0eb2e5faaddbc4e914e8f45969ddd1ecc3f5
+          path: fallback
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run the packaged installer against the public participant image
+        run: |
+          set -euo pipefail
+          cmp engine/deploy/verifier/compose.yml proofmesh_client/installers/compose.yml
+          python -m pip install 'psycopg[binary]>=3.2'
+          python -m proofmesh_client.bundle dist
+          python scripts/check_bundle.py dist
+          cargo build --locked --manifest-path engine/rust/Cargo.toml -p pm-host --bin pm-host
+          python engine/scripts/e2e_participant.py --host engine/rust/target/debug/pm-host \
+            --fallback fallback --client dist/client.pyz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tested-dist
+          path: dist/
+          if-no-files-found: error
+
+  publish-v3:
+    needs: participant-smoke
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-dist
+          path: dist/
+      - name: Publish the tested standalone installer channel without touching v2
+        run: |
+          set -euo pipefail
+          python scripts/check_scope.py
+          python scripts/check_bundle.py dist
+          image=$(awk '$1=="image:" {print $2}' proofmesh_client/installers/compose.yml)
+          DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect --raw "$image" |
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          parent=()
+          if git ls-remote --exit-code origin refs/heads/v3-dist; then
+            git fetch --depth=1 origin refs/heads/v3-dist
+            parent=(-p "$(git rev-parse FETCH_HEAD)")
+          fi
+          export GIT_INDEX_FILE="$RUNNER_TEMP/v3.index"
+          git add -f dist
+          tree=$(git write-tree --prefix=dist/)
+          commit=$(git commit-tree "$tree" "${parent[@]}" -m "Client v3 from $GITHUB_SHA")
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          git push origin "$commit:refs/heads/v3-dist"

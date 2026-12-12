@@ -153,7 +153,7 @@ def test_auth_poll_backoff(monkeypatch):
 
 def test_verifier_launch_and_failure_preserve_mcp(home, fake_host, monkeypatch, capsys):
     fake_host.roles = ["prover", "verifier"]
-    fake_host.get_results["/verifier/compose.yml"] = (200, b"services: {}")
+    monkeypatch.setenv("COMPOSE_FILE", "unexpected.yml")
     monkeypatch.setattr(device_login.shutil, "which", lambda name: "docker")
     calls = []
 
@@ -161,6 +161,10 @@ def test_verifier_launch_and_failure_preserve_mcp(home, fake_host, monkeypatch, 
         calls.append(argv)
         assert argv[:2] == ["docker", "compose"]
         assert "--wait" in argv
+        manifest = Path(argv[argv.index("-f") + 1]).read_text()
+        assert "participant-v3.0.0" in manifest and "--only-own" in manifest
+        assert "COMPOSE_FILE" not in kwargs["env"]
+        assert kwargs["env"]["COMPOSE_DISABLE_ENV_FILE"] == "1"
         assert "pm_device_" not in str(argv)
         assert kwargs["env"]["PROOFMESH_TOKEN"].startswith("pm_device_")
         raise subprocess.CalledProcessError(1, argv)
@@ -168,6 +172,7 @@ def test_verifier_launch_and_failure_preserve_mcp(home, fake_host, monkeypatch, 
     monkeypatch.setattr(device_login.subprocess, "run", run)
     with fake_host as host:
         assert cli.main(["login", "--url", host.origin, "--install", "1", "4"]) == 1
+    assert not any(path.startswith("/verifier/") for _, path, _ in host.requests)
     assert len(calls) == 1 and next(home.rglob("prover.token")).is_file()
     output = capsys.readouterr()
     assert "复制开始" in output.out

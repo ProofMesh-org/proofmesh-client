@@ -2,6 +2,11 @@
 param([switch]$Direct, [Parameter(ValueFromRemainingArguments=$true)][string[]]$Roles)
 $ErrorActionPreference = 'Stop'
 $origin = '__ORIGIN__'
+$artifacts = $origin
+if ($origin.StartsWith('__')) {
+    $origin = 'https://proofmesh.goldbach.tech'
+    $artifacts = 'https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist'
+}
 $python = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue
 $opts = @('-3')
 if (!$python) { $python = Get-Command python.exe -CommandType Application; $opts = @() }
@@ -11,8 +16,8 @@ $dir = Join-Path $env:LOCALAPPDATA 'ProofMesh\v3'
 [IO.Directory]::CreateDirectory($dir) | Out-Null
 $tmp = Join-Path $dir ('.client-' + [IO.Path]::GetRandomFileName())
 try {
-    Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri "$origin/client.pyz" -OutFile $tmp
-    $digest = (Invoke-RestMethod -MaximumRedirection 0 -Uri "$origin/client.pyz.sha256").Trim()
+    Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri "$artifacts/client.pyz" -OutFile $tmp
+    $digest = (Invoke-RestMethod -MaximumRedirection 0 -Uri "$artifacts/client.pyz.sha256").Trim()
     if ((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash -ne $digest) { throw 'client.pyz checksum mismatch' }
     if ($Direct) { $Roles = @($Roles) + '--direct' }
     & $python.Source @opts -I -X utf8 $tmp login --publish --url $origin --install @Roles

@@ -12,6 +12,7 @@ import sys
 import time
 import uuid
 from http.client import HTTPException
+from importlib.resources import files
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request
@@ -260,13 +261,14 @@ def deploy(url, path, direct):
     if not shutil.which("docker"):
         raise ValueError("未找到 Docker。请安装 Docker Compose 或准备本机 Lean 与 Worker 后使用 verifier --direct。")
     compose = path.with_name("compose.yml")
-    with stdio.opener.open(url + "/verifier/compose.yml", timeout=30) as response:
-        atomic_write(compose, response.read().decode())
-    env = dict(os.environ, PROOFMESH_URL=url, PROOFMESH_TOKEN=stdio.read_token_file(path))
+    manifest = files("proofmesh_client").joinpath("installers", "compose.yml")
+    atomic_write(compose, manifest.read_text(encoding="utf-8"))
+    env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSE_")}
+    env.update(PROOFMESH_URL=url, PROOFMESH_TOKEN=stdio.read_token_file(path), COMPOSE_DISABLE_ENV_FILE="1")
     project = f"pm-{path.parent.parent.name}-{path.parent.name}"
     subprocess.run(["docker", "compose", "-p", project, "-f", str(compose),
                     "up", "-d", "--wait", "--wait-timeout", "360"], env=env, check=True)
-    print("Verifier 已在后台运行并报告心跳。请在 Web 核对 Lean 自检与接单状态。")
+    print("Verifier 已在后台运行，Host 已确认 Lean 和 Mathlib 自检通过。当前只接收本人的草稿。")
 
 
 def add_login(commands):
