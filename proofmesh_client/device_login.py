@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request
 
-from . import stdio
+from . import __version__, stdio
 from .util import atomic_write
 from .validation import validate_host_url
 
@@ -112,6 +112,8 @@ def login(args):
     url = args.url.rstrip("/")
     install = args.install is not None
     if install:
+        if ".dev" in __version__:
+            print(f"[DEV 测试版 {__version__}] 仅用于预发站，使用独立安装目录。")
         print(f"ProofMesh · 加入团队\nHost  {url}\n")
     modes = select_modes(args.install) if install else set()
     if install and not modes:
@@ -195,6 +197,8 @@ def login(args):
 
 def show_config(url, role, path):
     name = "proofmesh-planner" if role == "planner" else "proofmesh"
+    if ".dev" in __version__:
+        name += "-dev"
     command = sys.executable
     argv = ["-I", str(Path(sys.argv[0]).absolute()), "mcp", "--url", url + "/mcp", "--token-file", str(path)]
     join = subprocess.list2cmdline if os.name == "nt" else shlex.join

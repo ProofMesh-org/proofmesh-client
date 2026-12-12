@@ -51,3 +51,24 @@ def test_zipapp_api(tmp_path, fake_host):
                                 capture_output=True, text=True, check=True, timeout=10)
         assert json.loads(result.stdout)["task_id"] == "demo"
         assert host.requests == [("GET", "/api/tasks/demo", None)]
+
+
+def test_dev_channel_is_isolated_and_cannot_pass_stable_checks(tmp_path):
+    from pathlib import Path
+    from zipfile import ZipFile
+
+    revision = "a1" * 20
+    manifest = bundle.build(tmp_path, dev_revision=revision)
+    assert manifest["channel"] == "dev" and manifest["engine_commit"] == revision
+    for name, directory in (("install.sh", "ProofMesh/v3-dev"), ("install.ps1", r"ProofMesh\v3-dev")):
+        script = (tmp_path / name).read_text()
+        assert directory in script and "https://proofmesh.dwknowledge.cloud" in script
+        assert "ProofMesh-org/ProofMesh/v3-dev-dist" in script
+        assert "goldbach.tech" not in script and "proofmesh-client/v3-dist" not in script
+    with ZipFile(tmp_path / "client.pyz") as archive:
+        assert b"participant-v3-dev-" + revision.encode() in archive.read("proofmesh_client/installers/compose.yml")
+    version = subprocess.check_output([sys.executable, "-I", tmp_path / "client.pyz", "--version"], text=True)
+    assert version.strip() == manifest["client_version"] == __version__ + ".dev0+g" + revision[:12]
+    check = [sys.executable, Path(__file__).parents[1] / "scripts/check_bundle.py", tmp_path]
+    subprocess.run([*check, "--dev-revision", revision], check=True)
+    assert subprocess.run(check).returncode != 0

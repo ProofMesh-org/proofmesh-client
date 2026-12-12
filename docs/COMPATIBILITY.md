@@ -31,3 +31,17 @@ Compose 固定在 client.pyz 内，不需要额外静态路由。主站邀请页
 出现登录、权限、派单、租约异常时停止推广，恢复原 Web 说明与上一组制品，切回原命令及有效设备授权。
 对照 Host 核实未决任务，保持原 submission_id、lease_epoch 和 job_id 语义，避免重复提交。
 回滚不涉及数据库变更，不移动已发布标签。
+
+### DEV 预发测试
+
+Engine 的 dev 流水线按 Engine 提交构建独立的 Client 测试包，使用预发站 https://proofmesh.dwknowledge.cloud 和绑定该提交的 Verifier 镜像。测试包带有 `.dev0+g` 版本标记，安装目录为 `v3-dev`，MCP 服务名带 `-dev`，凭据及 Compose 项目按 Host 和成员隔离。正式渠道继续使用 `v3-dist`。测试者须先在预发站绑定 GitHub，身份与主站独立。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist/install.sh | sh -s -- verifier
+```
+
+Windows PowerShell 使用以下命令。省略身份参数可打开四身份多选菜单。
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist/install.ps1))) verifier
+```
