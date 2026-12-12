@@ -156,7 +156,7 @@ def smoke_proxy(exchange):
     return len(names)
 
 
-def run(engine, database_url, engine_python=None):
+def run(engine, database_url, engine_python=None, bundle=None):
     engine = Path(engine).expanduser().resolve()
     if not (engine / "proofmesh" / "server.py").is_file():
         raise SystemExit(f"{engine} is not a ProofMesh Engine checkout")
@@ -181,8 +181,8 @@ def run(engine, database_url, engine_python=None):
         ) as host:
             try:
                 health = wait_health(port, host, log_path)
-                command = [sys.executable, "-u", "-m", "proofmesh_client.stdio",
-                           "--url", f"http://127.0.0.1:{port}/mcp", "--token", TOKEN]
+                entry = ["-I", str(bundle.resolve()), "mcp"] if bundle else ["-m", "proofmesh_client.stdio"]
+                command = [sys.executable, "-u", *entry, "--url", f"http://127.0.0.1:{port}/mcp", "--token", TOKEN]
                 with start_proxy(command) as exchange:
                     count = smoke_proxy(exchange)
                 print(f"e2e ok: Host {health.get('version')} tools={count} task=even_sum_bound")
@@ -200,12 +200,25 @@ def main(argv=None):
                         help="PostgreSQL DSN (default: PROOFMESH_E2E_DATABASE_URL)")
     parser.add_argument("--engine-python", default=os.getenv("PROOFMESH_E2E_PYTHON"),
                         help="Python with psycopg for the Engine process")
+    parser.add_argument("--bundle", type=Path, help="exercise a built client.pyz")
+    parser.add_argument("--url", help="read-only MCP smoke on a deployment using PROOFMESH_TOKEN")
     args = parser.parse_args(argv)
+    if args.url:
+        if not args.bundle or not os.getenv("PROOFMESH_TOKEN"):
+            parser.error("--url requires --bundle and PROOFMESH_TOKEN")
+        command = [sys.executable, "-I", str(args.bundle.resolve()), "mcp", "--url", args.url]
+        with start_proxy(command) as exchange:
+            for i, method in enumerate(("initialize", "tools/list"), 1):
+                reply = exchange({"jsonrpc": "2.0", "id": i, "method": method, "params": {}})
+                if "result" not in reply:
+                    raise SystemExit(f"{method} failed")
+            print("Host MCP reachable, tools:", len(reply["result"]["tools"]))
+        return 0
     if not args.engine:
         parser.error("pass --engine PATH or set PROOFMESH_ENGINE")
     if not args.database_url:
         parser.error("pass --database-url or set PROOFMESH_E2E_DATABASE_URL")
-    return run(args.engine, args.database_url, args.engine_python)
+    return run(args.engine, args.database_url, args.engine_python, args.bundle)
 
 
 if __name__ == "__main__":

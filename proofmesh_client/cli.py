@@ -27,6 +27,8 @@ def doctor(url, token):
 
 
 def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "mcp":
         return stdio.main(argv[1:])

@@ -1,139 +1,56 @@
-# ProofMesh Client
+# ProofMesh Client 3.0
 
-ProofMesh 的成员客户端：远程 MCP stdio 代理、成员 CLI、Agent 配置与发现、
-Prover 运行器、GitHub 设备登录和安装升级流程。
+通过 MCP 让本机 Agent 参与 Lean 证明，或为团队贡献验证算力。客户端需要 Python 3.11+，只用标准库。使用团队提供的可信 HTTPS 地址，先通过邀请绑定 GitHub 账号。以下命令适用于已部署 v3 制品的 Host。
 
-客户端通过 MCP 和 HTTP 连接团队 Host。Host 持有团队黑板、租约和证明状态；
-本仓不打开 SQLite 黑板，也不包含验证器、Host 或页面实现。
+## 快速接入
 
-## 安装
+在 macOS、Linux 或 WSL 中运行 `curl -fsSL "$PROOFMESH_URL/install.sh" | sh`。Windows 在 PowerShell 中运行 `irm "$env:PROOFMESH_URL/install.ps1" | iex`。在终端输入编号，空格分隔可多选。输入 `all` 全选，直接回车退出。浏览器完成一次 GitHub 授权后，脚本只激活已获授权的设备角色。
 
-成员机器使用 Host 提供的安装入口：
+- **1 Prover**　领取证明节点，用 Lean 编写并提交证明。任何级别模型可参与
+- **2 Researcher**　参与开放课题的探索，研究思路、寻找反例或提出拆解方案。高级模型可额外勾选
+- **3 Planner**　创建课题、拆分证明任务，审阅并整合成员的成果。仅限受邀的数学组成员
+- **4 Verifier**　提供本机算力，运行 Lean 检查证明。
 
-**Linux / WSL**
+也可以直接传参，例如 `sh install.sh prover researcher`、`sh install.sh verifier` 或
+`curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- prover verifier`。下载的脚本须已由团队替换 __ORIGIN__。
+Researcher 与 Prover 共用一份凭据。未开放探索时可先做证明，开放后无需重装。Planner 权限由 Host 检查，普通邀请用户全选也会跳过。只选未获授权的身份时安装失败。
+
+## 连接 Agent
+
+安装末尾会给出本机的完整启动命令和一段可复制的配置提示。选择其中一种方式即可。
+手动配置时，MCP 服务名为 `proofmesh`，类型为 stdio。以下仅为示例，尖括号表示要替换的绝对路径。
+
+```json
+{
+  "command": "<Python 解释器绝对路径>",
+  "args": ["-I", "<client.pyz 绝对路径>", "mcp", "--url", "https://host.example/mcp", "--token-file", "<私有凭据文件绝对路径>"]
+}
+```
+
+也可把终端中「复制开始」和「复制结束」之间的文字发给本机 Agent。确认 Agent 已加载服务并能执行 initialize 和 tools/list。Planner 使用独立的 `proofmesh-planner` 和凭据。客户端不会扫描或改写其他软件的配置。
+
+原生 Streamable HTTP 客户端可使用 `https://host.example/mcp`，由客户端的凭据管理功能注入 Authorization Bearer 头。直连时没有本地代理的预算及退出释放保护。不要在聊天、配置或命令行中粘贴令牌。
+
+## 贡献算力
+
+选择 Verifier 时默认用 Docker Compose v2 启动 Engine 的参与者镜像，限本人草稿。团队需额外发布
+`/verifier/compose.yml`。该文件能控制本机 Docker，只使用可信团队的安装脚本和制品。启动后在 Web 核对心跳、Lean 自检和接单状态。只装 Verifier 时无需配置 MCP。
+已有合规 Linux 沙箱和 Lean 环境时，可设置 `PROOFMESH_LEAN_PROJECT`、`PROOFMESH_WORKER_PYZ` 绝对路径并执行 `sh install.sh verifier --direct`，Worker 在前台运行。参见 [Engine 成员说明](https://github.com/ProofMesh-org/ProofMesh/blob/dev/docs/MEMBER_ONBOARDING.md)。
+
+## CLI
+
+`python -I client.pyz` 与已安装的 `proofmesh-client` 共用四条命令。
 
 ```sh
-curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh
+python -I client.pyz login --url "$PROOFMESH_URL" --role prover --token-out "$HOME/.config/proofmesh/token"
+python -I client.pyz doctor --url "$PROOFMESH_URL" --token-file "$HOME/.config/proofmesh/token"
+python -I client.pyz api /api/tasks --url "$PROOFMESH_URL" --token-file "$HOME/.config/proofmesh/token"
+python -I client.pyz mcp --url "$PROOFMESH_URL/mcp" --token-file "$HOME/.config/proofmesh/token" --max-minutes 60 --auto-release
 ```
 
-**Windows PowerShell**
+`api` 默认 GET，提供 `--data JSON` 时 POST。MCP 也可使用独立的 `proofmesh-mcp-stdio`。通过
+`--token-file`、`--token-env` 或默认环境变量 PROOFMESH_TOKEN 提供凭据。
+`--max-calls` 和 `--max-minutes` 限制本地参与预算，允许已验证的提交和必要交接。`--auto-release`
+退出时尝试保存并释放持有的租约，待确认的提交除外。
 
-```powershell
-irm https://proofmesh.goldbach.tech/install.ps1 | iex
-```
-
-安装器下载 `client.pyz` 与 SHA-256，校验通过后运行安装向导。向导完成
-GitHub 设备授权，按角色注册 MCP 或后台 Prover。
-
-## 命令
-
-```sh
-proofmesh-client clients                 # 列出已收录的 Agent 客户端
-proofmesh-client connect --client codex  # 打印 MCP 注册片段
-proofmesh-client doctor --mcp-config ~/.codex/config.toml
-proofmesh-client doctor --url "$PROOFMESH_URL" --token "$PROOFMESH_TOKEN"
-proofmesh-client upgrade --url "$PROOFMESH_URL" --check
-proofmesh-client provide --url "$PROOFMESH_URL" --client codex --model gpt-5.4
-proofmesh-client status --url "$PROOFMESH_URL"
-proofmesh-client components            # 查看已安装的 client/worker 组件
-proofmesh-client worker enroll --host "$PROOFMESH_URL" --name gpu-1 \
-  --role draft_verifier --token-out ~/.config/proofmesh/verifier.token
-proofmesh-client worker install --release ./worker-release --host "$PROOFMESH_URL" \
-  --name gpu-1 --role draft_verifier --token-file ~/.config/proofmesh/verifier.token
-```
-
-Client 只提供成员侧功能：远程 MCP、成员 CLI、Agent 配置、Prover runner、
-设备登录、安装与自更新。它不包含 Host、SQLite/PostgreSQL 黑板、Verifier
-或本地 stdio 代理。Host 运维命令（`serve`、`verifier-worker`、`init-tokens`
-等）由 Engine 仓的 `proofmesh` 提供。`proofmesh-mcp-stdio` 只支持 `--url`。
-
-### 与 Verifier 同机部署
-
-Client 用一个 `components.json` 账本管理两种独立组件：
-
-- `client`：profile 的 `client.pyz`，每个 Prover/Planner 一条；
-- `worker`：从 Engine 发布的 `worker-bundle.json` + 制品安装的 Verifier Worker，独立 token、独立 systemd 任务；A1/A2 后容器化 Worker 的生产生命周期可能由 Host/运维承担，本路径保留为本地/开发用途。
-
-安装向导也可一次装完：
-
-```sh
-curl -fsSL https://proofmesh.goldbach.tech/install.sh | sh -s -- \
-  --with-verifier --worker-release ./worker-release --worker-name gpu-1 \
-  --worker-role draft_verifier
-```
-
-不传 `--worker-token-file` 时，向导复用同一次 GitHub 设备授权，按角色派生并写入
-私有 verifier token；也可以先 `worker enroll` 单独生成 token。
-
-镜像由 Engine 镜像负责人提供 digest，Client 只消费，不构建。交接说明见
-[`docs/WORKER_IMAGES.md`](docs/WORKER_IMAGES.md)。
-
-`worker` 的 release 目录/HTTPS 基址需要包含 `worker-bundle.json` 和制品；manifest 的 `argv` 支持 `{python}`、`{artifact}`、`{host}`、`{token_file}` 占位符。Client 只下载、校验、注册服务，不包含 Worker 代码。
-
-## 构建发行包
-
-```sh
-python -m proofmesh_client.bundle dist
-```
-
-产物：
-
-- `client.pyz` 与 `client.pyz.sha256`
-- `install.sh`、`install.ps1`（保留 `__ORIGIN__` 占位符，由 Host 注入）
-- `client-catalog.json`（给 Host/Web 消费的适配目录）
-- `client-bundle.json`（版本、契约范围和文件摘要）
-
-Host 的 `--client-artifacts-dir`（或同域静态发布目录）提供
-`/install.sh`、`/install.ps1`、`/client.pyz`、`/client.pyz.sha256` 四个稳定路径。
-`client-bundle.json` 是发布元数据；Host 若同时提供它，`upgrade` 用语义版本，
-否则按 `client.pyz.sha256` 做内容哈希热更新。
-
-## 兼容边界
-
-- 本仓的 `proofmesh_client` 包与 Engine 的 `proofmesh` 包可同时安装。
-- profile 目录、`profile.json` 字段、keyring slot、DPAPI 格式和 systemd/计划任务
-  名称保持与迁移前一致。
-- `lease_epoch`、`submission_id`、`job_id` 语义由 Host 契约固定。代理只在进程内
-  跟踪回执；升级不序列化在途租约，由 Host 按租约过期回收。
-- 服务端接口基线见 Engine 仓 `docs/INTERFACE_CONTRACT.md`（#273）。本仓按
-  `CONTRACT_VERSION = 1` 消费。
-
-## 开发
-
-```sh
-python -m venv .venv && . .venv/bin/activate
-python -m pip install -e '.[dev]'
-pytest -q
-python -m proofmesh_client.bundle dist
-python -I dist/client.pyz --version
-```
-
-仅使用 Python 3.11+ 标准库；pytest 只用于开发。测试使用 fake Host，不需要
-Lean、Docker 或真实团队凭据。可选的真实 Host 冒烟（dev 分支需要 PostgreSQL）：
-
-```sh
-PROOFMESH_ENGINE=../ProofMesh \
-PROOFMESH_E2E_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/proofmesh \
-python -m pytest -q tests/test_e2e_engine.py
-# 或
-python scripts/e2e_engine.py --engine ../ProofMesh \
-  --database-url postgresql://postgres:postgres@127.0.0.1:5432/proofmesh
-```
-
-## 迁移状态
-
-从 [ProofMesh](https://github.com/ProofMesh-org/ProofMesh) 的 `dev` 分支
-（headless Engine）迁出成员客户端（#271、#272、#275）。Client 只通过
-HTTP/MCP 连接 Host，不导入 `proofmesh` 包，也不携带服务端代码；Host 从
-`--client-artifacts-dir` 或同域静态目录提供四个发行文件。
-
-### Planner 监控与成员查询
-
-`proofmesh-client planner-watch --url "$PROOFMESH_URL" --changes-only` 输出新阻塞的节点版本和新出现的待审提案。
-可用 `--task-id` 限定任务，`--once` 读取一次，`--interval` 指定轮询秒数。
-`--on-event-cmd` 指定本地可执行程序，事件通过环境变量 `PROOFMESH_WATCH_EVENT_JSON` 传入。
-
-`status --ready-only` 请求 Host 筛选已就绪的任务目录。
-`notes list|post` 和 `proposals list|approve|reject` 支持原仓写法，原有连字符命令继续可用。
-`credits`、`export-merged`、`metacognition`、`reflect`、`red-team` 接受位置任务 ID 和 `--task-id` 两种写法。
-`verifiers`、`metacognition` 和 `reflect` 默认输出 JSON，加 `--text` 可查看文本报告。
+升级、旧版迁移与回滚见[兼容说明](docs/COMPATIBILITY.md)。构建和测试见[贡献指南](CONTRIBUTING.md)。

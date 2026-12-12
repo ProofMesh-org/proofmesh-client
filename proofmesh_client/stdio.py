@@ -1,12 +1,7 @@
-"""Line-delimited MCP proxy over HTTP, with local client-side budgets.
-
-This is the remote half of the old ``proofmesh.mcp_stdio``. It imports only
-stdlib and this package: no database, service, verifier or Host modules. The
-local ``--db`` mode is delegated to an installed Engine distribution.
-"""
+"""Line-delimited remote MCP proxy with local budgets and lease tracking."""
 
 import argparse
-from http.client import IncompleteRead
+from http.client import HTTPException, IncompleteRead
 import hashlib
 import json
 import math
@@ -43,6 +38,9 @@ TERMINAL_TOOLS = ("submit_proof", "submit_refinement", "submit_skeleton", "repor
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
+
+
+opener = build_opener(NoRedirect())
 
 
 def error(rpc_id, code, message):
@@ -184,7 +182,7 @@ def remote(url, token, message, timeout=1100):
         headers["Authorization"] = "Bearer " + token
     req = Request(url, data=json.dumps(message).encode(), headers=headers)
     try:
-        response = build_opener(NoRedirect()).open(req, timeout=timeout)
+        response = opener.open(req, timeout=timeout)
     except HTTPError as exc:
         if exc.code != 503:
             raise
@@ -270,7 +268,9 @@ def add_credentials(parser):
 def credential(args):
     if args.token_file is not None:
         return read_token_file(args.token_file)
-    return args.token if args.token is not None else os.getenv(args.token_env)
+    if args.token is not None:
+        return args.token
+    return os.getenv(args.token_env)
 
 
 def main(argv=None):
@@ -345,8 +345,8 @@ def main(argv=None):
                             listed = isinstance(message, dict) and message.get("method") == "tools/list"
                             notify = last_tools_hash is not None and tools_hash != last_tools_hash and not listed
                             last_tools_hash = tools_hash
-                except (OSError, ValueError, URLError, IncompleteRead) as exc:
-                    print(f"Proxy error: {exc}", file=sys.stderr)
+                except (OSError, ValueError, URLError, HTTPException) as exc:
+                    print(f"Proxy error: {type(exc).__name__}", file=sys.stderr)
                     detail = ("Incomplete HTTP response; request outcome unknown"
                               if isinstance(exc, IncompleteRead) else "Proxy request failed")
                     response = (None if isinstance(message, dict) and "id" not in message
@@ -374,8 +374,8 @@ def main(argv=None):
                 reply, _ = remote(args.url, args.token, message, timeout=15)
                 if not request_succeeded(reply):
                     print("Auto-release rejected for", active_claim["node_id"], file=sys.stderr)
-            except (OSError, ValueError, URLError, IncompleteRead) as exc:
-                print(f"Auto-release failed: {exc}", file=sys.stderr)
+            except (OSError, ValueError, URLError, HTTPException) as exc:
+                print(f"Auto-release failed: {type(exc).__name__}", file=sys.stderr)
 
 
 if __name__ == "__main__":

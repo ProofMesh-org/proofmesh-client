@@ -1,81 +1,31 @@
-# 兼容与回滚
+# Client 3.0 迁移与回滚
 
-## 版本窗口
+Client 版本与 Engine 版本独立。v3 使用契约 1。CI 用固定 Engine ff7e0eb 和 PostgreSQL 验证 MCP。
+目标 Host 须分别实测登录、工具目录和 Verifier 通信，不能从 Engine 主版本号推断就绪。
+登录要求 GitHub Device Flow v1、已绑定成员和批量设备激活。部署必须提供对应路由或可用的上游。
 
-| Client | Host | 说明 |
-|---|---|---|
-| 2.15.x | Engine `dev` / headless，契约 1 | 远程 MCP + REST；Host 通过 `--client-artifacts-dir` 或同域静态目录提供客户端制品 |
-| 后续 2.x | 契约 1 | 保持旧命令、profile、安装路径兼容 |
+## 从 2.x 迁移
 
-Client 不感知 Host 的数据库实现（SQLite/PostgreSQL）和部署拓扑；只消费
-`/api/health`、`/api/runtime`、MCP 与成员 REST。
+1. 保留当前安装包、原配置、旧设备授权和服务名。暂停旧后台 Prover 领单，保存检查点并核实未决提交回执。停止旧服务后再切换。必要时用原版本的卸载工具撤销旧 MCP 注册。
+2. 从独立 v3 入口运行新脚本。新 pyz 在 POSIX 的 ~/.local/share/ProofMesh/v3 或 Windows 的 %LOCALAPPDATA%/ProofMesh/v3。脚本按 Host 和成员隔离 ~/.config/proofmesh 下的设备文件。显式单角色 login 默认写 ~/.config/proofmesh/token。POSIX 权限须为 0600，Windows 使用账户私有目录并检查 ACL。
+3. 用新的设备名登录，避免同名设备轮换导致回退凭据失效。重复安装时会核对既有凭据的角色和成员，不自动重置。凭据失效时先核实并移开对应旧文件，再重新授权。
+4. 把 `mcp PROFILE` 改为终端给出的 `mcp --url … --token-file …`。启动 Agent，核对工具和身份。确认工作正常后再按原平台方式处理旧 systemd 服务、计划任务、keyring、DPAPI、profile 和组件账本。新版不会读取或清除它们。
 
-## 必须保持的兼容面
+## 命令变化
 
-- `client.pyz install|register|run|mcp` 四个动作及其参数；
-- profile 目录哈希输入 `[host, member, role]`、`profile.json` 字段、keyring slot 命名、DPAPI 载荷；
-- systemd unit 与 Windows 计划任务名称；
-- `/install.sh`、`/install.ps1`、`/client.pyz`、`/client.pyz.sha256` 四个稳定路径；
-- `lease_epoch`、`submission_id`、`job_id` 语义；
-- MCP 工具名与 `tools/list` 的 role 裁剪。
+- install、register、run、clients、connect 和自动卸载退出。脚本输出标准启动参数，由用户或其 Agent 完成注册。
+- provide、prover-prompt、--agent-slot、无效的 --allow-agent-approve-replan 参数退出。Agent 自行调度，权限由 Host 决定。
+- worker enroll 改用 login 的 draft_verifier 或 trusted_verifier。components 和 worker 管理命令退出。部署与维护由 Engine 负责，默认 Docker 方案不注册系统服务。Docker 管理员能读取容器环境，勿公开 inspect、config 输出。
+- status、planner-watch、live、dispatch-queue、tiers、search-toolkit、notes、proposals、credits、leaderboard、verifiers、metacognition、reflect、red-team 及其别名改用 Web、MCP 或 api。api 不提供轮询、报表格式化、export-merged 和 certificate 的文件导出功能。依赖旧导出校验的自动化先保留固定版本。
+- upgrade、--restart 退出。重跑脚本或核对同版本摘要后替换 pyz，随后自行重启 Agent。
 
-Host 的 `--client-artifacts-dir` 与静态发布目录都按这四个文件名提供制品。Host
-直接返回页面或制品时应保持 404/静态目录行为一致，客户端不依赖 Host 进程内打包。
+## 分发与回滚
 
-## 升级
+保留 v2 的独立地址和完整制品。旧升级器可能直接用 v3 覆盖现有 profile，先在隔离地址试装。
+v3 同域提供 client.pyz、client.pyz.sha256、install.sh、install.ps1、client-bundle.json。
+manifest 采用 schema 1，不再提供 client-catalog.json。按部署的可信 origin 渲染两个脚本中的
+__ORIGIN__ 后再发布。Engine 另提供 /verifier/compose.yml。Web 读取 Client manifest 选择接入说明。
 
-`client.pyz` 是自包含 zipapp，更新只替换文件：
-
-1. `upgrade --url` 先读 `/api/runtime`，确认 Host 托管客户端制品；
-2. 读 `/client.pyz.sha256`，与本地 `client.pyz` 的 SHA-256 比较；
-3. 不同则下载 `/client.pyz`，校验摘要，检查 `__main__.py` 与路径穿越，原子替换；
-4. 加 `--restart` 时重启对应 profile 的 systemd 用户服务；Windows 任务需重新登录/手动启动。
-
-若 Host 同时提供 `client-bundle.json`，优先按语义版本比较，支持显式降级；
-没有 manifest 时只做内容哈希更新，不猜测版本号。
-
-运行中的服务继续使用旧 `client.pyz` 文件句柄；新进程从 Host 重新认领，不序列化
-旧进程的 `LeaseTracker`。旧租约由 Host 按 TTL 回收；退出时 `--auto-release`
-仍会尝试交还当前租约。有待确认提交时退出，代理不自动 release；重试使用同一
-`submission_id` 保证幂等。
-
-## 回滚
-
-Host 侧保留 `current` / `previous` 两组静态制品，切换只改指针，不重启 Host、
-不回退数据库。Client 回滚：
-
-- 重新运行上一版本的 `install.sh`/`install.ps1`，或
-- 把上一组 `/client.pyz` 放回 profile 目录并重启服务。
-
-## 组件账本与同机 Worker
-
-`components.json` 记录 client profile 与可选 Worker 的版本、路径、服务名和制品哈希，
-不记录明文 token。Client 和 Worker 使用独立的 systemd 用户服务、独立 token 文件：
-
-- Client：`proofmesh-<profile-hash>.service`
-- Worker：`proofmesh-worker-<name>.service`
-
-Host 控制面正在从 Python 逐步迁移到 Rust（#312），但 Client 只依赖稳定的 HTTP/MCP 契约，
-不依赖 Host 实现语言，也不随 Host 迁移改协议。
-
-Worker 是 Engine 发布的独立制品。`worker enroll` 复用 GitHub 设备授权生成 verifier token；
-`proofmesh-client worker install` 只读取
-`worker-bundle.json`、校验制品 SHA-256、写私有 token、注册服务；不把 Worker 代码
-打进 `client.pyz`。Worker 更新先替换制品再重启服务；重启失败时命令返回非零并保留
-`restart_required`，不会把旧进程继续运行报告成成功。
-
-## Verifier 镜像协作
-
-镜像由 Engine 仓的镜像负责人构建并发布 digest；Client 只消费 `worker-bundle.json` 的
-`argv`，`runtime.images` 仅作为元数据，不解析、不构建镜像。交接字段、验收条件和示例见
-[`docs/WORKER_IMAGES.md`](WORKER_IMAGES.md)。
-
-## 已知边界
-
-- Client 不提供 `--db` 本地模式，也不包含 Host、数据库、Verifier 或 Worker。
-- 裸 `proofmesh`、`proofmesh-engine-stdio` 和 `verifier-worker` 由 Engine 提供；
-  Client 提供 `proofmesh-client` 与 `proofmesh-mcp-stdio`。
-- Verifier Worker 由 Engine 独立发行；Client 只提供可选的安装/更新/服务编排。
-- MCP 条目仍写入 Python 与 profile 的绝对路径（#227）；移动解释器或 profile 需要重新安装。
-- 静态 Caddy `file_server` 不会替换 `install.sh` 的 `__ORIGIN__`；安装脚本需由发布
-  流程按 Host origin 预渲染，或由 Host 的 `--client-artifacts-dir` 提供。
+出现登录、权限、派单、租约异常时停止推广，恢复原 Web 说明与上一组制品，切回原命令及有效设备授权。
+对照 Host 核实未决任务，保持原 submission_id、lease_epoch 和 job_id 语义，避免重复提交。
+回滚不涉及数据库变更，不移动已发布标签。

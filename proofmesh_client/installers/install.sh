@@ -16,7 +16,11 @@ with open(sys.argv[1],"rb") as f:
         sys.exit("client.pyz checksum mismatch")' "$tmp" "$digest"
     mv -f "$tmp" "$dir/client.pyz"
     if [ "$#" -eq 0 ] && [ ! -t 0 ]; then
-        exec </dev/tty || exit 2
+        if ! (: </dev/tty) 2>/dev/null; then
+            echo 'No terminal. Specify roles, e.g. sh -s -- prover researcher' >&2
+            exit 2
+        fi
+        exec </dev/tty
     fi
     python3 -I -X utf8 "$dir/client.pyz" login --url "$origin" --install "$@"
 )

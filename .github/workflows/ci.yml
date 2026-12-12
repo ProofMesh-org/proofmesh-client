@@ -25,8 +25,6 @@ jobs:
             python: '3.13'
           - os: windows-latest
             python: '3.12'
-          # macOS ships no systemd; run one Python version there so the
-          # interactive-only client paths stay covered (ProofMesh#255).
           - os: macos-latest
             python: '3.11'
     steps:
@@ -54,11 +52,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
+      - run: python scripts/check_scope.py
       - name: Remote client must not import Engine modules
         run: |
           python - <<'PY'
           import sys
-          import proofmesh_client.stdio
+          import proofmesh_client.stdio, proofmesh_client.cli, proofmesh_client.device_login
           leaked = sorted(m for m in sys.modules if m == "proofmesh" or m.startswith("proofmesh."))
           assert not leaked, leaked
           print("remote client import closure is Engine-free")
@@ -91,7 +90,8 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install 'psycopg[binary]>=3.2'
+      - run: python -m proofmesh_client.bundle dist
       - name: Client proxy against the pinned dev Engine
         env:
           PROOFMESH_E2E_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/proofmesh
-        run: python scripts/e2e_engine.py --engine engine
+        run: python scripts/e2e_engine.py --engine engine --bundle dist/client.pyz

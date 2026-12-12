@@ -3,7 +3,6 @@ import json
 import os
 import shlex
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -101,3 +100,89 @@ def test_login_never_clobbers_existing_token(home, fake_host):
         assert cli.main(argv) == 1
     assert token.read_text().strip() == device_login.enrollment_token(SETUP_TOKEN, "draft_verifier", "gpu-1")
     assert sum(path.endswith("/activate") for _, path, _ in host.requests) == 1
+
+
+def test_granted_planner_separate_mcp_and_no_private_values(home, fake_host, capsys):
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "2", "3"]) == 0
+    text = capsys.readouterr().out
+    assert text.count("复制开始") == 2
+    assert "proofmesh-planner" in text
+    assert "pm_device_" not in text and SETUP_TOKEN not in text
+    assert {p.name for p in home.rglob("*.token")} == {"prover.token", "planner.token"}
+
+
+def test_reinstall_reuses_prover_without_rotation(home, fake_host, capsys):
+    with fake_host as host:
+        args = ["login", "--url", host.origin, "--install"]
+        assert cli.main(args + ["2"]) == 0
+        first = next(home.rglob("prover.token"))
+        initial = first.read_bytes()
+        assert cli.main(args + ["1", "3"]) == 0
+    activations = [data["devices"] for _, path, data in host.requests if path.endswith("/activate")]
+    assert [[entry["role"] for entry in devices] for devices in activations] == [["prover"], ["planner"]]
+    assert first.read_bytes() == initial
+
+
+def test_wrong_activation_never_publishes_partial_batch(home, fake_host, monkeypatch):
+    real = device_login.request
+
+    def mismatch(url, path, *args, **kwargs):
+        response = real(url, path, *args, **kwargs)
+        if path.endswith("/activate"):
+            response["prover"]["token"] = "wrong"
+        return response
+
+    monkeypatch.setattr(device_login, "request", mismatch)
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 1
+    assert not list(home.rglob("*.token"))
+
+
+def test_auth_poll_backoff(monkeypatch):
+    slept = []
+    monkeypatch.setattr(device_login.time, "sleep", slept.append)
+    replies = iter([{"interval": 2, "device_code": "d", "expires_in": 120, "user_code": "user"},
+                    {"status": "authorization_pending"}, {"status": "slow_down"},
+                    {"status": "approved", "device_token_version": 1, "setup_token": SETUP_TOKEN}])
+    monkeypatch.setattr(device_login, "request", lambda *a, **kw: next(replies))
+    assert device_login.authorize("https://example.org") == SETUP_TOKEN
+    assert slept == [2, 2, 7]
+
+
+def test_verifier_launch_and_failure_preserve_mcp(home, fake_host, monkeypatch, capsys):
+    fake_host.roles = ["prover", "verifier"]
+    fake_host.get_results["/verifier/compose.yml"] = (200, b"services: {}")
+    monkeypatch.setattr(device_login.shutil, "which", lambda name: "docker")
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        assert argv[:2] == ["docker", "compose"]
+        assert "--wait" in argv
+        assert "pm_device_" not in str(argv)
+        assert kwargs["env"]["PROOFMESH_TOKEN"].startswith("pm_device_")
+        raise subprocess.CalledProcessError(1, argv)
+
+    monkeypatch.setattr(device_login.subprocess, "run", run)
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "4"]) == 1
+    assert len(calls) == 1 and next(home.rglob("prover.token")).is_file()
+    output = capsys.readouterr()
+    assert "复制开始" in output.out
+    assert "pm_device_" not in output.err and "凭据已保留" in output.err
+
+
+def test_direct_verifier_only_uses_explicit_worker(home, fake_host, monkeypatch):
+    fake_host.roles = ["verifier"]
+    worker = home / "worker.pyz"
+    worker.touch()
+    monkeypatch.setenv("PROOFMESH_WORKER_PYZ", str(worker))
+    launched = []
+    monkeypatch.setattr(device_login.subprocess, "run", lambda argv, **kwargs: launched.append(argv))
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "4", "--direct"]) == 0
+    command, = launched
+    assert str(worker) in command and "--only-own" in command and "--token-file" in command
+    assert "--sandbox-external" not in command
+    assert not any(path.startswith("/verifier/") for _, path, _ in host.requests)

@@ -25,6 +25,7 @@ class FakeHost:
         self.bundle = Path(bundle) if bundle is not None else None
         self.manifest_available = True
         self.mode = "ok"
+        self.tools_hash = "hash-1"
         self.tool_results = {}
         self.get_results = {}
         self.requests = []
@@ -172,7 +173,7 @@ class FakeHost:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("X-ProofMesh-Version", "2.15.0")
-                self.send_header("X-ProofMesh-Tools-Hash", "hash-1")
+                self.send_header("X-ProofMesh-Tools-Hash", owner.tools_hash)
                 self.end_headers()
                 self.wfile.write(data)
 

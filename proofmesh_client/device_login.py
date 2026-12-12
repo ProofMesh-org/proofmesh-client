@@ -6,16 +6,17 @@ import hmac
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import time
 import uuid
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request
 
 from . import stdio
-from .http_transport import build_opener
 from .util import atomic_write
 from .validation import validate_host_url
 
@@ -57,7 +58,7 @@ def request(url, path, token=None, data=None):
     headers = {"Authorization": "Bearer " + token} if token else {}
     if data is not None:
         headers["Content-Type"] = "application/json"
-    with build_opener(stdio.NoRedirect()).open(Request(url + path, data, headers), timeout=30) as reply:
+    with stdio.opener.open(Request(url + path, data, headers), timeout=30) as reply:
         return json.load(reply)
 
 
@@ -103,18 +104,22 @@ def select_modes(choices):
 
 
 def login(args):
+    validate_host_url(args.url, secure_for="login")
     url = args.url.rstrip("/")
-    validate_host_url(url, secure_for="login")
     install = args.install is not None
     modes = select_modes(args.install) if install else set()
     if install and not modes:
         return
     mapping = {"researcher": "prover", "verifier": "draft_verifier"}
     roles = {mapping.get(mode, mode) for mode in modes} if install else set(args.role or ["prover"])
+    if args.direct and "verifier" not in modes:
+        raise ValueError("--direct 仅适用于安装 Verifier")
     if args.token_out and (install or len(roles) != 1):
         raise ValueError("--token-out requires one explicit login role")
     if len(roles & VERIFIER_DEVICES) > 1:
         raise ValueError("choose one verifier role")
+    if args.token_out and args.token_out.expanduser().exists():
+        raise ValueError("凭据文件已存在，请指定新的 --token-out 路径")
     setup = authorize(url)
     account = request(url, "/auth/github/account", setup, b"{}")
     member = account.get("member_id")
@@ -151,15 +156,21 @@ def login(args):
         issued = request(url, "/auth/github/device/activate", setup, payload)
         for spec in pending:
             role = spec["role"]
-            if issued[role]["token"] != enrollment_token(setup, role, args.name):
+            device = issued[role]
+            if (device["role"] != role or device.get("member_id") != member
+                    or device["token"] != enrollment_token(setup, role, args.name)):
                 raise ValueError("Host 返回的设备凭据不匹配")
         for spec in pending:
             role = spec["role"]
-            atomic_write(paths[role], issued[role]["token"] + "\n", replace=False)
+            try:
+                atomic_write(paths[role], issued[role]["token"] + "\n", replace=False)
+            except OSError as exc:
+                raise ValueError(f"设备已授权但无法写入 {paths[role]}，请核对设备并重新授权") from exc
     if not install:
         for path in paths.values():
             print(path)
         return
+    print("ProofMesh 客户端安装完成。")
     return finish_install(url, paths, modes, args.direct)
 
 
@@ -206,30 +217,40 @@ def finish_install(url, paths, modes, direct):
                 print("Researcher 与 Prover 共用此连接。")
                 if not names.intersection({"claim_exploration", "claim_next_exploration"}):
                     print("当前未开放探索工单认领，可先做证明。开放后无需重新配置。")
-        except (OSError, ValueError, KeyError, TypeError):
+        except (HTTPException, OSError, ValueError, KeyError, TypeError):
             print(f"{role} 的 MCP 检查失败，请检查网络和设备授权。", file=sys.stderr)
             failed = True
     if "draft_verifier" in paths:
-        deploy(url, paths["draft_verifier"], direct)
+        try:
+            deploy(url, paths["draft_verifier"], direct)
+        except (OSError, HTTPException, subprocess.CalledProcessError) as exc:
+            raise ValueError("Verifier 未就绪，请检查部署资产与运行环境，凭据已保留，可单独重试。") from exc
     return int(failed)
 
 
 def deploy(url, path, direct):
     if direct:
-        worker = Path(os.environ.get("PROOFMESH_WORKER_PYZ", "worker.pyz")).absolute()
+        worker = Path(os.environ.get("PROOFMESH_WORKER_PYZ", ""))
+        if not worker.is_absolute() or not worker.is_file():
+            raise ValueError("请将 PROOFMESH_WORKER_PYZ 设为可信 worker.pyz 的绝对路径")
+        print("正在前台启动 Direct Verifier，退出终端将停止服务。", flush=True)
         subprocess.run([sys.executable, "-I", str(worker), "--url", url, "--token-file", str(path),
-                        "--only-own"], check=True)
+                        "--only-own", "--no-auto-discover"], check=True)
         return
+    if not shutil.which("docker"):
+        raise ValueError("未找到 Docker。请安装 Docker Compose 或准备本机 Lean 与 Worker 后使用 verifier --direct。")
     compose = path.with_name("compose.yml")
-    with build_opener(stdio.NoRedirect()).open(url + "/verifier/compose.yml", timeout=30) as response:
+    with stdio.opener.open(url + "/verifier/compose.yml", timeout=30) as response:
         atomic_write(compose, response.read().decode())
     env = dict(os.environ, PROOFMESH_URL=url, PROOFMESH_TOKEN=stdio.read_token_file(path))
-    subprocess.run(["docker", "compose", "-f", str(compose), "up", "-d", "--wait"], env=env, check=True)
-    print("Verifier 已在后台运行。")
+    project = f"pm-{path.parent.parent.name}-{path.parent.name}"
+    subprocess.run(["docker", "compose", "-p", project, "-f", str(compose),
+                    "up", "-d", "--wait", "--wait-timeout", "360"], env=env, check=True)
+    print("Verifier 已在后台运行并报告心跳。请在 Web 核对 Lean 自检与接单状态。")
 
 
 def add_login(commands):
-    parser = commands.add_parser("login", help="authorize a device via GitHub")
+    parser = commands.add_parser("login", allow_abbrev=False, help="authorize a device via GitHub")
     parser.add_argument("--url", required=True)
     parser.add_argument("--name", default="v3-" + uuid.uuid4().hex[:12])
     parser.add_argument("--token-out", type=Path)

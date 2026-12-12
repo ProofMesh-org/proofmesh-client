@@ -197,3 +197,24 @@ def test_async_verification_and_exact_submit_retry(fake_host, ok):
             proc.stdin.close()
             assert proc.wait(timeout=10) == 0
         assert any(m["params"]["name"] == "save_checkpoint" for m in host.mcp_calls) == (not ok)
+
+
+def test_maintenance_refunds_budget_and_tools_change_notifies(fake_host):
+    with fake_host as host:
+        proc = _proxy(host.origin, "--max-calls", "1")
+        try:
+            _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            request = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                       "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}}
+            for mode, code in [("maintenance", -32012), ("upgrade", -32011)]:
+                host.mode = mode
+                assert _call(proc, request)["error"]["code"] == code
+            host.mode = "ok"
+            host.tools_hash = "hash-2"
+            assert "result" in _call(proc, request)
+            proc.stdin.close()
+            proc.wait(timeout=10)
+            assert json.loads(proc.stdout.read())["method"] == "notifications/tools/list_changed"
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=10)
