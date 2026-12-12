@@ -16,7 +16,6 @@ import signal
 import sys
 import time
 import uuid
-from contextlib import ExitStack
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -268,7 +267,6 @@ def main(argv=None):
                         help="environment variable holding the member token")
     parser.add_argument("--token-file", type=Path,
                         help="read the member token from a private file instead of the environment")
-    parser.add_argument("--agent-slot", type=int, help="attach this client to an enabled Prover slot")
     parser.add_argument("--max-minutes", type=float, default=os.getenv("PROOFMESH_MAX_MINUTES"))
     parser.add_argument("--max-calls", type=int, default=os.getenv("PROOFMESH_MAX_CALLS"))
     parser.add_argument("--auto-release", action="store_true",
@@ -296,7 +294,6 @@ def main(argv=None):
     calls = 0
     last_tools_hash = None
     leases = LeaseTracker()
-    lifecycle = ExitStack()
 
     def terminate(signum, frame):
         raise SystemExit(0)
@@ -307,14 +304,6 @@ def main(argv=None):
         except (ValueError, OSError):
             pass
     try:
-        if args.agent_slot is not None:
-            from .provider import stdio_slot
-            if not args.url or not args.token:
-                parser.error("--agent-slot needs --url and a named member token")
-            try:
-                args.token = lifecycle.enter_context(stdio_slot(args.url, args.token, args.agent_slot))
-            except (ValueError, OSError) as exc:
-                parser.error(f"failed to attach Prover slot: {exc}")
         for line in sys.stdin.buffer:
             notify = False
             tool_call = False
@@ -384,7 +373,6 @@ def main(argv=None):
                     print("Auto-release rejected for", active_claim["node_id"], file=sys.stderr)
             except (OSError, ValueError, URLError, IncompleteRead) as exc:
                 print(f"Auto-release failed: {exc}", file=sys.stderr)
-        lifecycle.close()
 
 
 if __name__ == "__main__":

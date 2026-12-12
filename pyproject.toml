@@ -24,7 +24,7 @@ proofmesh-client-bundle = "proofmesh_client.bundle:main"
 include = ["proofmesh_client*"]
 
 [tool.setuptools.package-data]
-proofmesh_client = ["installers/*.sh", "installers/*.ps1", "prompt_defaults.toml"]
+proofmesh_client = ["installers/*.sh", "installers/*.ps1"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

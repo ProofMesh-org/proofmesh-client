@@ -44,21 +44,6 @@ def test_zipapp_runs_without_site_packages(tmp_path):
     assert result.stdout.strip() == __version__
 
 
-def test_zipapp_ships_and_reads_the_builtin_prompt(tmp_path):
-    bundle.build(tmp_path)
-    import zipfile
-    with zipfile.ZipFile(tmp_path / "client.pyz") as archive:
-        assert "proofmesh_client/prompt_defaults.toml" in archive.namelist()
-    home = tmp_path / "empty"
-    env = {**os.environ, "XDG_DATA_HOME": str(home), "LOCALAPPDATA": str(home)}
-    env.pop("PROOFMESH_PROVER_PROMPT_FILE", None)
-    result = subprocess.run([sys.executable, "-I", str(tmp_path / "client.pyz"), "prover-prompt", "show",
-                             "--tier", "S", "--agent", "p-9"],
-                            capture_output=True, text=True, check=True, env=env, timeout=10)
-    assert result.stdout.startswith("You are the ProofMesh Prover p-9.")
-    assert "(tier S)" in result.stdout
-
-
 def test_catalog_contains_adapters(tmp_path):
     bundle.build(tmp_path)
     document = json.loads((tmp_path / "client-catalog.json").read_text(encoding="utf-8"))

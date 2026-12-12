@@ -25,7 +25,7 @@ from urllib.request import Request
 
 from . import __version__, device_login, stdio
 from . import clients as client_adapters
-from . import prompts, provider, updater
+from . import updater
 from .attribution import normalize_model_id
 from .http_transport import build_opener
 from .stdio import NoRedirect
@@ -588,38 +588,6 @@ def doctor(args):
     return 0 if ok else 1
 
 
-def prover_prompt_command(args):
-    action = args.prover_prompt_action
-    if action == "init":
-        path = prompts.global_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            atomic_write(path, prompts.builtin_text(), replace=args.force, newline="\n")
-        except FileExistsError:
-            print(f"{path} already exists; pass --force to overwrite it", file=sys.stderr)
-            return 2
-        print(path)
-        return 0
-    if action == "path":
-        print(prompts.resolve().source)
-        return 0
-    config = prompts.resolve()
-    if args.tier:
-        body = config.body(args.agent, args.tier)
-        if body:
-            print(body)
-        return 0
-    sections = [("common", config.common)]
-    sections.extend((f"tier {tier}", config.tiers.get(tier, "")) for tier in prompts.TIERS)
-    sections.append(("default", config.tiers.get("default", "")))
-    for index, (label, text) in enumerate(sections):
-        if index:
-            print()
-        print(f"# {label}")
-        print(text.strip() if text.strip() else "(empty)")
-    return 0
-
-
 def upgrade(args):
     if args.url is None and args.version is None and args.source is None:
         raise ValueError("upgrade requires --url, --version, or --source")
@@ -642,10 +610,6 @@ def upgrade(args):
         if result.get("error"):
             print(result["error"], file=sys.stderr)
     return 0 if result["ok"] else 1
-
-
-def provide_command(args):
-    return provider.provide(args)
 
 
 def task_argument(parser):
@@ -695,30 +659,6 @@ def build_parser():
                    help="restart the per-profile user service after replacing client.pyz")
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=upgrade)
-
-    p = commands.add_parser("provide", help="run the independent Provers enabled in the dashboard")
-    p.add_argument("--url", default=os.getenv("PROOFMESH_URL"))
-    p.add_argument("--client", choices=("codex", "claude-code"), required=True)
-    p.add_argument("--model", required=True)
-    p.add_argument("--task")
-    p.add_argument("--max-agents", type=int, default=provider.MAX_INSTANCES)
-    p.add_argument("--prover-tier", choices=prompts.TIERS,
-                   help="override the model tier used to select the prompt section")
-    p.add_argument("--prover-prompt", type=Path, metavar="FILE",
-                   help="read the Prover prompt TOML from FILE")
-    p.set_defaults(run=provide_command)
-
-    p = commands.add_parser("prover-prompt", help="inspect or install the configurable Prover prompt")
-    actions = p.add_subparsers(dest="prover_prompt_action", required=True)
-    pp = actions.add_parser("init", help="write the built-in prompt file to the global path")
-    pp.add_argument("--force", action="store_true", help="overwrite an existing file")
-    pp.set_defaults(run=prover_prompt_command)
-    pp = actions.add_parser("show", help="print the prompt text a Prover would receive")
-    pp.add_argument("--tier", choices=prompts.TIERS)
-    pp.add_argument("--agent", default="prover")
-    pp.set_defaults(run=prover_prompt_command)
-    pp = actions.add_parser("path", help="print the active prompt file, or builtin")
-    pp.set_defaults(run=prover_prompt_command)
 
     p = commands.add_parser("status", help="read the task catalogue or one task's status")
     p.add_argument("task_id", nargs="?")
