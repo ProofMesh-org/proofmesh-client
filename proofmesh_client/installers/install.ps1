@@ -18,7 +18,8 @@ $tmp = Join-Path $dir ('.client-' + [IO.Path]::GetRandomFileName())
 try {
     Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri "$artifacts/client.pyz" -OutFile $tmp
     $digest = (Invoke-RestMethod -MaximumRedirection 0 -Uri "$artifacts/client.pyz.sha256").Trim()
-    if ((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash -ne $digest) { throw 'client.pyz checksum mismatch' }
+    & $python.Source @opts -I -c 'import hashlib, pathlib, sys; sys.exit(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() != sys.argv[2])' $tmp $digest
+    if ($LASTEXITCODE) { throw 'client.pyz checksum mismatch' }
     if ($Direct) { $Roles = @($Roles) + '--direct' }
     & $python.Source @opts -I -X utf8 $tmp login --publish --url $origin --install @Roles
     if ($LASTEXITCODE) { throw "ProofMesh exited with code $LASTEXITCODE." }
