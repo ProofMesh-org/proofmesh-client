@@ -19,6 +19,7 @@ jobs:
       - run: pytest -q
       - name: Verify tag and build
         run: |
+          python scripts/check_scope.py
           python scripts/check_version.py "$GITHUB_REF_NAME"
           python -m proofmesh_client.bundle dist
           python scripts/check_bundle.py dist
@@ -32,7 +33,6 @@ jobs:
             dist/client.pyz.sha256 \
             dist/install.sh \
             dist/install.ps1 \
-            dist/client-catalog.json \
             dist/client-bundle.json \
             --title "ProofMesh Client $GITHUB_REF_NAME" \
-            --generate-notes
+            --draft --generate-notes

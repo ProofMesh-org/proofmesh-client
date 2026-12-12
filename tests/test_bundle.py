@@ -1,6 +1,5 @@
 import hashlib
 import json
-import os
 import subprocess
 import sys
 
@@ -17,7 +16,7 @@ def test_bundle_is_deterministic_and_matches_manifest(tmp_path):
     assert first["files"]["client.pyz"]["sha256"] == hashlib.sha256(left).hexdigest()
     assert second == first
     assert (tmp_path / "one" / "client.pyz.sha256").read_text().strip() == first["files"]["client.pyz"]["sha256"]
-    for name in ("install.sh", "install.ps1", "client-catalog.json", "client-bundle.json"):
+    for name in ("install.sh", "install.ps1", "client-bundle.json"):
         assert (tmp_path / "one" / name).is_file()
         if name in first["files"]:
             data = (tmp_path / "one" / name).read_bytes()
@@ -44,36 +43,39 @@ def test_zipapp_runs_without_site_packages(tmp_path):
     assert result.stdout.strip() == __version__
 
 
-def test_zipapp_ships_and_reads_the_builtin_prompt(tmp_path):
-    bundle.build(tmp_path)
-    import zipfile
-    with zipfile.ZipFile(tmp_path / "client.pyz") as archive:
-        assert "proofmesh_client/prompt_defaults.toml" in archive.namelist()
-    home = tmp_path / "empty"
-    env = {**os.environ, "XDG_DATA_HOME": str(home), "LOCALAPPDATA": str(home)}
-    env.pop("PROOFMESH_PROVER_PROMPT_FILE", None)
-    result = subprocess.run([sys.executable, "-I", str(tmp_path / "client.pyz"), "prover-prompt", "show",
-                             "--tier", "S", "--agent", "p-9"],
-                            capture_output=True, text=True, check=True, env=env, timeout=10)
-    assert result.stdout.startswith("You are the ProofMesh Prover p-9.")
-    assert "(tier S)" in result.stdout
-
-
-def test_catalog_contains_adapters(tmp_path):
-    bundle.build(tmp_path)
-    document = json.loads((tmp_path / "client-catalog.json").read_text(encoding="utf-8"))
-    assert document["schema"] == 1
-    assert document["client_version"] == __version__
-    assert len(document["clients"]) >= 50
-    codex = next(item for item in document["clients"] if item["id"] == "codex")
-    assert codex["transport"] == "command"
-
-
-def test_zipapp_planner_watch(tmp_path, fake_host):
+def test_zipapp_api(tmp_path, fake_host):
     bundle.build(tmp_path)
     with fake_host as host:
-        result = subprocess.run([sys.executable, "-I", str(tmp_path / "client.pyz"), "planner-watch",
-                                 "--url", host.origin, "--task-id", "demo", "--once"],
+        result = subprocess.run([sys.executable, "-I", str(tmp_path / "client.pyz"), "api", "/api/tasks/demo",
+                                 "--url", host.origin],
                                 capture_output=True, text=True, check=True, timeout=10)
-        assert json.loads(result.stdout) == {"needs_replan_nodes": [], "pending_replan_proposals": []}
+        assert json.loads(result.stdout)["task_id"] == "demo"
         assert host.requests == [("GET", "/api/tasks/demo", None)]
+
+
+def test_dev_channel_is_isolated_and_cannot_pass_stable_checks(tmp_path):
+    from pathlib import Path
+    from zipfile import ZipFile
+
+    revision = "a1" * 20
+    manifest = bundle.build(tmp_path, dev_revision=revision)
+    assert manifest["channel"] == "dev" and manifest["engine_commit"] == revision
+    for name, directory in (("install.sh", "ProofMesh/v3-dev"), ("install.ps1", r"ProofMesh\v3-dev")):
+        script = (tmp_path / name).read_text()
+        assert directory in script
+        host = "https://proofmesh.dwknowledge.cloud"
+        channel = "https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist"
+        lines = [line.strip() for line in script.splitlines()]
+        if name == "install.sh":
+            assert f"__*) origin={host}" in lines
+            assert f"artifacts={channel} ;;" in lines
+        else:
+            assert f"$origin = '{host}'" in lines
+            assert f"$artifacts = '{channel}'" in lines
+    with ZipFile(tmp_path / "client.pyz") as archive:
+        assert b"participant-v3-dev-" + revision.encode() in archive.read("proofmesh_client/installers/compose.yml")
+    version = subprocess.check_output([sys.executable, "-I", tmp_path / "client.pyz", "--version"], text=True)
+    assert version.strip() == manifest["client_version"] == __version__ + ".dev0+g" + revision[:12]
+    check = [sys.executable, Path(__file__).parents[1] / "scripts/check_bundle.py", tmp_path]
+    subprocess.run([*check, "--dev-revision", revision], check=True)
+    assert subprocess.run(check).returncode != 0
