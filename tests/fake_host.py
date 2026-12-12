@@ -130,6 +130,8 @@ class FakeHost:
                 if path == "/mcp":
                     if not self._authorized():
                         return self._send(401, {"error": "credential required"})
+                    if owner.mode == "rate_limit":
+                        return self._send(429, {"error": "rate limit"}, headers={"Retry-After": "60"})
                     if owner.mode == "maintenance":
                         return self._send(503, {"error": "host_maintenance"})
                     if owner.mode == "upgrade":

@@ -16,6 +16,7 @@ from http.client import HTTPException
 from importlib.resources import files
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request
 
 from . import __version__, stdio
@@ -63,7 +64,11 @@ def request(url, path, token=None, data=None):
     headers = {"Authorization": "Bearer " + token} if token else {}
     if data is not None:
         headers["Content-Type"] = "application/json"
-    with stdio.opener.open(Request(url + path, data, headers), timeout=30) as reply:
+    endpoint = urlsplit(path).path
+    polling = data is None and (endpoint in ("/api/tasks", "/api/dispatch/queue", "/api/cluster/live",
+                                             "/api/leaderboard", "/api/verifiers")
+                                or (endpoint.startswith("/api/tasks/") and endpoint.count("/") == 3))
+    with stdio.open_query(Request(url + path, data, headers), 30, retryable=polling) as reply:
         return json.load(reply)
 
 

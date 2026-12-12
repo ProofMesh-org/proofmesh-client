@@ -199,13 +199,16 @@ def test_async_verification_and_exact_submit_retry(fake_host, ok):
         assert any(m["params"]["name"] == "save_checkpoint" for m in host.mcp_calls) == (not ok)
 
 
-def test_maintenance_refunds_budget_and_tools_change_notifies(fake_host):
+def test_refused_calls_refund_budget_and_tools_change_notifies(fake_host):
     with fake_host as host:
         proc = _proxy(host.origin, "--max-calls", "1")
         try:
             _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
             request = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                        "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}}
+            host.mode = "rate_limit"
+            query = {**request, "params": {"name": "list_tasks", "arguments": {}}}
+            assert _call(proc, query)["error"]["code"] == -32013
             for mode, code in [("maintenance", -32012), ("upgrade", -32011)]:
                 host.mode = mode
                 assert _call(proc, request)["error"]["code"] == code
