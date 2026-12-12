@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import getpass
 import hmac
 import json
 import os
@@ -107,6 +108,43 @@ def select_modes(choices):
     return modes
 
 
+def join_team(url, setup, account, roles):
+    if account.get("pending") and not account.get("member_id"):
+        raise ValueError("旧成员绑定申请正在等待管理员核准，请勿重复加入")
+    grants = account["roles"]
+    missing = roles.difference(available_roles(grants), worker_roles(grants))
+    code = ""
+    if "planner" in missing:
+        if sys.stdin.isatty():
+            code = getpass.getpass("高级邀请码（没有请回车跳过 Planner）：").strip()
+        if not code:
+            missing.remove("planner")
+    member = account.get("member_id") or account["login"]
+    while missing:
+        requested = sorted("verifier" if role == "draft_verifier" else role for role in missing)
+        data = json.dumps(dict(member_id=member, roles=requested, code=code)).encode()
+        try:
+            return request(url, "/api/github/join", setup, data)
+        except HTTPError as exc:
+            exc.close()
+            if exc.code == 403 and code:
+                print("高级邀请未通过验证。")
+                missing.remove("planner")
+                code = ""
+            elif exc.code in (400, 409) and not account.get("member_id") and sys.stdin.isatty():
+                member = input("成员 ID 不可用，请另填 1–32 位字母或数字开头的 ID（可含 . _ -）：").strip()
+                if not member:
+                    raise ValueError("已取消加入") from None
+            elif exc.code in (403, 404, 405):
+                print(f"此 Host 未允许自助加入，请前往 {url}/account 核对邀请和成员绑定。")
+                break
+            elif exc.code in (400, 409):
+                raise ValueError(f"成员 ID 不可用，请在 {url}/account 核对或修改") from None
+            else:
+                raise
+    return account
+
+
 def login(args):
     validate_host_url(args.url, secure_for="login")
     url = args.url.rstrip("/")
@@ -136,9 +174,11 @@ def login(args):
         print("[2/3] GitHub 授权")
     setup = authorize(url)
     account = request(url, "/auth/github/account", setup, b"{}")
+    if install:
+        account = join_team(url, setup, account, roles)
     member = account.get("member_id")
-    if not member:
-        raise ValueError("请先在团队邀请页绑定 GitHub 账号或等待审批")
+    if not member and not install:
+        raise ValueError(f"请先运行安装脚本或在 {url}/account 加入团队")
     allowed = set(available_roles(account["roles"]) + worker_roles(account["roles"]))
     for role in sorted(roles - allowed):
         if not install:
