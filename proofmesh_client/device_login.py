@@ -171,7 +171,58 @@ def login(args):
         if "verifier" in modes and not args.direct:
             print("Verifier 将通过 Docker 在后台运行。")
         print(f"\n[1/3] 检查环境\n  Python {sys.version.split()[0]} 可用")
-        print("[2/3] GitHub 授权")
+        print("[2/3] 检查设备授权")
+    paths = device_paths(args, url, install, roles)
+    if not install:
+        for path in paths.values():
+            print(path)
+        return
+    print("[3/3] 安装与检查")
+    if args.publish:
+        source = Path(sys.argv[0]).absolute()
+        target = source.with_name("client.pyz")
+        if not source.name.startswith(".client-"):
+            raise ValueError("无法识别安装脚本下载的临时文件")
+        os.replace(source, target)
+        sys.argv[0] = str(target)
+    return finish_install(url, paths, modes, args.direct)
+
+
+def valid_device(url, path, member, role, expired=None):
+    if path.is_symlink():
+        raise ValueError(f"拒绝使用符号链接 {path}")
+    token = stdio.read_token_file(path)
+    try:
+        identity = request(url, "/api/health", token)
+    except HTTPError as exc:
+        if exc.code not in (401, 403):
+            raise
+        exc.close()
+        if expired is not None:
+            expired[role] = token
+        return False
+    if identity.get("ok") is not True or identity.get("member_id") != member or identity.get("role") != role:
+        raise ValueError(f"{path} 与当前身份不匹配")
+    return True
+
+
+def device_paths(args, url, install, roles):
+    root = Path.home() / ".config/proofmesh"
+    host = root / url.encode().hex()
+    if host.is_symlink():
+        raise ValueError(f"拒绝使用符号链接 {host}")
+    if install and not args.reauthorize and host.is_dir():
+        members = [p for p in host.iterdir() if p.is_dir() and not p.is_symlink()]
+        if len(members) == 1:
+            folder = members[0]
+            try:
+                member = bytes.fromhex(folder.name).decode()
+            except ValueError:
+                member = None
+            paths = {role: folder / (role + ".token") for role in sorted(roles)}
+            if member and all(p.is_file() and valid_device(url, p, member, role) for role, p in paths.items()):
+                print(f"已验证成员 {member} 的现有设备凭据，跳过 GitHub 授权。")
+                return paths
     setup = authorize(url)
     account = request(url, "/auth/github/account", setup, b"{}")
     if install:
@@ -188,10 +239,11 @@ def login(args):
     roles &= allowed
     if not roles:
         raise ValueError("未接入任何身份")
-    root = Path.home() / ".config/proofmesh"
     if install or len(roles) > 1:
-        root = root / url.encode().hex() / member.encode().hex()
-    paths, pending = {}, []
+        root = host / member.encode().hex()
+        if root.is_symlink():
+            raise ValueError(f"拒绝使用符号链接 {root}")
+    paths, pending, expired = {}, [], {}
     for role in sorted(roles):
         filename = role + ".token" if install or len(roles) > 1 else "token"
         path = (args.token_out or root / filename).expanduser().absolute()
@@ -199,12 +251,9 @@ def login(args):
         paths[role] = path
         if path.is_symlink() or (path.exists() and not install):
             raise ValueError(f"{path} 已存在，请另选路径")
-        if path.exists():
-            identity = request(url, "/api/health", stdio.read_token_file(path))
-            if identity.get("member_id") != member or identity.get("role") != role:
-                raise ValueError(f"{path} 与当前身份不匹配")
-        else:
-            pending.append({"role": role, "name": args.name})
+        if path.exists() and valid_device(url, path, member, role, expired):
+            continue
+        pending.append({"role": role, "name": args.name})
     if pending:
         payload = json.dumps({"devices": pending}).encode()
         issued = request(url, "/auth/github/device/activate", setup, payload)
@@ -217,22 +266,12 @@ def login(args):
         for spec in pending:
             role = spec["role"]
             try:
-                atomic_write(paths[role], issued[role]["token"] + "\n", replace=False)
+                if role in expired and stdio.read_token_file(paths[role]) != expired[role]:
+                    raise ValueError("凭据文件已变化，请重新运行安装脚本")
+                atomic_write(paths[role], issued[role]["token"] + "\n", replace=role in expired)
             except OSError as exc:
                 raise ValueError(f"设备已授权但无法写入 {paths[role]}，请核对设备并重新授权") from exc
-    if not install:
-        for path in paths.values():
-            print(path)
-        return
-    print("[3/3] 安装与检查")
-    if args.publish:
-        source = Path(sys.argv[0]).absolute()
-        target = source.with_name("client.pyz")
-        if not source.name.startswith(".client-"):
-            raise ValueError("无法识别安装脚本下载的临时文件")
-        os.replace(source, target)
-        sys.argv[0] = str(target)
-    return finish_install(url, paths, modes, args.direct)
+    return paths
 
 
 def show_config(url, role, path):
@@ -306,7 +345,13 @@ def deploy(url, path, direct):
                         "--only-own", "--no-auto-discover"], check=True)
         return
     if not shutil.which("docker"):
-        raise ValueError("未找到 Docker。请安装 Docker Compose 或准备本机 Lean 与 Worker 后使用 verifier --direct。")
+        message = "未找到 Docker。请安装并启动 Docker（含 Compose v2），然后重跑原安装命令。"
+        if sys.platform == "linux":
+            client = Path(sys.argv[0]).absolute()
+            command = [sys.executable, "-I", str(client)] if client.suffix == ".pyz" else ["proofmesh-client"]
+            retry = shlex.join([*command, "login", "--url", url, "--install", "verifier", "--direct"])
+            message += f"\n仅限已配置 Lean 沙箱、PROOFMESH_LEAN_PROJECT 和 PROOFMESH_WORKER_PYZ 的 Linux 主机：\n{retry}"
+        raise ValueError(message)
     compose = path.with_name("compose.yml")
     atomic_write(compose, COMPOSE)
     env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSE_")}
@@ -322,9 +367,10 @@ def add_login(commands):
     parser.add_argument("--url", required=True)
     parser.add_argument("--name", default="v3-" + uuid.uuid4().hex[:12])
     parser.add_argument("--token-out", type=Path)
-    parser.add_argument("--direct", action="store_true")
+    parser.add_argument("--reauthorize", action="store_true", help="sign in again to switch GitHub accounts")
+    parser.add_argument("--direct", action="store_true", help="run a configured local Worker with --install verifier")
     parser.add_argument("--publish", action="store_true", help=argparse.SUPPRESS)
     roles = parser.add_mutually_exclusive_group()
     roles.add_argument("--role", action="append", choices=["prover", "planner", *sorted(VERIFIER_DEVICES)])
-    roles.add_argument("--install", nargs="*", help=argparse.SUPPRESS)
+    roles.add_argument("--install", nargs="*", help="install roles: prover researcher planner verifier, or all")
     parser.set_defaults(run=login)

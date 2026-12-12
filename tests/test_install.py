@@ -238,3 +238,65 @@ def test_powershell_install_and_reinstall(home, fake_host):
                             "-File", str(installer), "1", "2"], timeout=40, check=True)
             assert (home / "ProofMesh/v3/client.pyz").read_bytes() == (host.bundle / "client.pyz").read_bytes()
     assert sum(path.endswith("/activate") for _, path, _ in host.requests) == 1
+
+
+def test_reinstall_checks_saved_device_before_signin(home, fake_host):
+    with fake_host as host:
+        args = ["login", "--url", host.origin, "--install"]
+        assert cli.main(args + ["prover"]) == 0
+        saved = next(home.rglob("prover.token")).read_bytes()
+        host.requests.clear()
+        assert cli.main(args + ["researcher"]) == 0
+        assert host.requests[0][1] == "/api/health"
+        assert not any(path.startswith("/auth/") for _, path, _ in host.requests)
+        assert cli.main(args + ["prover", "--reauthorize"]) == 0
+        assert any(path.endswith("/start") for _, path, _ in host.requests)
+        assert not any(path.endswith("/activate") for _, path, _ in host.requests)
+        assert next(home.rglob("prover.token")).read_bytes() == saved
+
+
+def test_reinstall_preserves_credentials_on_host_error_and_refreshes_revoked(home, fake_host):
+    with fake_host as host:
+        args = ["login", "--url", host.origin, "--install", "prover"]
+        assert cli.main(args) == 0
+        token = next(home.rglob("prover.token"))
+        original = token.read_bytes()
+        host.requests.clear()
+        host.get_results["/api/health"] = (503, {})
+        assert cli.main(args) == 1
+        assert token.read_bytes() == original
+        assert not any(path.startswith("/auth/") for _, path, _ in host.requests)
+        host.get_results["/api/health"] = (401, {})
+        assert cli.main(args) == 0
+        assert token.read_bytes() != original
+        assert any(path.endswith("/activate") for _, path, _ in host.requests)
+
+
+def test_reinstall_never_guesses_between_accounts(home, fake_host):
+    with fake_host as host:
+        args = ["login", "--url", host.origin, "--install", "prover"]
+        assert cli.main(args) == 0
+        folder = next(home.rglob("prover.token")).parent
+        (folder.parent / b"other".hex()).mkdir()
+        host.requests.clear()
+        assert cli.main(args) == 0
+        assert host.requests[0][1].endswith("/start")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Direct Worker requires Linux")
+def test_docker_hint_runs_the_published_client_with_checked_device(home, fake_host, tmp_path, monkeypatch, capsys):
+    bundle.build(tmp_path)
+    archive = tmp_path / "client.pyz"
+    monkeypatch.setattr(sys, "argv", [str(archive)])
+    monkeypatch.setattr(device_login.shutil, "which", lambda _: None)
+    fake_host.roles = ["draft_verifier"]
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "verifier"]) == 1
+        retry = shlex.split(capsys.readouterr().err.splitlines()[-1])
+        assert retry[:4] == [sys.executable, "-I", str(archive), "login"]
+        host.get_results["/api/health"] = (200, {"ok": True, "member_id": "m1", "role": "draft_verifier"})
+        host.requests.clear()
+        monkeypatch.delenv("PROOFMESH_WORKER_PYZ", raising=False)
+        result = subprocess.run(retry, capture_output=True, text=True, timeout=10)
+        assert "PROOFMESH_WORKER_PYZ" in result.stderr
+        assert [path for _, path, _ in host.requests] == ["/api/health"]

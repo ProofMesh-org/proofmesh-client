@@ -25,6 +25,8 @@ irm https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist/ins
 `curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- prover verifier`。团队 Host 会自动填写该团队地址。
 Researcher 与 Prover 共用一份凭据。未开放探索时可先做证明，开放后无需重装。首次申请 Planner 时在终端输入高级邀请码，或先用高级链接在个人中心授权。回车跳过、无交互终端或邀请码无效时，只接入获授权的身份。只选未获授权的身份时安装失败。
 
+重装时，脚本先向同一 Host 校验本机已保存的 v3 设备凭据。仅有一个成员且所选身份都有效时跳过 GitHub 授权。新增身份、多账号或凭据失效时重新授权，仅补发缺失或失效的凭据。要换账号，给原安装脚本追加 `--reauthorize`（PowerShell 使用 `-Reauthorize`）。网络故障时不会覆盖凭据。
+
 ## 连接 Agent
 
 安装末尾会给出本机的完整启动命令和一段可复制的配置提示。选择其中一种方式即可。
@@ -44,7 +46,7 @@ Researcher 与 Prover 共用一份凭据。未开放探索时可先做证明，�
 ## 贡献算力
 
 选择 Verifier 时默认用 Docker Compose v2 启动 Engine 的参与者镜像，限本人草稿。Compose 文件随 client.pyz 分发，镜像已包含 Worker、Lean 和 Mathlib。Host 确认两项自检后才会显示就绪。只装 Verifier 时无需配置 MCP。
-已有合规 Linux 沙箱和 Lean 环境时，可设置 `PROOFMESH_LEAN_PROJECT`、`PROOFMESH_WORKER_PYZ` 绝对路径并执行 `sh install.sh verifier --direct`，Worker 在前台运行。参见 [Engine 成员说明](https://github.com/ProofMesh-org/ProofMesh/blob/dev/docs/MEMBER_ONBOARDING.md)。
+已有合规 Linux 沙箱和 Lean 环境时，可设置 `PROOFMESH_LEAN_PROJECT`、`PROOFMESH_WORKER_PYZ` 绝对路径并执行 `sh install.sh verifier --direct`。若已安装 CLI，等价命令为 `proofmesh-client login --url "$PROOFMESH_URL" --install verifier --direct`。Worker 在前台运行。参见 [Engine 成员说明](https://github.com/ProofMesh-org/ProofMesh/blob/dev/docs/MEMBER_ONBOARDING.md)。
 
 ## CLI
 
