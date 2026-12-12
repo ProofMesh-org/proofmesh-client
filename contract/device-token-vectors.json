@@ -13,6 +13,18 @@
       "role": "draft_verifier",
       "name": "gpu-box",
       "token": "pm_device_DVKYNsgvmUlSV-QggTQIg-Ap16xxLmFYMsjh4h-n2Bc"
+    },
+    {
+      "setup": "pm_setup_test",
+      "role": "prover",
+      "name": "a\"b\\c\tdé",
+      "token": "pm_device_AjkhTRIE628UHRtUEqxzM24ahnUdXiwQv1uIiQdSnME"
+    },
+    {
+      "setup": "pm_setup_测试密钥abc",
+      "role": "prover",
+      "name": "中文设备🐟",
+      "token": "pm_device_EcBVWAQNoaIvw8rYnF_Yfs157BXs2gIjldPPE2qJHhA"
     }
   ]
 }
