@@ -12,13 +12,3 @@ def data_root():
 
 def profile_root():
     return data_root()
-
-
-def components_path():
-    return data_root() / "components.json"
-
-
-def worker_root(host, name):
-    import hashlib
-    key = hashlib.sha256(host.encode()).hexdigest()[:20]
-    return data_root() / "worker" / key / name

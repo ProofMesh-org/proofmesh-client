@@ -25,7 +25,7 @@ from urllib.request import Request
 
 from . import __version__, device_login, stdio
 from . import clients as client_adapters
-from . import components, prompts, provider, updater, worker as worker_component
+from . import prompts, provider, updater
 from .attribution import normalize_model_id
 from .http_transport import build_opener
 from .stdio import NoRedirect
@@ -490,79 +490,6 @@ def red_team(args):
     return 0
 
 
-def worker_enroll(args):
-    args.url = args.host
-    args.role = [args.role]
-    args.install = None
-    return device_login.login(args)
-
-
-def list_components(args):
-    rows = components.describe()
-    if args.json:
-        print_json({"components": rows})
-        return 0
-    if not rows:
-        print("No ProofMesh components installed.")
-        return 0
-    print(f"{'TYPE':7}{'NAME':22}{'VERSION':10}{'STATUS':10}SERVICE")
-    for row in rows:
-        name = row.get("name") or f"{row.get('role', 'client')}@{row.get('host', '—')}"
-        print(f"{row['type']:7}{name:22}{row.get('version', '—'):10}{row.get('status', '—'):10}"
-              f"{row.get('service') or '—'}")
-    return 0
-
-
-def worker_command(args):
-    if args.worker_action == "install":
-        entry = worker_component.install(args.release, args.host, args.name, args.role,
-                                         args.token_file, service=not args.no_service)
-        if args.json:
-            print_json(entry)
-        else:
-            print(f"installed worker {entry['name']} {entry['version']}")
-            if entry.get("service"):
-                print("service", entry["service"])
-            else:
-                print("manual start:", " ".join(entry["argv"]))
-        return 0
-    if args.worker_action == "update":
-        results = worker_component.update(args.release, args.name)
-        if args.json:
-            print_json({"workers": results})
-            return 0 if all(item.get("ok", True) for item in results) else 1
-        for item in results:
-            detail = item.get("error", "")
-            if item.get("updated"):
-                action = "updated"
-                if not item.get("service"):
-                    detail = "restart the worker manually if it is running"
-            elif item.get("restarted"):
-                action = "restarted"
-            elif item.get("restart_required"):
-                action = "restart required"
-            else:
-                action = "already current"
-            print(item["name"], action, item.get("version"), detail)
-        return 0 if all(item.get("ok", True) for item in results) else 1
-    if args.worker_action == "remove":
-        entry = worker_component.remove(args.name)
-        print("removed", entry["name"]) if not args.json else print_json(entry)
-        return 0
-    rows = worker_component.status(args.name)
-    if args.json:
-        print_json({"workers": rows})
-    elif not rows:
-        print("No Verifier Worker installed.")
-    else:
-        for row in rows:
-            status = row.get("status")
-            if row.get("restart_required"):
-                status = f"{status} (restart required)"
-            print(row.get("name"), row.get("version"), status, row.get("service") or "—")
-    return 0
-
-
 def list_clients(args):
     rows = [{"id": client.id, "label": client.label, "harness": client.harness_id,
              "transport": client.transport, "config_path": client.config_path,
@@ -734,43 +661,6 @@ def build_parser():
 
     device_login.add_login(commands)
     commands.add_parser("mcp", help="proxy MCP over stdio")
-    p = commands.add_parser("components", help="list installed client profiles and optional components")
-    p.add_argument("--json", action="store_true")
-    p.set_defaults(run=list_components)
-
-    worker_parser = commands.add_parser("worker", help="manage the optional Verifier Worker")
-    worker_actions = worker_parser.add_subparsers(dest="worker_action", required=True)
-    wp = worker_actions.add_parser("enroll", help="authorize a verifier device and write its token")
-    wp.add_argument("--host", required=True)
-    wp.add_argument("--name", required=True)
-    wp.add_argument("--role", choices=("draft_verifier", "trusted_verifier"), default="draft_verifier")
-    wp.add_argument("--token-out", type=Path, required=True)
-    wp.add_argument("--json", action="store_true")
-    wp.set_defaults(run=worker_enroll)
-
-    wp = worker_actions.add_parser("install", help="install a worker release and register its service")
-    wp.add_argument("--release", required=True, help="local release directory or HTTPS base URL")
-    wp.add_argument("--host", required=True)
-    wp.add_argument("--name", required=True)
-    wp.add_argument("--role", choices=("draft_verifier", "trusted_verifier"), default="draft_verifier")
-    wp.add_argument("--token-file", type=Path, required=True, help="private verifier device token")
-    wp.add_argument("--no-service", action="store_true", help="write files only; print the command")
-    wp.add_argument("--json", action="store_true")
-    wp.set_defaults(run=worker_command)
-    wp = worker_actions.add_parser("update", help="update an installed worker release")
-    wp.add_argument("--release", required=True)
-    wp.add_argument("--name")
-    wp.add_argument("--json", action="store_true")
-    wp.set_defaults(run=worker_command)
-    wp = worker_actions.add_parser("remove", help="stop and remove the worker")
-    wp.add_argument("--name", required=True)
-    wp.add_argument("--json", action="store_true")
-    wp.set_defaults(run=worker_command)
-    wp = worker_actions.add_parser("status", help="show worker service status")
-    wp.add_argument("--name")
-    wp.add_argument("--json", action="store_true")
-    wp.set_defaults(run=worker_command)
-
     p = commands.add_parser("clients", help="list agent clients with documented MCP registration")
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=list_clients)

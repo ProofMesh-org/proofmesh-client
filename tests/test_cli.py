@@ -172,37 +172,6 @@ def test_upgrade_restart_failure_is_not_success(capsys, fake_host, tmp_path, mon
     assert "did not restart" in document["error"]
 
 
-def test_worker_and_components_cli(capsys, tmp_path, monkeypatch):
-    import hashlib
-    from proofmesh_client import worker as worker_component
-
-    monkeypatch.setenv("XDG_DATA_HOME" if __import__("os").name != "nt" else "LOCALAPPDATA",
-                       str(tmp_path / "data"))
-    monkeypatch.setattr(worker_component, "register_user_unit", lambda *args: True)
-    token = tmp_path / "token"
-    token.write_text("verifier-token\n")
-    __import__("os").chmod(token, 0o600)
-    release = tmp_path / "release"
-    release.mkdir()
-    payload = b"fake-worker"
-    (release / "worker.pyz").write_bytes(payload)
-    manifest = {"schema": 1, "worker_version": "1.0.0", "artifact": "worker.pyz",
-                "argv": ["{python}", "-I", "{artifact}", "--url", "{host}", "--token-file", "{token_file}"],
-                "files": {"worker.pyz": {"sha256": hashlib.sha256(payload).hexdigest()}}}
-    (release / "worker-bundle.json").write_text(json.dumps(manifest))
-    status, output = _run(capsys, ["worker", "install", "--release", str(release),
-                                   "--host", "https://team.example", "--name", "gpu-1",
-                                   "--token-file", str(token), "--json"])
-    assert status == 0, output.err
-    status, output = _run(capsys, ["components", "--json"])
-    assert status == 0
-    rows = json.loads(output.out)["components"]
-    assert any(row["type"] == "worker" and row["name"] == "gpu-1" for row in rows)
-    status, output = _run(capsys, ["worker", "status", "--json"])
-    assert status == 0
-    assert json.loads(output.out)["workers"][0]["version"] == "1.0.0"
-
-
 def test_hash_upgrade_restart_failure_is_not_success(capsys, fake_host, tmp_path, monkeypatch):
     dist = tmp_path / "dist"
     bundle.build(dist)
@@ -277,25 +246,6 @@ def test_member_command_spellings(fake_host, capsys):
         for task in (["demo"], ["--task-id", "demo"]):
             status, output = _run(capsys, ["credits", *task, "--url", host.origin])
             assert status == 0 and output.out.strip() == "credits-md"
-
-
-def test_worker_enroll_writes_a_derived_device_token(capsys, fake_host, tmp_path, monkeypatch):
-    from proofmesh_client import device_login
-    from proofmesh_client.device_login import enrollment_token
-    from fake_host import SETUP_TOKEN
-
-    host = fake_host
-    host.roles = ["planner", "prover", "draft_verifier"]
-    monkeypatch.setattr(device_login.time, "sleep", lambda seconds: None)
-    token = tmp_path / "verifier.token"
-    with host:
-        status, output = _run(capsys, ["worker", "enroll", "--host", host.origin,
-                                       "--name", "gpu-1", "--role", "draft_verifier",
-                                       "--token-out", str(token)])
-    assert status == 0, output.err
-    assert token.read_text().strip() == enrollment_token(SETUP_TOKEN, "draft_verifier", "gpu-1")
-    if __import__("os").name != "nt":
-        assert token.stat().st_mode & 0o777 == 0o600
 
 
 def test_certificate_validates_digests_and_magic(capsys, fake_host, tmp_path):
