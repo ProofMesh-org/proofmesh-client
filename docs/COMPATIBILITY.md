@@ -2,20 +2,20 @@
 
 Client 版本与 Engine 版本独立。v3 使用契约 1。CI 用固定 Engine ff7e0eb 和 PostgreSQL 验证 MCP。
 目标 Host 须分别实测登录、工具目录和 Verifier 通信，不能从 Engine 主版本号推断就绪。
-登录要求 GitHub Device Flow v1、已绑定成员和批量设备激活。部署必须提供对应路由或可用的上游。
+首次登录要求 GitHub Device Flow v1、账号查询和批量设备激活。支持 `/api/github/join` 的开放站点可在安装时自动加入。旧站点须先绑定，私有站点遵循管理员的邀请设置。
 
 ## 从 2.x 迁移
 
 1. 保留当前安装包、原配置、旧设备授权和服务名。暂停旧后台 Prover 领单，保存检查点并核实未决提交回执。停止旧服务后再切换。必要时用原版本的卸载工具撤销旧 MCP 注册。
 2. 从独立 v3 入口运行新脚本。新 pyz 在 POSIX 的 ~/.local/share/ProofMesh/v3 或 Windows 的 %LOCALAPPDATA%/ProofMesh/v3。脚本按 Host 和成员隔离 ~/.config/proofmesh 下的设备文件。显式单角色 login 默认写 ~/.config/proofmesh/token。POSIX 权限须为 0600，Windows 使用账户私有目录并检查 ACL。
-3. 用新的设备名登录，避免同名设备轮换导致回退凭据失效。重复安装时会核对既有凭据的角色和成员，不自动重置。凭据失效时先核实并移开对应旧文件，再重新授权。
+3. 用新的设备名登录，避免同名设备轮换导致回退凭据失效。重装会向同一 Host 校验成员和角色。单账号且所选身份全部有效时跳过登录。多账号、缺少身份或凭据失效时重新授权，只为缺失或失效的身份补发凭据。可用 `--reauthorize`（PowerShell 使用 `-Reauthorize`）切换账号。不会自动向其他站点发送旧版令牌或显式单角色 login 的独立文件。
 4. 把 `mcp PROFILE` 改为终端给出的 `mcp --url … --token-file …`。启动 Agent，核对工具和身份。确认工作正常后再按原平台方式处理旧 systemd 服务、计划任务、keyring、DPAPI、profile 和组件账本。新版不会读取或清除它们。
 
 ## 命令变化
 
 - install、register、run、clients、connect 和自动卸载退出。脚本输出标准启动参数，由用户或其 Agent 完成注册。
 - provide、prover-prompt、--agent-slot、无效的 --allow-agent-approve-replan 参数退出。Agent 自行调度，权限由 Host 决定。
-- worker enroll 改用 login 的 draft_verifier 或 trusted_verifier。components 和 worker 管理命令退出。部署与维护由 Engine 负责，默认 Docker 方案不注册系统服务。Docker 管理员能读取容器环境，勿公开 inspect、config 输出。
+- worker enroll 改用 login 的 draft_verifier 或 trusted_verifier。components 和 worker 管理命令退出。需要 Direct 模式时，在配置好 Lean 沙箱、PROOFMESH_LEAN_PROJECT 和 PROOFMESH_WORKER_PYZ 的 Linux 机器执行 `sh install.sh verifier --direct`。v3 CLI 对应 `proofmesh-client login --url "$PROOFMESH_URL" --install verifier --direct`。部署与维护由 Engine 负责，默认 Docker 方案不注册系统服务。Docker 管理员能读取容器环境，勿公开 inspect、config 输出。
 - status、planner-watch、live、dispatch-queue、tiers、search-toolkit、notes、proposals、credits、leaderboard、verifiers、metacognition、reflect、red-team 及其别名改用 Web、MCP 或 api。api 不提供轮询、报表格式化、export-merged 和 certificate 的文件导出功能。依赖旧导出校验的自动化先保留固定版本。
 - upgrade、--restart 退出。重跑脚本或核对同版本摘要后替换 pyz，随后自行重启 Agent。
 
@@ -34,7 +34,7 @@ Compose 固定在 client.pyz 内，不需要额外静态路由。主站邀请页
 
 ### DEV 预发测试
 
-Engine 的 dev 流水线按 Engine 提交构建独立的 Client 测试包，使用预发站 https://proofmesh.dwknowledge.cloud 和绑定该提交的 Verifier 镜像。测试包带有 `.dev0+g` 版本标记，安装目录为 `v3-dev`，MCP 服务名带 `-dev`，凭据及 Compose 项目按 Host 和成员隔离。正式渠道继续使用 `v3-dist`。测试者须先在预发站绑定 GitHub，身份与主站独立。
+Engine 的 dev 流水线按 Engine 提交构建独立的 Client 测试包，使用预发站 https://proofmesh.dwknowledge.cloud 和绑定该提交的 Verifier 镜像。测试包带有 `.dev0+g` 版本标记，安装目录为 `v3-dev`，MCP 服务名带 `-dev`，凭据及 Compose 项目按 Host 和成员隔离。正式渠道继续使用 `v3-dist`。预发站身份与主站独立。自助加入需同时部署新版 Host 和 DEV 安装包。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist/install.sh | sh -s -- verifier
