@@ -331,3 +331,22 @@ def test_docker_hint_runs_the_published_client_with_checked_device(home, fake_ho
         result = subprocess.run(retry, capture_output=True, text=True, timeout=10)
         assert "PROOFMESH_WORKER_PYZ" in result.stderr
         assert [path for _, path, _ in host.requests] == ["/api/health"]
+
+
+def test_installed_console_and_long_compose_project(home, monkeypatch, capsys):
+    from unittest.mock import Mock
+
+    path = home / ("ab" * 64) / ("cd" * 32) / "draft_verifier.token"
+    path.parent.mkdir(parents=True)
+    monkeypatch.setattr(sys, "argv", ["proofmesh-client.exe"])
+    device_login.show_config("https://example.org", "prover", path.with_name("prover.token"))
+    output = capsys.readouterr().out
+    assert "command：proofmesh-client" in output and 'args：["mcp",' in output
+    monkeypatch.setattr(device_login.shutil, "which", lambda name: "docker")
+    monkeypatch.setattr(device_login.stdio, "read_token_file", lambda _: "")
+    launch = Mock()
+    monkeypatch.setattr(device_login.subprocess, "run", launch)
+    device_login.deploy("https://example.org", path, False)
+    device_login.deploy("https://example.org", path, False)
+    projects = [call.args[0][3] for call in launch.call_args_list]
+    assert projects[0] == projects[1] and len(projects[0]) <= 63

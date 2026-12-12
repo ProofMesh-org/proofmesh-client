@@ -174,8 +174,7 @@ def login(args):
         raise ValueError("凭据文件已存在，请指定新的 --token-out 路径")
     if install:
         print("已选  " + "、".join(mode.title() for mode in MODES if mode in modes))
-        print("开放派单课题的草稿源码可能发到其他成员的验证设备上。")
-        print(f"\n[1/3] 检查环境\n  Python {sys.version.split()[0]} 可用\n[2/3] 检查设备授权")
+        print(f"开放派单课题的草稿源码可能发到其他成员的验证设备上。\n\n[1/3] 检查环境\n  Python {sys.version.split()[0]} 可用\n[2/3] 检查设备授权")
     paths = device_paths(args, url, install, roles)
     if not install:
         for path in paths.values():
@@ -278,12 +277,17 @@ def device_paths(args, url, install, roles):
     return paths
 
 
+def client_command():
+    client = Path(sys.argv[0]).absolute()
+    return [sys.executable, "-I", str(client)] if client.suffix == ".pyz" else ["proofmesh-client"]
+
+
 def show_config(url, role, path):
     name = "proofmesh-planner" if role == "planner" else "proofmesh"
     if ".dev" in __version__:
         name += "-dev"
-    command = sys.executable
-    argv = ["-I", str(Path(sys.argv[0]).absolute()), "mcp", "--url", url + "/mcp", "--token-file", str(path)]
+    command, *argv = client_command()
+    argv += ["mcp", "--url", url + "/mcp", "--token-file", str(path)]
     join = subprocess.list2cmdline if os.name == "nt" else shlex.join
     print(f"""
 方式一：手动配置 MCP
@@ -294,13 +298,11 @@ def show_config(url, role, path):
 方式二：将以下内容发给这台电脑上的 Agent（推荐）
 ---------------- 复制开始 ----------------
 请帮我接入 ProofMesh 协作证明平台，在你当前使用的 MCP 配置中注册以下服务。
-服务名称：{name}
-连接方式：stdio
+服务名称：{name}，连接方式：stdio
 command：{command}
 args：{json.dumps(argv, ensure_ascii=False)}
 
-请使用你支持的配置格式，保留其他服务。同名配置如有冲突，请先问我再替换。
-只传入 token 文件路径，不要读取、打印或复制令牌内容。
+请保留其他服务。同名冲突先问我。只传入 token 文件路径，不要读取、打印或复制令牌内容。
 配置后请通过 MCP 执行 initialize 和 tools/list，汇报连接结果和可用工具。
 如需重启或授权，请说明具体操作。暂时不要领取任务。
 ---------------- 复制结束 ----------------""")
@@ -308,9 +310,8 @@ args：{json.dumps(argv, ensure_ascii=False)}
 
 def finish_install(url, paths, modes, direct):
     failed = False
-    for role, path in paths.items():
-        if role in VERIFIER_DEVICES:
-            continue
+    agents = {role: path for role, path in paths.items() if role not in VERIFIER_DEVICES}
+    for role, path in agents.items():
         try:
             for idx, method in enumerate(("initialize", "tools/list"), 1):
                 message = {"jsonrpc": "2.0", "id": idx, "method": method, "params": {}}
@@ -326,11 +327,10 @@ def finish_install(url, paths, modes, direct):
         except (HTTPException, OSError, ValueError, KeyError, TypeError):
             print(f"{role} 的 MCP 检查失败，请检查网络和设备授权。", file=sys.stderr)
             failed = True
-    if set(paths) - VERIFIER_DEVICES:
+    if agents:
         print("客户端安装完成。请选择一种方式接入你的 Agent。")
-        for role, path in paths.items():
-            if role not in VERIFIER_DEVICES:
-                show_config(url, role, path)
+        for role, path in agents.items():
+            show_config(url, role, path)
     if "draft_verifier" in paths:
         try:
             deploy(url, paths["draft_verifier"], direct)
@@ -351,9 +351,7 @@ def deploy(url, path, direct):
     if not shutil.which("docker"):
         message = "未找到 Docker。请安装并启动 Docker（含 Compose v2），然后重跑原安装命令。"
         if sys.platform == "linux":
-            client = Path(sys.argv[0]).absolute()
-            command = [sys.executable, "-I", str(client)] if client.suffix == ".pyz" else ["proofmesh-client"]
-            retry = shlex.join([*command, "login", "--url", url, "--install", "verifier", "--direct"])
+            retry = shlex.join([*client_command(), "login", "--url", url, "--install", "verifier", "--direct"])
             message += f"\n仅限已配置 Lean 沙箱、PROOFMESH_LEAN_PROJECT 和 PROOFMESH_WORKER_PYZ 的 Linux 主机：\n{retry}"
         raise ValueError(message)
     compose = path.with_name("compose.yml")
@@ -361,6 +359,8 @@ def deploy(url, path, direct):
     env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSE_")}
     env.update(PROOFMESH_URL=url, PROOFMESH_TOKEN=stdio.read_token_file(path), COMPOSE_DISABLE_ENV_FILE="1")
     project = f"pm-{path.parent.parent.name}-{path.parent.name}"
+    if len(project) > 63:
+        project = "pm-" + uuid.uuid5(uuid.NAMESPACE_URL, project).hex
     subprocess.run(["docker", "compose", "-p", project, "-f", str(compose),
                     "up", "-d", "--wait", "--wait-timeout", "360"], env=env, check=True)
     print("Verifier 已在后台运行，Host 已确认 Lean 和 Mathlib 自检通过。可接本人和其他成员的共享草稿，正式验证需管理员手动授权。")
