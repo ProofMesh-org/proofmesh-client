@@ -15,7 +15,7 @@ import subprocess
 
 import pytest
 
-from proofmesh_client import client_setup, service
+from proofmesh_client import service
 
 
 @pytest.fixture
@@ -26,7 +26,6 @@ def no_systemd(monkeypatch, tmp_path):
     monkeypatch.setattr(shutil, "which", lambda name: None)
     # Not Windows either: Windows registers background services as scheduled
     # tasks, so it never reaches the systemd branch.
-    monkeypatch.setattr(client_setup, "windows_host", lambda: False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     return tmp_path
@@ -169,41 +168,3 @@ def test_remove_user_unit_leaves_an_unexpected_directory_intact(no_systemd, monk
     with pytest.raises(OSError, match="unexpected systemd unit file type"):
         service.remove_user_unit("proofmesh-worker-gpu-1")
     assert sentinel.read_bytes() == b"data"
-
-
-def test_register_service_refuses_without_systemd(no_systemd):
-    """The background client service must report the platform limit."""
-    with pytest.raises(ValueError, match="systemd"):
-        client_setup.register_service(no_systemd / "profile")
-    assert not units_dir(no_systemd).exists()
-
-
-def test_prepare_profile_refuses_without_systemd(no_systemd):
-    """Probing the systemd user environment must not raise FileNotFoundError."""
-    with pytest.raises(ValueError, match="systemd"):
-        client_setup.prepare_profile("https://team.example", {"member_id": "m1"}, "prover",
-                                      agents=None, providers={"codex": "/usr/bin/codex"},
-                                      automatic=True)
-
-
-def test_background_service_is_unsupported_on_macos():
-    """macOS keeps the interactive MCP roles only."""
-    assert client_setup.background_supported("darwin") is False
-    assert client_setup.background_supported("win32") is True
-
-
-def test_install_explains_that_macos_has_no_background_prover(fake_host, no_systemd, monkeypatch):
-    """Asking for the background Prover on macOS must name the platform."""
-    from proofmesh_client.agent_discovery import Agent
-    from proofmesh_client.clients import find
-
-    monkeypatch.setattr(client_setup, "background_supported", lambda: False)
-    monkeypatch.setattr(client_setup.time, "sleep", lambda seconds: None)
-    target = no_systemd / "config.toml"
-    # The .exe spelling keeps the provider visible on a Windows runner too.
-    agent = Agent(find("codex"), "codex", target, r"C:\Users\worker\bin\codex.exe")
-    monkeypatch.setattr(client_setup, "discover", lambda: [agent])
-    fake_host.roles = ["planner", "prover"]
-    with fake_host as host:
-        with pytest.raises(ValueError, match="不支持后台 Prover"):
-            client_setup.install(host.origin, clients="auto", yes=True, role="prover")

@@ -152,7 +152,7 @@ class FakeHost:
                     if self.headers.get("Authorization") != "Bearer " + SETUP_TOKEN:
                         return self._send(403, {"error": "bad setup token"})
                     devices = body.get("devices") if isinstance(body, dict) and "devices" in body else [body]
-                    issued = {item["role"]: {"role": item["role"], "token":
+                    issued = {item["role"]: {"role": item["role"], "member_id": "m1", "token":
                                              enrollment_token(SETUP_TOKEN, item["role"], item["name"])}
                               for item in devices}
                     if isinstance(body, dict) and "devices" not in body:

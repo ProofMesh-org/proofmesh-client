@@ -280,13 +280,13 @@ def test_member_command_spellings(fake_host, capsys):
 
 
 def test_worker_enroll_writes_a_derived_device_token(capsys, fake_host, tmp_path, monkeypatch):
-    from proofmesh_client import client_setup
+    from proofmesh_client import device_login
     from proofmesh_client.device_login import enrollment_token
     from fake_host import SETUP_TOKEN
 
     host = fake_host
     host.roles = ["planner", "prover", "draft_verifier"]
-    monkeypatch.setattr(client_setup.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(device_login.time, "sleep", lambda seconds: None)
     token = tmp_path / "verifier.token"
     with host:
         status, output = _run(capsys, ["worker", "enroll", "--host", host.origin,

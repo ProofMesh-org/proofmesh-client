@@ -1,36 +1,44 @@
-"""Client half of GitHub device enrollment.
+"""Device flow, shared by scripted setup and explicit login."""
 
-The browser/device flow itself is executed by the Host; the client only derives
-its role-scoped device credential from the one-time enrollment bearer. These
-derivations are a cross-repo contract, pinned by ``contract/device-token-vectors.json``.
-"""
-
+import argparse
 import base64
 import hmac
 import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request
 
-PREFIX = "pm_device_"
-SETUP = "pm_setup_"
-VERIFIER_DEVICES = {"trusted_verifier", "draft_verifier"}
+from . import stdio
+from .http_transport import build_opener
+from .util import atomic_write
+from .validation import validate_host_url
+
+VERIFIER_DEVICES = {"draft_verifier", "trusted_verifier"}
+MODES = ("prover", "researcher", "planner", "verifier")
+MENU = """请选择参与身份（可多选）：
+
+  1  Prover      领取证明节点，用 Lean 编写并提交证明。任何级别模型可参与
+  2  Researcher  参与开放课题的探索，研究思路、寻找反例或提出拆解方案。高级模型可额外勾选
+  3  Planner     创建课题、拆分证明任务，审阅并整合成员的成果。仅限受邀的数学组成员
+  4  Verifier    提供本机算力，运行 Lean 检查证明。
+
+输入编号，空格分隔。输入 all 全选，回车退出。"""
 
 
 def available_roles(grants):
-    """Return the client roles a member with ``grants`` may install."""
     roles = set(grants)
     if roles & {"planner", "admin"}:
         roles.update(("planner", "prover"))
     return sorted(roles & {"planner", "prover"})
 
 
-def enrollment_token(setup, role, name):
-    """Derive the device secret from the one-time high-entropy enrollment bearer."""
-    context = json.dumps(["proofmesh-device-v1", role, name]).encode()
-    mac = hmac.digest(setup.encode(), context, "sha256")
-    return PREFIX + base64.urlsafe_b64encode(mac).rstrip(b"=").decode()
-
-
 def worker_roles(grants):
-    """Return verifier roles granted to a member account (Host-compatible)."""
     roles = set(grants)
     if roles & {"admin", "trusted_verifier", "verifier"}:
         roles.add("draft_verifier")
@@ -39,12 +47,194 @@ def worker_roles(grants):
     return sorted(roles & VERIFIER_DEVICES)
 
 
-def enroll_device(setup, role, name):
-    """Activate one verifier device with the Host and return its derived token."""
-    if role not in VERIFIER_DEVICES:
-        raise ValueError("unsupported verifier role")
-    token = enrollment_token(setup.token, role, name)
-    result = setup.request("/auth/github/device/activate", {"name": name, "role": role})
-    if not isinstance(result, dict) or result.get("token") != token:
-        raise ValueError("Host returned a mismatched verifier device token")
-    return token
+def enrollment_token(setup, role, name):
+    context = json.dumps(["proofmesh-device-v1", role, name]).encode()
+    mac = hmac.digest(setup.encode(), context, "sha256")
+    return "pm_device_" + base64.urlsafe_b64encode(mac).rstrip(b"=").decode()
+
+
+def request(url, path, token=None, data=None):
+    headers = {"Authorization": "Bearer " + token} if token else {}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    with build_opener(stdio.NoRedirect()).open(Request(url + path, data, headers), timeout=30) as reply:
+        return json.load(reply)
+
+
+def authorize(url):
+    flow = request(url, "/auth/github/device/start", data=b"{}")
+    print("请打开 https://github.com/login/device ，输入一次性授权码", flow["user_code"], flush=True)
+    interval = max(1, int(flow["interval"]))
+    until = time.monotonic() + int(flow["expires_in"])
+    data = json.dumps({"device_code": flow["device_code"]}).encode()
+    while time.monotonic() + interval < until:
+        time.sleep(interval)
+        try:
+            result = request(url, "/auth/github/device/poll", data=data)
+        except HTTPError as exc:
+            if exc.code != 429:
+                raise
+            exc.close()
+            interval += 5
+            continue
+        if result["status"] == "approved" and result.get("device_token_version") == 1:
+            return result["setup_token"]
+        if result["status"] == "slow_down":
+            interval += 5
+        elif result["status"] != "authorization_pending":
+            raise ValueError("授权被拒绝或 Host 不支持设备凭据 v1")
+    raise ValueError("授权码已过期，请重试")
+
+
+def select_modes(choices):
+    if not choices:
+        print(MENU, flush=True)
+        try:
+            choices = input("> ").split()
+        except EOFError:
+            raise ValueError("请显式传入身份，例如 sh install.sh prover") from None
+    if choices == ["all"]:
+        return set(MODES)
+    numbers = dict(zip("1234", MODES))
+    modes = {numbers.get(choice, choice) for choice in choices}
+    if modes.difference(MODES):
+        raise ValueError("请选择 1 到 4、身份名称或 all")
+    return modes
+
+
+def login(args):
+    url = args.url.rstrip("/")
+    validate_host_url(url, secure_for="login")
+    install = args.install is not None
+    modes = select_modes(args.install) if install else set()
+    if install and not modes:
+        return
+    mapping = {"researcher": "prover", "verifier": "draft_verifier"}
+    roles = {mapping.get(mode, mode) for mode in modes} if install else set(args.role or ["prover"])
+    if args.token_out and (install or len(roles) != 1):
+        raise ValueError("--token-out requires one explicit login role")
+    if len(roles & VERIFIER_DEVICES) > 1:
+        raise ValueError("choose one verifier role")
+    setup = authorize(url)
+    account = request(url, "/auth/github/account", setup, b"{}")
+    member = account.get("member_id")
+    if not member:
+        raise ValueError("请先在团队邀请页绑定 GitHub 账号或等待审批")
+    allowed = set(available_roles(account["roles"]) + worker_roles(account["roles"]))
+    for role in sorted(roles - allowed):
+        if not install:
+            raise ValueError(f"未获授权：{role}")
+        print("已跳过 Planner，仅限通过高级邀请链接获授权的数学组成员。" if role == "planner"
+              else f"已跳过 {role}，当前账号未获授权。")
+    roles &= allowed
+    if not roles:
+        raise ValueError("未接入任何身份")
+    root = Path.home() / ".config/proofmesh"
+    if install or len(roles) > 1:
+        root = root / url.encode().hex() / member.encode().hex()
+    paths, pending = {}, []
+    for role in sorted(roles):
+        filename = role + ".token" if install or len(roles) > 1 else "token"
+        path = (args.token_out or root / filename).expanduser().absolute()
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        paths[role] = path
+        if path.is_symlink() or (path.exists() and not install):
+            raise ValueError(f"{path} 已存在，请另选路径")
+        if path.exists():
+            identity = request(url, "/api/health", stdio.read_token_file(path))
+            if identity.get("member_id") != member or identity.get("role") != role:
+                raise ValueError(f"{path} 与当前身份不匹配")
+        else:
+            pending.append({"role": role, "name": args.name})
+    if pending:
+        payload = json.dumps({"devices": pending}).encode()
+        issued = request(url, "/auth/github/device/activate", setup, payload)
+        for spec in pending:
+            role = spec["role"]
+            if issued[role]["token"] != enrollment_token(setup, role, args.name):
+                raise ValueError("Host 返回的设备凭据不匹配")
+        for spec in pending:
+            role = spec["role"]
+            atomic_write(paths[role], issued[role]["token"] + "\n", replace=False)
+    if not install:
+        for path in paths.values():
+            print(path)
+        return
+    return finish_install(url, paths, modes, args.direct)
+
+
+def show_config(url, role, path):
+    name = "proofmesh-planner" if role == "planner" else "proofmesh"
+    command = sys.executable
+    argv = ["-I", str(Path(sys.argv[0]).absolute()), "mcp", "--url", url + "/mcp", "--token-file", str(path)]
+    join = subprocess.list2cmdline if os.name == "nt" else shlex.join
+    print(f"""
+方式一：手动配置 MCP
+将下面的启动命令填入你的 Agent 的 MCP 配置，服务名称填 {name}，连接方式选 stdio。
+{join([command, *argv])}
+
+方式二：将以下内容发给这台电脑上的 Agent（推荐）
+---------------- 复制开始 ----------------
+请帮我接入 ProofMesh 协作证明平台，在你当前使用的 MCP 配置中注册以下服务。
+服务名称：{name}
+连接方式：stdio
+command：{command}
+args：{json.dumps(argv, ensure_ascii=False)}
+
+请使用你支持的配置格式，保留其他服务。同名配置如有冲突，请先问我再替换。
+只传入 token 文件路径，不要读取、打印或复制令牌内容。
+配置后请通过 MCP 执行 initialize 和 tools/list，汇报连接结果和可用工具。
+如需重启或授权，请说明具体操作。暂时不要领取任务。
+---------------- 复制结束 ----------------""")
+
+
+def finish_install(url, paths, modes, direct):
+    failed = False
+    for role, path in paths.items():
+        if role in VERIFIER_DEVICES:
+            continue
+        show_config(url, role, path)
+        try:
+            for idx, method in enumerate(("initialize", "tools/list"), 1):
+                message = {"jsonrpc": "2.0", "id": idx, "method": method, "params": {}}
+                reply, _ = stdio.remote(url + "/mcp", stdio.read_token_file(path), message, timeout=30)
+                if not reply or "result" not in reply:
+                    raise ValueError(method)
+            names = {tool["name"] for tool in reply["result"]["tools"]}
+            print(f"{role} 的 MCP 代理已连通 Host。")
+            if role == "prover" and "researcher" in modes:
+                print("Researcher 与 Prover 共用此连接。")
+                if not names.intersection({"claim_exploration", "claim_next_exploration"}):
+                    print("当前未开放探索工单认领，可先做证明。开放后无需重新配置。")
+        except (OSError, ValueError, KeyError, TypeError):
+            print(f"{role} 的 MCP 检查失败，请检查网络和设备授权。", file=sys.stderr)
+            failed = True
+    if "draft_verifier" in paths:
+        deploy(url, paths["draft_verifier"], direct)
+    return int(failed)
+
+
+def deploy(url, path, direct):
+    if direct:
+        worker = Path(os.environ.get("PROOFMESH_WORKER_PYZ", "worker.pyz")).absolute()
+        subprocess.run([sys.executable, "-I", str(worker), "--url", url, "--token-file", str(path),
+                        "--only-own"], check=True)
+        return
+    compose = path.with_name("compose.yml")
+    with build_opener(stdio.NoRedirect()).open(url + "/verifier/compose.yml", timeout=30) as response:
+        atomic_write(compose, response.read().decode())
+    env = dict(os.environ, PROOFMESH_URL=url, PROOFMESH_TOKEN=stdio.read_token_file(path))
+    subprocess.run(["docker", "compose", "-f", str(compose), "up", "-d", "--wait"], env=env, check=True)
+    print("Verifier 已在后台运行。")
+
+
+def add_login(commands):
+    parser = commands.add_parser("login", help="authorize a device via GitHub")
+    parser.add_argument("--url", required=True)
+    parser.add_argument("--name", default="v3-" + uuid.uuid4().hex[:12])
+    parser.add_argument("--token-out", type=Path)
+    parser.add_argument("--direct", action="store_true")
+    roles = parser.add_mutually_exclusive_group()
+    roles.add_argument("--role", action="append", choices=["prover", "planner", *sorted(VERIFIER_DEVICES)])
+    roles.add_argument("--install", nargs="*", help=argparse.SUPPRESS)
+    parser.set_defaults(run=login)

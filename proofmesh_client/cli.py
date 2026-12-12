@@ -23,7 +23,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request
 
-from . import __version__
+from . import __version__, device_login, stdio
 from . import clients as client_adapters
 from . import components, prompts, provider, updater, worker as worker_component
 from .attribution import normalize_model_id
@@ -491,25 +491,10 @@ def red_team(args):
 
 
 def worker_enroll(args):
-    from .client_setup import device_login, member_account
-    from .device_login import enroll_device, worker_roles
-
-    if args.token_out.exists():
-        raise ValueError(f"{args.token_out} already exists; remove it or choose another path")
-    setup = device_login(args.host)
-    account = member_account(setup)
-    granted = worker_roles(account.get("roles", []))
-    if args.role not in granted:
-        raise ValueError(f"current member has no {args.role} role; available: {', '.join(granted) or 'none'}")
-    token = enroll_device(setup, args.role, args.name)
-    args.token_out.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write(args.token_out, token + "\n")
-    if args.json:
-        print_json({"host": args.host, "name": args.name, "role": args.role,
-                    "token_file": str(args.token_out)})
-    else:
-        print(args.token_out)
-    return 0
+    args.url = args.host
+    args.role = [args.role]
+    args.install = None
+    return device_login.login(args)
 
 
 def list_components(args):
@@ -747,6 +732,8 @@ def build_parser():
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
 
+    device_login.add_login(commands)
+    commands.add_parser("mcp", help="proxy MCP over stdio")
     p = commands.add_parser("components", help="list installed client profiles and optional components")
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=list_components)
@@ -1005,6 +992,9 @@ def build_parser():
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "mcp":
+        return stdio.main(argv[1:])
     args = build_parser().parse_args(argv)
     try:
         return args.run(args) or 0
