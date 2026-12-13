@@ -23,10 +23,10 @@ Client 版本与 Engine 版本独立。v3 使用契约 1。CI 用固定 Engine f
 
 保留 v2 的独立地址和完整制品。旧升级器可能直接用 v3 覆盖现有 profile，先在隔离地址试装。
 v3 同域提供 client.pyz、client.pyz.sha256、install.sh、install.ps1、client-bundle.json。
-manifest 采用 schema 1，不再提供 client-catalog.json。团队 Host 渲染真实地址。主站也可以直接使用 CI 在 main 通过检查后生成的 v3-dist 渠道。
+manifest 采用 schema 1，不再提供 client-catalog.json。团队 Host 渲染真实地址。主站也可以直接使用 Engine 联合发布的 v3-dist 渠道。
 Compose 固定在 client.pyz 内，不需要额外静态路由。主站邀请页直接使用 v3-dist，其他团队的 Web 读取同域 Client manifest 选择接入说明。
 
-先合入并部署支持草稿回执兼容修复的 Engine，等待支持共享草稿的参与者镜像发布。再合入 Client main，流水线用公开镜像验收安装和草稿正反例，发布并从公开地址核对五份制品。最后更新 Web 邀请页。
+Client PR 和 main 均用固定的 Engine 提交在本地构建镜像，验收安装和草稿正反例。main 只保存测试制品。Engine 发布清单固定已审查的 Client 提交，允许使用尚未合入 main 的候选。Engine 在两个架构上验收同一安装包，确认正式镜像可用且生产 Host 验收通过后更新 v3-dist，逐项核对五份公开制品，最后切换 Web。之后合入 Client main 不会覆盖已发布的安装包。Client 自身的版本标签仍只创建 Release 草稿。
 
 出现登录、权限、派单、租约异常时停止推广，恢复原 Web 说明与上一组制品，切回原命令及有效设备授权。
 对照 Host 核实未决任务，保持原 submission_id、lease_epoch 和 job_id 语义，避免重复提交。
