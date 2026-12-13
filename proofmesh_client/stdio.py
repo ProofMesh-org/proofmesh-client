@@ -1,12 +1,7 @@
-"""Line-delimited MCP proxy over HTTP, with local client-side budgets.
-
-This is the remote half of the old ``proofmesh.mcp_stdio``. It imports only
-stdlib and this package: no database, service, verifier or Host modules. The
-local ``--db`` mode is delegated to an installed Engine distribution.
-"""
+"""Line-delimited remote MCP proxy with local budgets and lease tracking."""
 
 import argparse
-from http.client import IncompleteRead
+from http.client import HTTPException, IncompleteRead
 import hashlib
 import json
 import math
@@ -16,19 +11,15 @@ import signal
 import sys
 import time
 import uuid
-from contextlib import ExitStack
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request
 
-from .http_transport import build_opener, open_query
+from .http_transport import build_opener
 
-MAINTENANCE_ERROR = "host_maintenance"
-MAINTENANCE_MESSAGE = "Host is under maintenance."
-HOST_UPGRADE_MESSAGE = "Host upgrade in progress"
-MAINTENANCE_RPC_CODE = -32012
-
+POLL_TOOLS = ("get_task_overview", "get_cluster_verifiers", "get_leaderboard",
+              "get_dispatch_queue", "list_tasks", "get_task_summary")
 BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft", "submit_refinement",
                   "submit_skeleton", "create_task", "replan_node", "claim_exploration", "claim_next_exploration",
                   "renew_exploration", "delegate_exploration", "check_exploration",
@@ -46,19 +37,33 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def error(rpc_id, code, message):
-    return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
+opener = build_opener(NoRedirect())
 
 
-def maintenance_error(message, *, http_status=None):
-    if not isinstance(message, dict) or "id" not in message:
+def error(request, code, message, **fields):
+    if isinstance(request, dict) and "id" not in request:
         return None
-    reply = error(message.get("id"), MAINTENANCE_RPC_CODE, MAINTENANCE_MESSAGE)
-    details = {"error": MAINTENANCE_ERROR}
-    if http_status is not None:
-        details["http_status"] = http_status
-    reply["error"]["data"] = details
-    return reply
+    rpc_id = request.get("id") if isinstance(request, dict) else None
+    return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message, **fields}}
+
+
+def open_query(request, timeout, *, retryable):
+    """Only replay an explicitly allowed read once, within its original timeout."""
+    deadline = time.monotonic() + timeout
+    try:
+        return opener.open(request, timeout=timeout)
+    except HTTPError as exc:
+        if exc.code != 429 or not retryable:
+            raise
+        delay = (exc.headers or {}).get("Retry-After", "").strip()
+        if not re.fullmatch("0?[12]", delay) or deadline - time.monotonic() <= int(delay):
+            raise
+        exc.close()
+        time.sleep(int(delay))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise
+    return opener.open(request, timeout=remaining)
 
 
 def budget_exceeded_message(args, started, calls, research=False):
@@ -74,23 +79,22 @@ def budget_exceeded_message(args, started, calls, research=False):
 
 
 def request_succeeded(response):
-    if not isinstance(response, dict) or "error" in response:
-        return False
-    result = response.get("result")
-    return isinstance(result, dict) and not result.get("isError")
+    result = response.get("result") if isinstance(response, dict) else None
+    return isinstance(result, dict) and "error" not in response and not result.get("isError")
+
+
+def tool_data(response):
+    try:
+        return json.loads(response["result"]["content"][0]["text"])
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
 
 
 def claim_window(name, arguments, response):
     """Return the node lease carried by a claim reply, if the reply grants one."""
     if name not in CLAIM_TOOLS or not request_succeeded(response):
         return None
-    content = response["result"].get("content")
-    if not isinstance(content, list) or not content or not isinstance(content[0], dict):
-        return None
-    try:
-        data = json.loads(content[0].get("text", ""))
-    except (TypeError, ValueError):
-        return None
+    data = tool_data(response)
     if name == "submit_skeleton":
         data = data.get("kept_claim") if isinstance(data, dict) else None
     if not isinstance(data, dict) or data.get("dispatched") is False:
@@ -137,10 +141,7 @@ class LeaseTracker:
         if not isinstance(args, dict) or not request_succeeded(response):
             return
         if name in ("verify_draft", "submit_proof", "get_verification_job"):
-            try:
-                data = json.loads(response["result"]["content"][0]["text"])
-            except (IndexError, KeyError, TypeError, ValueError):
-                return
+            data = tool_data(response)
             if not isinstance(data, dict):
                 return
             if name == "get_verification_job":
@@ -179,10 +180,6 @@ class LeaseTracker:
             self.claims[key] = claim
 
 
-POLL_TOOLS = ("get_task_overview", "get_cluster_verifiers", "get_leaderboard",
-              "get_dispatch_queue", "list_tasks", "get_task_summary")
-
-
 def remote(url, token, message, timeout=1100):
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     if token:
@@ -192,59 +189,42 @@ def remote(url, token, message, timeout=1100):
     polling = (isinstance(params, dict) and message.get("method") == "tools/call"
                and "id" in message and params.get("name") in POLL_TOOLS)
     try:
-        response = open_query(build_opener(NoRedirect()), req, timeout=timeout, retryable=polling)
+        response = open_query(req, timeout, retryable=polling)
     except HTTPError as exc:
-        if exc.code == 429 and polling:
-            with exc:
-                delay = exc.headers.get("Retry-After", "") if exc.headers else ""
-            reply = error(message["id"], -32013, "Query rate limit exceeded")
-            details = {"http_status": 429}
-            if re.fullmatch(r"[0-9]{1,9}", delay):
-                details["retry_after_seconds"] = int(delay)
-            reply["error"]["data"] = details
-            return reply, {"version": None, "tools_hash": None, "query_refused": True}
-        if exc.code != 503:
-            raise
+        details = {"http_status": exc.code}
         with exc:
-            payload = exc.read(1025)
-            if len(payload) > 1024:
+            if exc.code == 429 and polling:
+                code, reason = -32013, "Query rate limit exceeded"
+            elif exc.code == 503:
+                payload = exc.read(1025)
+                if len(payload) > 1024:
+                    raise
+                try:
+                    body = json.loads(payload)
+                except (ValueError, RecursionError):
+                    raise exc from None
+                if isinstance(body, dict) and body.get("error") == "host_maintenance":
+                    code, reason = -32012, "Host is under maintenance."
+                    details["error"] = "host_maintenance"
+                elif body == {"error": "Host upgrade in progress"}:
+                    code, reason = -32011, body["error"]
+                else:
+                    raise
+            else:
                 raise
-            try:
-                length = int(exc.headers.get("Content-Length", ""))
-            except ValueError:
-                length = 0
-            if not exc.headers.get("Transfer-Encoding") and length > len(payload):
-                raise IncompleteRead(payload, length - len(payload)) from exc
-            try:
-                body = json.loads(payload)
-            except (ValueError, RecursionError):
-                body = None
-        if isinstance(body, dict) and body.get("error") == MAINTENANCE_ERROR:
-            return (maintenance_error(message, http_status=503),
-                    {"version": None, "tools_hash": None, "maintenance_refused": True})
-        if body == {"error": HOST_UPGRADE_MESSAGE}:
-            reply = None
-            if not isinstance(message, dict) or "id" in message:
-                reply = error(message.get("id") if isinstance(message, dict) else None,
-                              -32011, HOST_UPGRADE_MESSAGE)
-                details = {"http_status": 503}
-                delay = exc.headers.get("Retry-After", "")
-                if re.fullmatch(r"[0-9]{1,9}", delay):
-                    details["retry_after_seconds"] = int(delay)
-                reply["error"]["data"] = details
-            return reply, {"version": None, "tools_hash": None, "upgrade_refused": True}
-        raise
+            delay = (exc.headers or {}).get("Retry-After", "")
+            if code != -32012 and re.fullmatch(r"[0-9]{1,9}", delay):
+                details["retry_after_seconds"] = int(delay)
+        reply = error(message, code, reason, data=details)
+        return reply, {"version": None, "tools_hash": None, "refused": True}
     with response:
         meta = {"version": response.headers.get("X-ProofMesh-Version"),
                 "tools_hash": response.headers.get("X-ProofMesh-Tools-Hash")}
         return (None if response.status == 202 else json.load(response)), meta
 
 
-_TOKEN_ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-
-
 def token_env_name(value):
-    if not _TOKEN_ENV.fullmatch(value or ""):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value or ""):
         raise argparse.ArgumentTypeError("--token-env must be an ASCII shell identifier")
     return value
 
@@ -275,36 +255,37 @@ def mcp_url(value):
     return value
 
 
+def add_credentials(parser):
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--token", default=None)
+    group.add_argument("--token-env", default="PROOFMESH_TOKEN", type=token_env_name,
+                        help="environment variable holding the member token")
+    group.add_argument("--token-file", type=Path,
+                        help="read the member token from a private file instead of the environment")
+
+
+def credential(args):
+    if args.token_file is not None:
+        return read_token_file(args.token_file)
+    return args.token if args.token is not None else os.getenv(args.token_env)
+
+
 def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description="Proxy line-delimited MCP to a ProofMesh Host.")
     parser.add_argument("--url", required=True, help="Host base URL or full /mcp endpoint")
-    parser.add_argument("--token", default=None)
-    parser.add_argument("--token-env", default="PROOFMESH_TOKEN", type=token_env_name,
-                        help="environment variable holding the member token")
-    parser.add_argument("--token-file", type=Path,
-                        help="read the member token from a private file instead of the environment")
-    parser.add_argument("--agent-slot", type=int, help="attach this client to an enabled Prover slot")
+    add_credentials(parser)
     parser.add_argument("--max-minutes", type=float, default=os.getenv("PROOFMESH_MAX_MINUTES"))
     parser.add_argument("--max-calls", type=int, default=os.getenv("PROOFMESH_MAX_CALLS"))
     parser.add_argument("--auto-release", action="store_true",
                         default=os.getenv("PROOFMESH_AUTO_RELEASE") == "1",
                         help="release an active node lease with save_checkpoint(release=True) when the proxy exits")
-    parser.add_argument("--allow-agent-approve-replan", action="store_true",
-                        default=os.getenv("PROOFMESH_ALLOW_AGENT_APPROVE_REPLAN") == "1")
     args = parser.parse_args(argv)
     if args.max_minutes is not None and (not math.isfinite(args.max_minutes) or args.max_minutes < 0):
         parser.error("--max-minutes must be finite and non-negative")
     if args.max_calls is not None and args.max_calls < 0:
         parser.error("--max-calls must be non-negative")
-    if args.token_file is not None:
-        try:
-            args.token = read_token_file(args.token_file)
-        except ValueError as exc:
-            parser.error(str(exc))
-    elif args.token is None:
-        args.token = os.getenv(args.token_env)
     try:
+        args.token = credential(args)
         args.url = mcp_url(args.url)
     except ValueError as exc:
         parser.error(str(exc))
@@ -312,7 +293,6 @@ def main(argv=None):
     calls = 0
     last_tools_hash = None
     leases = LeaseTracker()
-    lifecycle = ExitStack()
 
     def terminate(signum, frame):
         raise SystemExit(0)
@@ -323,14 +303,6 @@ def main(argv=None):
         except (ValueError, OSError):
             pass
     try:
-        if args.agent_slot is not None:
-            from .provider import stdio_slot
-            if not args.url or not args.token:
-                parser.error("--agent-slot needs --url and a named member token")
-            try:
-                args.token = lifecycle.enter_context(stdio_slot(args.url, args.token, args.agent_slot))
-            except (ValueError, OSError) as exc:
-                parser.error(f"failed to attach Prover slot: {exc}")
         for line in sys.stdin.buffer:
             notify = False
             tool_call = False
@@ -359,24 +331,21 @@ def main(argv=None):
                                        or (name == "submit_proof" and not leases.allow_submit(arguments)))
                     if blocked:
                         budget_message = budget_exceeded_message(args, started, calls, "exploration" in str(name))
-                        response = error(message["id"], -32010, budget_message) if "id" in message else None
+                        response = error(message, -32010, budget_message)
                     else:
                         response, meta = remote(args.url, args.token, message)
-                        if tool_call and (meta.get("upgrade_refused") or meta.get("maintenance_refused")
-                                          or meta.get("query_refused")):
+                        if tool_call and meta.get("refused"):
                             calls -= 1
                         tools_hash = meta["tools_hash"]
                         if tools_hash:
                             listed = isinstance(message, dict) and message.get("method") == "tools/list"
                             notify = last_tools_hash is not None and tools_hash != last_tools_hash and not listed
                             last_tools_hash = tools_hash
-                except (OSError, ValueError, URLError, IncompleteRead) as exc:
-                    print(f"Proxy error: {exc}", file=sys.stderr)
+                except (OSError, ValueError, URLError, HTTPException) as exc:
+                    print(f"Proxy error: {type(exc).__name__}", file=sys.stderr)
                     detail = ("Incomplete HTTP response; request outcome unknown"
                               if isinstance(exc, IncompleteRead) else "Proxy request failed")
-                    response = (None if isinstance(message, dict) and "id" not in message
-                                else error(message.get("id") if isinstance(message, dict) else None,
-                                           -32603, detail))
+                    response = error(message, -32603, detail)
             if tool_call and isinstance(params, dict):
                 leases.observe(params.get("name"), params.get("arguments", {}), response)
             if response is not None:
@@ -399,9 +368,8 @@ def main(argv=None):
                 reply, _ = remote(args.url, args.token, message, timeout=15)
                 if not request_succeeded(reply):
                     print("Auto-release rejected for", active_claim["node_id"], file=sys.stderr)
-            except (OSError, ValueError, URLError, IncompleteRead) as exc:
-                print(f"Auto-release failed: {exc}", file=sys.stderr)
-        lifecycle.close()
+            except (OSError, ValueError, URLError, HTTPException) as exc:
+                print(f"Auto-release failed: {type(exc).__name__}", file=sys.stderr)
 
 
 if __name__ == "__main__":

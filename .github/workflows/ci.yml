@@ -25,8 +25,6 @@ jobs:
             python: '3.13'
           - os: windows-latest
             python: '3.12'
-          # macOS ships no systemd; run one Python version there so the
-          # interactive-only client paths stay covered (ProofMesh#255).
           - os: macos-latest
             python: '3.11'
     steps:
@@ -54,11 +52,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
+      - run: python scripts/check_scope.py
       - name: Remote client must not import Engine modules
         run: |
           python - <<'PY'
           import sys
-          import proofmesh_client.stdio
+          import proofmesh_client.stdio, proofmesh_client.cli, proofmesh_client.device_login
           leaked = sorted(m for m in sys.modules if m == "proofmesh" or m.startswith("proofmesh."))
           assert not leaked, leaked
           print("remote client import closure is Engine-free")
@@ -91,7 +90,114 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install 'psycopg[binary]>=3.2'
+      - run: python -m proofmesh_client.bundle dist
       - name: Client proxy against the pinned dev Engine
         env:
           PROOFMESH_E2E_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/proofmesh
-        run: python scripts/e2e_engine.py --engine engine
+        run: python scripts/e2e_engine.py --engine engine --bundle dist/client.pyz
+
+  participant-smoke:
+    needs: [verify, import-isolation, engine-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ProofMesh-org/ProofMesh
+          ref: 555aa3f7798135d2835ec24bff3ae556b7396da6  # Engine shared participant drafts
+          path: engine
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ProofMesh-org/ProofMesh
+          ref: ff7e0eb2e5faaddbc4e914e8f45969ddd1ecc3f5
+          path: fallback
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the matching candidate only for pre-merge verification
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          cd engine
+          image=$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)
+          python scripts/build_worker.py --out "$RUNNER_TEMP/worker"
+          chmod 644 "$RUNNER_TEMP/worker/worker.pyz"
+          docker build --network=none -f deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
+      - name: Exercise the packaged client with real Compose, Lean and Mathlib
+        run: |
+          set -euo pipefail
+          cmp engine/deploy/verifier/compose.yml proofmesh_client/installers/compose.yml
+          python -m pip install 'psycopg[binary]>=3.2'
+          python -m proofmesh_client.bundle dist
+          python scripts/check_bundle.py dist
+          cargo build --locked --manifest-path engine/rust/Cargo.toml -p pm-host --bin pm-host
+          python engine/scripts/e2e_participant.py --host engine/rust/target/debug/pm-host \
+            --fallback fallback --client dist/client.pyz
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: tested-dist
+          path: dist/
+          if-no-files-found: error
+
+  publish-v3:
+    needs: participant-smoke
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-dist
+          path: dist/
+      - name: Publish the tested standalone installer channel without touching v2
+        run: |
+          set -euo pipefail
+          python scripts/check_scope.py
+          python scripts/check_bundle.py dist
+          image=$(awk '$1=="image:" {print $2}' proofmesh_client/installers/compose.yml)
+          DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect --raw "$image" |
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          parent=()
+          if git ls-remote --exit-code origin refs/heads/v3-dist; then
+            git fetch --depth=1 origin refs/heads/v3-dist
+            parent=(-p "$(git rev-parse FETCH_HEAD)")
+          fi
+          export GIT_INDEX_FILE="$RUNNER_TEMP/v3.index"
+          git add -f dist
+          tree=$(git write-tree --prefix=dist/)
+          commit=$(git commit-tree "$tree" "${parent[@]}" -m "Client v3 from $GITHUB_SHA")
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          git push origin "$commit:refs/heads/v3-dist"
+      - name: Check anonymous downloads from the public installer URLs
+        run: |
+          set -euo pipefail
+          channel=https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist
+          for attempt in {1..21}; do
+            ready=true
+            for file in dist/*; do
+              if ! curl -fsS --max-time 30 "$channel/${file##*/}" | cmp -s - "$file"; then
+                ready=false
+                break
+              fi
+            done
+            if "$ready"; then
+              echo "Public installer and bundle match the tested files."
+              exit 0
+            fi
+            sleep 15
+          done
+          exit 1

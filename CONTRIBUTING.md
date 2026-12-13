@@ -1,43 +1,25 @@
 # 贡献指南
 
-## 运行时依赖
-
-Python 3.11+ 标准库是唯一运行时依赖。pytest 仅用于开发测试。不要引入第三方运行时
-依赖。
-
-## macOS 兼容性
-
-macOS 没有 systemd。任何后台服务相关的代码都要先经过
-`proofmesh_client.service.has_systemctl()` 探测，再决定是否调用 `systemctl`，
-不能假设 `systemctl` 存在，否则会抛 `FileNotFoundError`。
-
-- 后台 Prover 服务只在 Linux（systemd 用户会话）和 Windows（计划任务）可用；
-  macOS 只支持 planner 和 interactive_prover 这两个交互式 MCP 角色。
-- 无法注册后台服务时给出明确的错误信息，并且不要留下没人能读的 unit 文件。
-- 平台分支用注入的参数覆盖（例如让探测不到 `systemctl`）来写测试，
-  这样每个 CI 主机都能验证 macOS 行为，不必依赖真实的 macOS 机器。
-
-## 本地验证
+Python 3.11+，零第三方运行时依赖。安装开发环境后在干净检出运行以下命令。HTTP 测试需要回环端口。
 
 ```sh
-python -m venv .venv && . .venv/bin/activate
+python -m venv .venv
+. .venv/bin/activate
 python -m pip install -e '.[dev]'
 pytest -q
+python scripts/check_version.py v3.0.0
+python scripts/check_scope.py
 python -m proofmesh_client.bundle dist
+python scripts/check_bundle.py dist
 python -I dist/client.pyz --version
+sh -n dist/install.sh
 ```
 
-提交前在 PR 正文记录以上命令的结果。
+源码按 HEAD 下 proofmesh_client/ 的 Git blob 统计，含脚本、空行和数据。对照 2849eef 的 6,256 行，v3 上限 1,251 行。禁止将运行时逻辑移到开发脚本绕开检查。架构边界见 AGENTS.md。
 
-## PR 约定
+CI 的 engine-smoke 使用 PostgreSQL 16 和 Engine ff7e0eb，后端为 mock。设置 PROOFMESH_E2E_DATABASE_URL 并安装 psycopg 后运行
+`python scripts/e2e_engine.py --engine PATH --bundle dist/client.pyz`。
+对已获授权的部署，使用测试账户环境变量 PROOFMESH_TOKEN 和
+`python scripts/e2e_engine.py --url "$PROOFMESH_URL" --bundle dist/client.pyz` 检查 MCP 握手及工具目录。该命令不领单。
 
-- 一个 PR 聚焦一个 Issue。标题推荐 `<type>(<scope>): <简短说明>`，说明尽量中文。
-- 关联 Engine 仓议题时写完整仓库名，例如 `Refs ProofMesh-org/ProofMesh#275`。
-- 未完工或仅供讨论的 PR 标为 Draft。
-- 涉及 profile、凭据、安装入口或 MCP 注册格式的改动，必须说明对已有安装的兼容性。
-
-## 安全与数据
-
-- 测试只用 fake Host、公开玩具题和临时目录。
-- 不提交真实令牌、设备凭据、团队数据库、KProof、租约或未核验证明。
-- 写入客户端配置统一使用无 BOM 的 UTF-8。
+一个 PR 聚焦一个 Issue。记录检查结果和迁移影响。只使用公开玩具任务和临时凭据。

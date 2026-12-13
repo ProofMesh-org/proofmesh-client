@@ -1,37 +1,27 @@
 #requires -Version 5.1
-param(
-    [string]$Clients = 'auto',
-    [switch]$Yes,
-    [switch]$DryRun,
-    [switch]$Uninstall,
-    [string]$Role
-)
+param([switch]$Direct, [switch]$Reauthorize, [Parameter(ValueFromRemainingArguments=$true)][string[]]$Roles)
 $ErrorActionPreference = 'Stop'
 $origin = '__ORIGIN__'
-if ($env:OS -ne 'Windows_NT') { throw 'Use install.sh on macOS, Linux or WSL.' }
+$artifacts = $origin
+if ($origin.StartsWith('__')) {
+    $origin = 'https://proofmesh.goldbach.tech'
+    $artifacts = 'https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist'
+}
 $python = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue
-$pyArgs = @('-3')
-if (-not $python) {
-    $python = Get-Command python.exe -CommandType Application
-    $pyArgs = @()
-}
-& $python.Source @pyArgs -c 'import sys; sys.exit(sys.version_info < (3,11))'
-if ($LASTEXITCODE -ne 0) { throw 'Python 3.11+ required.' }
-$archive = Join-Path ([IO.Path]::GetTempPath()) ("proofmesh-" + [guid]::NewGuid().ToString('N') + ".pyz")
-$setupArgs = @('--clients', $Clients)
-if ($Yes) { $setupArgs += '--yes' }
-if ($DryRun) { $setupArgs += '--dry-run' }
-if ($Uninstall) { $setupArgs += '--uninstall' }
-if ($Role) { $setupArgs += @('--role', $Role) }
+$opts = @('-3')
+if (!$python) { $python = Get-Command python.exe -CommandType Application; $opts = @() }
+& $python.Source @opts -c 'import sys; sys.exit(sys.version_info < (3,11))'
+if ($LASTEXITCODE) { throw 'Python 3.11+ required.' }
+$dir = Join-Path $env:LOCALAPPDATA 'ProofMesh\v3'
+[IO.Directory]::CreateDirectory($dir) | Out-Null
+$tmp = Join-Path $dir ('.client-' + [IO.Path]::GetRandomFileName())
 try {
-    Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 120 -Uri "$origin/client.pyz" -OutFile $archive
-    $digest = (Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 120 -Uri "$origin/client.pyz.sha256").Content.Trim()
-    $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -ne $digest.ToLowerInvariant()) { throw "client.pyz checksum mismatch; aborting install." }
-    & $python.Source @pyArgs -X utf8 -I $archive install $origin @setupArgs
-    if ($LASTEXITCODE -ne 0) { throw "ProofMesh setup exited with code $LASTEXITCODE." }
-} finally {
-    if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive }
-}
-
-
+    Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri "$artifacts/client.pyz" -OutFile $tmp
+    $digest = (Invoke-RestMethod -MaximumRedirection 0 -Uri "$artifacts/client.pyz.sha256").Trim()
+    & $python.Source @opts -I -c 'import hashlib, pathlib, sys; sys.exit(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() != sys.argv[2])' $tmp $digest
+    if ($LASTEXITCODE) { throw 'client.pyz checksum mismatch' }
+    if ($Reauthorize) { $Roles = @($Roles) + '--reauthorize' }
+    if ($Direct) { $Roles = @($Roles) + '--direct' }
+    & $python.Source @opts -I -X utf8 $tmp login --publish --url $origin --install @Roles
+    if ($LASTEXITCODE) { throw "ProofMesh exited with code $LASTEXITCODE." }
+} finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp } }
