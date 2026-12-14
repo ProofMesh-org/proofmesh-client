@@ -10,7 +10,9 @@ from proofmesh_client import stdio
 
 
 @pytest.fixture
-def server():
+def server(monkeypatch):
+    # This fixture checks direct socket reuse. urllib owns proxy connections.
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
     calls = []
 
     class Handler(BaseHTTPRequestHandler):
