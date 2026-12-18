@@ -42,6 +42,9 @@ def test_mcp_url_accepts_root_or_full_endpoint():
     assert mcp_url("https://team.example") == "https://team.example/mcp"
     assert mcp_url("https://team.example/") == "https://team.example/mcp"
     assert mcp_url("https://team.example/mcp") == "https://team.example/mcp"
+    with pytest.raises(ValueError, match="HTTPS"):
+        mcp_url("http://team.example/mcp")
+    assert mcp_url("http://127.0.0.1:8000/mcp") == "http://127.0.0.1:8000/mcp"
     with pytest.raises(ValueError):
         mcp_url("file:///tmp/host")
 

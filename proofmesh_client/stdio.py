@@ -247,6 +247,8 @@ def mcp_url(value):
     parts = urlsplit(value)
     if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None:
         raise ValueError("expected an HTTP(S) Host URL")
+    if parts.scheme == "http" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError("mcp requires an HTTPS Host or local loopback")
     if parts.path in ("", "/"):
         return value.rstrip("/") + "/mcp"
     if parts.path.rstrip("/") == "/mcp":
