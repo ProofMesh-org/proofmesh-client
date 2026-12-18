@@ -61,3 +61,83 @@ def test_notification_and_short_timeout_never_retry(monkeypatch):
     reply, _ = stdio.remote("https://example.test", None, tool("list_tasks"), timeout=1)
     assert reply["error"]["code"] == -32013
     assert opener.open.call_count == 2
+
+
+@pytest.mark.parametrize("name", [
+    "list_exploration",
+    "list_notes",
+    "list_open_nodes",
+    "list_active_leases",
+    "search_toolkit_catalog",
+    "search_success_cases",
+    "check_route_barriers",
+    "read_exploration_context",
+])
+def test_research_read_tools_retry_once_and_return_cooldown(monkeypatch, name):
+    monkeypatch.setattr(stdio.time, "sleep", Mock())
+    opener = Mock()
+    monkeypatch.setattr(stdio, "opener", opener)
+    opener.open.side_effect = [denied("1"), denied("45")]
+    reply, meta = stdio.remote("https://example.test", None, tool(name))
+    assert opener.open.call_count == 2
+    assert reply["error"]["code"] == -32013
+    assert reply["error"]["data"] == {"http_status": 429, "retry_after_seconds": 45}
+    assert meta["refused"]
+
+
+@pytest.mark.parametrize("path", [
+    "/api/research/projects",
+    "/api/tasks/L-725/explorations?limit=50",
+    "/api/tasks/L-725/notes",
+])
+def test_research_rest_reads_retry_once_on_get(monkeypatch, path):
+    monkeypatch.setattr(stdio.time, "sleep", Mock())
+    opener = Mock()
+    monkeypatch.setattr(stdio, "opener", opener)
+    opener.open.side_effect = [denied("1"), io.BytesIO(b"{}")]
+    assert cli.main(["api", path, "--url", "https://example.test"]) == 0
+    assert opener.open.call_count == 2
+
+
+@pytest.mark.parametrize("path", [
+    "/api/tasks//notes",
+    "/api/tasks/L-725/sub/notes",
+    "/api/tasks/L-725/policy",
+    "/api/research/closeout/deliveries",
+])
+def test_non_whitelisted_rest_paths_do_not_retry(monkeypatch, path):
+    monkeypatch.setattr(stdio.time, "sleep", Mock())
+    opener = Mock()
+    monkeypatch.setattr(stdio, "opener", opener)
+    opener.open.side_effect = [denied("1")]
+    assert cli.main(["api", path, "--url", "https://example.test"]) == 1
+    assert opener.open.call_count == 1
+
+
+def test_compression_required_429_is_structured_and_not_replayed(monkeypatch, capsys):
+    def comp_err():
+        body = io.BytesIO(b'{"error":"compression required","hint":"Send Accept-Encoding: gzip"}')
+        return HTTPError("https://example.test", 429, "Too Many Requests", {"Retry-After": "60"}, body)
+
+    monkeypatch.setattr(stdio.time, "sleep", Mock())
+    opener = Mock()
+    monkeypatch.setattr(stdio, "opener", opener)
+    opener.open.side_effect = [comp_err(), comp_err(), denied("30")]
+
+    reply, meta = stdio.remote("https://example.test", None, tool("claim_exploration"))
+    assert opener.open.call_count == 1
+    assert reply["error"]["code"] == -32013
+    assert reply["error"]["data"] == {
+        "http_status": 429,
+        "error": "compression_required",
+        "retry_after_seconds": 60,
+    }
+    assert meta["refused"]
+
+    assert cli.main(["api", "/api/research/projects", "--url", "https://example.test"]) == 1
+    assert "Host HTTP 429 (compression required); retry after 60s" in capsys.readouterr().err
+
+    assert cli.main(["api", "/api/research/projects", "--url", "https://example.test"]) == 1
+    err = capsys.readouterr().err
+    assert "Host HTTP 429; retry after 30s" in err
+    assert "compression required" not in err

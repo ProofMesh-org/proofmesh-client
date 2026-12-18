@@ -18,14 +18,15 @@ from urllib.request import HTTPRedirectHandler, Request
 
 from .http_transport import build_opener
 
-POLL_TOOLS = ("get_task_overview", "get_cluster_verifiers", "get_leaderboard",
-              "get_dispatch_queue", "list_tasks", "get_task_summary")
+POLL_TOOLS = ("get_task_overview", "get_cluster_verifiers", "get_leaderboard", "get_dispatch_queue", "list_tasks",
+              "get_task_summary", "list_exploration", "list_notes", "list_open_nodes", "list_active_leases",
+              "search_toolkit_catalog", "search_success_cases", "check_route_barriers", "read_exploration_context")
 BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft", "submit_refinement",
                   "submit_skeleton", "create_task", "replan_node", "claim_exploration", "claim_next_exploration",
                   "renew_exploration", "delegate_exploration", "check_exploration",
                   "submit_exploration_candidate", "guide_exploration_node", "apply_exploration_candidate",
                   "review_exploration_candidate", "resolve_exploration")
-FINAL_HANDOFF_FIELDS = {"work_id", "agent_id", "epoch", "content", "category", "tokens_used"}
+FINAL_HANDOFF_FIELDS = {"work_id", "agent_id", "epoch", "content", "category", "tokens_used", "model_id", "harness"}
 BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(release=True) or report_failure and stop"
 RESEARCH_BUDGET_MESSAGE = "Local participant budget exceeded; publish a final exploration handoff and stop"
 CLAIM_TOOLS = ("claim_node", "claim_next_node", "submit_skeleton")
@@ -53,10 +54,8 @@ def open_query(request, timeout, *, retryable):
     try:
         return opener.open(request, timeout=timeout)
     except HTTPError as exc:
-        if exc.code != 429 or not retryable:
-            raise
         delay = (exc.headers or {}).get("Retry-After", "").strip()
-        if not re.fullmatch("0?[12]", delay) or deadline - time.monotonic() <= int(delay):
+        if exc.code != 429 or not retryable or not re.fullmatch("0?[12]", delay) or deadline - time.monotonic() <= int(delay):
             raise
         exc.close()
         time.sleep(int(delay))
@@ -180,6 +179,15 @@ class LeaseTracker:
             self.claims[key] = claim
 
 
+def error_json(exc):
+    payload = exc.read(1025) if exc.fp else b""
+    try:
+        body = json.loads(payload) if len(payload) <= 1024 else None
+    except (ValueError, RecursionError):
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
 def remote(url, token, message, timeout=1100):
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     if token:
@@ -193,27 +201,18 @@ def remote(url, token, message, timeout=1100):
     except HTTPError as exc:
         details = {"http_status": exc.code}
         with exc:
-            if exc.code == 429 and polling:
+            body = error_json(exc) if exc.code in (429, 503) else {}
+            if exc.code == 429 and body.get("error") == "compression required":
+                code, reason, details["error"] = -32013, "Compression required; send Accept-Encoding: gzip", "compression_required"
+            elif exc.code == 429 and polling:
                 code, reason = -32013, "Query rate limit exceeded"
-            elif exc.code == 503:
-                payload = exc.read(1025)
-                if len(payload) > 1024:
-                    raise
-                try:
-                    body = json.loads(payload)
-                except (ValueError, RecursionError):
-                    raise exc from None
-                if isinstance(body, dict) and body.get("error") == "host_maintenance":
-                    code, reason = -32012, "Host is under maintenance."
-                    details["error"] = "host_maintenance"
-                elif body == {"error": "Host upgrade in progress"}:
-                    code, reason = -32011, body["error"]
-                else:
-                    raise
+            elif exc.code == 503 and body.get("error") == "host_maintenance":
+                code, reason, details["error"] = -32012, "Host is under maintenance.", "host_maintenance"
+            elif exc.code == 503 and body == {"error": "Host upgrade in progress"}:
+                code, reason = -32011, body["error"]
             else:
                 raise
-            delay = (exc.headers or {}).get("Retry-After", "")
-            if code != -32012 and re.fullmatch(r"[0-9]{1,9}", delay):
+            if code != -32012 and re.fullmatch(r"[0-9]{1,9}", delay := (exc.headers or {}).get("Retry-After", "").strip()):
                 details["retry_after_seconds"] = int(delay)
         reply = error(message, code, reason, data=details)
         return reply, {"version": None, "tools_hash": None, "refused": True}

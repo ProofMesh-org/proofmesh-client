@@ -58,6 +58,7 @@ Researcher 与 Prover 共用一份凭据。未开放探索时可先做证明，�
 python -I client.pyz login --url "$PROOFMESH_URL" --role prover --token-out "$HOME/.config/proofmesh/token"
 python -I client.pyz doctor --url "$PROOFMESH_URL" --token-file "$HOME/.config/proofmesh/token"
 python -I client.pyz api /api/tasks --url "$PROOFMESH_URL" --token-file "$HOME/.config/proofmesh/token"
+python -I client.pyz api /api/research/projects --url "$PROOFMESH_URL" --token-file "$HOME/.config/proofmesh/token"
 python -I client.pyz mcp --url "$PROOFMESH_URL/mcp" --token-file "$HOME/.config/proofmesh/token" --max-minutes 60 --auto-release
 ```
 
@@ -66,4 +67,4 @@ python -I client.pyz mcp --url "$PROOFMESH_URL/mcp" --token-file "$HOME/.config/
 `--max-calls` 和 `--max-minutes` 限制本地参与预算，允许已验证的提交和必要交接。`--auto-release`
 退出时尝试保存并释放持有的租约，待确认的提交除外。
 
-升级、旧版迁移与回滚见[兼容说明](docs/COMPATIBILITY.md)。构建和测试见[贡献指南](CONTRIBUTING.md)。
+升级、旧版迁移与回滚见[兼容说明](docs/COMPATIBILITY.md)。研究项目（含 `#725`）接入与 429/gzip 说明见[研究项目指引](docs/RESEARCH_PROJECTS.md)。构建和测试见[贡献指南](CONTRIBUTING.md)。
