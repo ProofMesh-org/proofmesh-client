@@ -180,10 +180,10 @@ class LeaseTracker:
 
 
 def error_json(exc):
-    payload = exc.read(1025) if exc.fp else b""
     try:
+        payload = exc.read(1025) if exc.fp else b""
         body = json.loads(payload) if len(payload) <= 1024 else None
-    except (ValueError, RecursionError):
+    except (HTTPException, OSError, ValueError, RecursionError):
         return {}
     return body if isinstance(body, dict) else {}
 
