@@ -65,9 +65,9 @@ def request(url, path, token=None, data=None):
     if data is not None:
         headers["Content-Type"] = "application/json"
     endpoint = urlsplit(path).path
-    polling = data is None and (endpoint in ("/api/tasks", "/api/dispatch/queue", "/api/cluster/live",
-                                             "/api/leaderboard", "/api/verifiers")
-                                or (endpoint.startswith("/api/tasks/") and endpoint.count("/") == 3))
+    tail = endpoint.removeprefix("/api/tasks/")
+    polling = data is None and (endpoint in ("/api/tasks", "/api/dispatch/queue", "/api/cluster/live", "/api/leaderboard", "/api/verifiers", "/api/research/projects")
+                                or (tail != endpoint and bool(tail) and not tail.startswith("/") and ("/" not in tail or (tail.count("/") == 1 and tail.endswith(("/explorations", "/notes"))))))
     with stdio.open_query(Request(url + path, data, headers), 30, retryable=polling) as reply:
         return json.load(reply)
 

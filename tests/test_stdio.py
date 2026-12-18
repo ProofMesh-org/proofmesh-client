@@ -221,3 +221,27 @@ def test_refused_calls_refund_budget_and_tools_change_notifies(fake_host):
         finally:
             proc.stdin.close()
             proc.wait(timeout=10)
+
+
+def test_budget_allows_final_exploration_handoff_with_attribution(fake_host):
+    with fake_host as host:
+        proc = _proxy(host.origin, "--max-calls", "0")
+        try:
+            blocked = _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                   "params": {"name": "claim_exploration", "arguments": {"work_id": 7, "agent_id": "a1"}}})
+            assert blocked["error"]["code"] == -32010
+            assert "handoff" in blocked["error"]["message"]
+
+            obs = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                               "params": {"name": "publish_exploration", "arguments": {
+                                   "work_id": 7, "agent_id": "a1", "epoch": 1, "category": "observation", "content": "hi"}}})
+            assert obs["error"]["code"] == -32010
+
+            handoff = _call(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                   "params": {"name": "publish_exploration", "arguments": {
+                                       "work_id": 7, "agent_id": "a1", "epoch": 1, "category": "handoff",
+                                       "content": "summary", "tokens_used": 120, "model_id": "m-a", "harness": "cli"}}})
+            assert "result" in handoff
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=10)

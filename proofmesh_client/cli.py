@@ -58,14 +58,15 @@ def main(argv=None):
             path = args.path
             if not path.startswith("/") or path.startswith("//") or "\\" in path or "#" in path:
                 raise ValueError("expected a Host-relative path starting with a single /")
-            data = None
-            if args.data is not None:
-                data = json.dumps(json.loads(args.data), allow_nan=False).encode()
+            data = None if args.data is None else json.dumps(json.loads(args.data), allow_nan=False).encode()
             print(json.dumps(device_login.request(args.url, path, token, data), ensure_ascii=False))
         return 0
     except HTTPError as exc:
-        exc.close()
-        print(f"Host HTTP {exc.code}", file=sys.stderr)
+        delay = (exc.headers or {}).get("Retry-After", "").strip()
+        with exc:
+            note = " (compression required)" if exc.code == 429 and stdio.error_json(exc).get("error") == "compression required" else ""
+        wait = f"; retry after {delay}s" if exc.code == 429 and delay.isascii() and delay.isdigit() else ""
+        print(f"Host HTTP {exc.code}{note}{wait}", file=sys.stderr)
     except (HTTPException, subprocess.SubprocessError, KeyError, TypeError, json.JSONDecodeError) as exc:
         print(f"{args.command} failed: {type(exc).__name__}", file=sys.stderr)
     except (OSError, ValueError) as exc:

@@ -20,11 +20,20 @@ def server(monkeypatch):
 
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            calls.append(self.client_address)
+            calls.append((self.client_address, self.headers.get("Accept-Encoding")))
+            if self.path == "/gzip-429":
+                body = gzip.compress(b'{"error":"compression required"}')
+                self.send_response(429)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Retry-After", "60")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             self.close_connection = True
 
         def do_GET(self):
-            calls.append(self.client_address)
+            calls.append((self.client_address, self.headers.get("Accept-Encoding")))
             self.send_response(200)
             body = b"abc"
             if self.path != "/short":
@@ -56,7 +65,18 @@ def test_reuses_connection_but_never_replays_post(server):
             assert not response.headers.get("Content-Encoding")
     with pytest.raises(OSError):
         stdio.opener.open(Request(url, b"{}"), timeout=5)
-    assert len(calls) == 3 and len(set(calls)) == 1
+    assert len(calls) == 3 and len({addr for addr, _ in calls}) == 1
+    assert all("gzip" in (enc or "") for _, enc in calls)
+
+
+def test_decodes_gzip_compressed_429_error_body(server):
+    url, calls = server
+    reply, meta = stdio.remote(url + "/gzip-429", None, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert reply["error"]["code"] == -32013
+    assert reply["error"]["data"]["error"] == "compression_required"
+    assert reply["error"]["data"]["retry_after_seconds"] == 60
+    assert meta["refused"]
+    assert "gzip" in (calls[-1][1] or "")
 
 
 @pytest.mark.parametrize("path", ["/short", "/truncated"])
