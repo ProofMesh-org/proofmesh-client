@@ -249,11 +249,8 @@ def mcp_url(value):
         raise ValueError("expected an HTTP(S) Host URL")
     if parts.scheme == "http" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
         raise ValueError("mcp requires an HTTPS Host or local loopback")
-    if parts.path in ("", "/"):
-        return value.rstrip("/") + "/mcp"
-    if parts.path.rstrip("/") == "/mcp":
-        return value.rstrip("/")
-    return value
+    base = value.rstrip("/")
+    return base + "/mcp" if parts.path in ("", "/") else (base if parts.path.rstrip("/") == "/mcp" else value)
 
 
 def add_credentials(parser):
