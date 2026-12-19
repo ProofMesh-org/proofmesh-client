@@ -6,7 +6,7 @@ from urllib.request import Request
 
 import pytest
 
-from proofmesh_client import stdio
+from proofmesh_client import cli, stdio
 
 
 @pytest.fixture
@@ -21,6 +21,17 @@ def server(monkeypatch):
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
             calls.append((self.client_address, self.headers.get("Accept-Encoding")))
+            if self.path in ("/short-429", "/invalid-gzip-429"):
+                body = b"invalid"
+                self.send_response(429)
+                self.send_header("Retry-After", "60")
+                if self.path == "/invalid-gzip-429":
+                    self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body) + (self.path == "/short-429")))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path == "/gzip-429":
                 body = gzip.compress(b'{"error":"compression required"}')
                 self.send_response(429)
@@ -85,3 +96,22 @@ def test_incomplete_responses(server, path):
     with stdio.opener.open(url + path, timeout=5) as response:
         with pytest.raises(IncompleteRead):
             response.read()
+
+
+@pytest.mark.parametrize("path", ["/short-429", "/invalid-gzip-429"])
+def test_unreadable_429_preserves_cli_cooldown(server, path, capsys):
+    url, calls = server
+    assert cli.main(["api", path, "--url", url, "--data", "{}"]) == 1
+    assert "Host HTTP 429; retry after 60s" in capsys.readouterr().err.splitlines()
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("path", ["/short-429", "/invalid-gzip-429"])
+def test_unreadable_429_preserves_poll_cooldown(server, path):
+    url, calls = server
+    message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_tasks"}}
+    reply, meta = stdio.remote(url + path, None, message, timeout=5)
+    assert reply["error"]["code"] == -32013
+    assert reply["error"]["data"] == {"http_status": 429, "retry_after_seconds": 60}
+    assert meta["refused"]
+    assert len(calls) == 1
