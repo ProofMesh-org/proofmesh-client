@@ -118,13 +118,10 @@ def claim_window(name, arguments, response):
     if not isinstance(data, dict) or data.get("dispatched") is False:
         return None
     node_id, epoch = data.get("node_id"), data.get("lease_epoch")
-    agent_id = arguments.get("agent_id") if isinstance(arguments, dict) else None
+    agent_id = (arguments.get("agent_id") if isinstance(arguments, dict) else None) or data.get("claimed_by")
     if not isinstance(node_id, str) or type(epoch) is not int or (agent_id is not None and not isinstance(agent_id, str)):
         return None
-    claim = {"node_id": node_id, "lease_epoch": epoch}
-    if agent_id is not None:
-        claim["agent_id"] = agent_id
-    return claim
+    return {"node_id": node_id, "lease_epoch": epoch, **({"agent_id": agent_id} if agent_id is not None else {})}
 
 
 def digest_args(value):
@@ -135,15 +132,18 @@ class LeaseTracker:
     """Track verified drafts and durable submission receipts inside one proxy process."""
 
     def __init__(self):
-        self.claims = {}
-        self.verified = {}
-        self.receipts = set()
-        self.pending = {}
-        self.draft_retired = False
+        self.claims, self.verified, self.receipts, self.pending, self.draft_retired = {}, {}, set(), {}, False
 
     @staticmethod
     def key(args):
         return args.get("agent_id"), args.get("node_id")
+
+    def resolve_key(self, args):
+        key = self.key(args)
+        if key in self.claims or args.get("agent_id") is not None:
+            return key
+        matches = [k for k in self.claims if k[1] == key[1]]
+        return matches[0] if len(matches) == 1 else key
 
     def allow_submit(self, args):
         if not isinstance(args, dict) or not args.get("submission_id") or type(args.get("lease_epoch")) is not int:
@@ -152,7 +152,7 @@ class LeaseTracker:
             return True
         if not isinstance(args.get("node_id"), str) or not isinstance(args.get("agent_id", ""), str):
             return False
-        key = self.key(args)
+        key = self.resolve_key(args)
         verified = (self.draft_retired and isinstance(args.get("proof_body"), str) and bool(args["proof_body"].strip())
                     or digest_args([args.get("proof_body"), args.get("helpers", "")]) in self.verified.get(key, ()))
         return self.claims.get(key, {}).get("lease_epoch") == args["lease_epoch"] and verified
@@ -181,7 +181,7 @@ class LeaseTracker:
                 name, args = original
                 data = data.get("result") or {}
             elif data.get("pending"):
-                claim = self.claims.get(self.key(args))
+                claim = self.claims.get(self.resolve_key(args))
                 job_id = data.get("job_id")
                 if claim and isinstance(job_id, str):
                     # Bind a result polled later to the lease at enqueue time.
@@ -189,7 +189,7 @@ class LeaseTracker:
                 return
             if not isinstance(data, dict) or not data.get("ok"):
                 return
-        key = self.key(args)
+        key = self.resolve_key(args)
         current = self.claims.get(key)
         if current and args.get("lease_epoch", current["lease_epoch"]) == current["lease_epoch"]:
             if name == "verify_draft":

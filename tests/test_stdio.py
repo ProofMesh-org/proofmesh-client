@@ -299,3 +299,54 @@ def test_v4_submit_proof_draft_and_retired_draft_unblocks_final_submit():
     tracker.observe("decompose_node", {"mode": "skeleton", "agent_id": "a1", "node_id": "n1", "lease_epoch": 5}, skel_reply)
     assert ("a1", "n1") not in tracker.claims
     assert tracker.claims[("a1", "n1_child")]["lease_epoch"] == 6
+
+
+def test_claim_without_agent_id_tracks_claimed_by_across_explicit_and_implicit_calls(fake_host):
+    # Regression: claim_node without agent_id receives claimed_by from Host; both
+    # explicit agent_id=claimed_by and implicit (omitted) agent_id must match the lease.
+    claim_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
+        {"node_id": "n1", "lease_epoch": 7, "dispatched": True, "claimed_by": "member-1"})}]}}
+    assert claim_window("claim_node", {}, claim_reply) == {
+        "node_id": "n1", "lease_epoch": 7, "agent_id": "member-1",
+    }
+
+    tracker = LeaseTracker()
+    tracker.observe("claim_node", {}, claim_reply)
+    assert tracker.claims[("member-1", "n1")]["lease_epoch"] == 7
+
+    # Draft verified without agent_id unlocks final submit with explicit agent_id=claimed_by
+    ok_reply = {"result": {"content": [{"type": "text", "text": json.dumps({"ok": True})}]}}
+    tracker.observe("submit_proof", {"mode": "draft", "node_id": "n1", "proof_body": "by decide"}, ok_reply)
+    assert tracker.allow_submit({
+        "node_id": "n1", "agent_id": "member-1", "lease_epoch": 7,
+        "submission_id": "sub-1", "proof_body": "by decide",
+    })
+    assert tracker.allow_submit({
+        "node_id": "n1", "lease_epoch": 7,
+        "submission_id": "sub-1", "proof_body": "by decide",
+    })
+    # Different explicit agent_id must NOT match member-1's claim.
+    assert not tracker.allow_submit({
+        "node_id": "n1", "agent_id": "other-agent", "lease_epoch": 7,
+        "submission_id": "sub-1", "proof_body": "by decide",
+    })
+
+    # Releasing via save_checkpoint(agent_id="member-1", release=True) clears the tracked lease.
+    tracker.observe("save_checkpoint", {"node_id": "n1", "agent_id": "member-1", "lease_epoch": 7, "release": True}, ok_reply)
+    assert not tracker.claims
+
+    # End-to-end proxy test: claim without agent_id, release with claimed_by -> no duplicate auto-release.
+    fake_host.tool_results["claim_node"] = {"node_id": "n1", "lease_epoch": 7, "dispatched": True, "claimed_by": "member-1"}
+    with fake_host as host:
+        proc = _proxy(host.origin, "--auto-release")
+        try:
+            _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": "claim_node", "arguments": {}}})
+            _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                         "params": {"name": "save_checkpoint", "arguments": {
+                             "node_id": "n1", "agent_id": "member-1", "lease_epoch": 7, "release": True}}})
+        finally:
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
+        releases = [m for m in host.mcp_calls if (m.get("params") or {}).get("name") == "save_checkpoint"]
+        assert len(releases) == 1
