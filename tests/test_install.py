@@ -201,6 +201,7 @@ def test_compose_must_receive_verified_probe(home, monkeypatch, capsys, ready):
     assert [c[2] if c[1] == "image" else c[-1] if "pull" in c else "up" for c in cmds] == ["inspect", "pull", "up"]
     overlay = json.loads((home / "participant.override.yml").read_text())
     assert overlay["services"]["verifier"]["healthcheck"]["start_period"] == "180s"
+    assert overlay["services"]["verifier"]["ulimits"]["core"] == {"soft": 0, "hard": 0}
 
 
 def test_interactive_prover_skips_verifier_notice(home, fake_host, monkeypatch, capsys):
