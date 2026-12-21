@@ -27,6 +27,7 @@ class FakeHost:
         self.mode = "ok"
         self.device_pats = None
         self.device_roles = None
+        self.draft_enroll = None
         self.tools_hash = "hash-1"
         self.tool_results = {}
         self.get_results = {}
@@ -141,6 +142,13 @@ class FakeHost:
                                             "verifier_mode": "remote", "login": "demo"})
                 if path == "/api/echo":
                     return self._send(200, body)
+                if path == "/v1/draft/enroll":
+                    if owner.draft_enroll is not None:
+                        return self._send(*owner.draft_enroll)
+                    verifier = (owner.device_pats or {}).get("draft_verifier")
+                    if verifier and self.headers.get("Authorization") == "Bearer " + verifier["token"]:
+                        return self._send(200, {"worker_id": "draft1", "ready": True})
+                    return self._send(401, {"error": "credential required"})
                 if path == "/mcp":
                     if not self._authorized():
                         return self._send(401, {"error": "credential required"})
