@@ -107,7 +107,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: ProofMesh-org/ProofMesh
-          ref: 72185e9cba381f83b3ce9aa939590f590c7b82c0  # Engine v4 PAT + device login + independent Verifier
+          ref: 98f733367302888ab4efbe427dc1b1d4363def2a  # Engine v3.4.0 + participant-v3.1.0 + Verifier #18/#19
           path: engine
           persist-credentials: false
       - uses: actions/checkout@v7
@@ -151,6 +151,8 @@ jobs:
           bin="independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker"
           mkdir -p "$RUNNER_TEMP/worker/amd64"
           install -m 0755 "$bin" "$RUNNER_TEMP/worker/amd64/pm-worker"
+          install -m 0555 engine/deploy/verifier/participant-entrypoint.sh \
+            "$RUNNER_TEMP/worker/participant-entrypoint.sh"
           docker build --network=none --build-arg TARGETARCH=amd64 \
             -f engine/deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
       - name: Exercise the packaged client with real v4 Host, Lean and Mathlib
