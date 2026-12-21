@@ -213,45 +213,60 @@ def device_paths(args, url, install, roles):
     host = root / url.encode().hex()
     if host.is_symlink():
         raise ValueError(f"拒绝使用符号链接 {host}")
+    cached_member, reused = None, {}
     if install and not args.reauthorize and host.is_dir():
         members = [p for p in host.iterdir() if p.is_dir() and not p.is_symlink()]
         if len(members) == 1:
             folder = members[0]
             try:
-                member = bytes.fromhex(folder.name).decode()
+                cached_member = bytes.fromhex(folder.name).decode()
             except ValueError:
-                member = None
-            paths = {role: folder / (role + ".token") for role in sorted(roles)}
-            if member and all(p.is_file() and valid_device(url, p, member, role) for role, p in paths.items()):
-                print(f"已验证成员 {member} 的现有设备凭据，跳过 GitHub 授权。")
-                return paths
-    account = authorize(url, roles)
+                cached_member = None
+            if cached_member:
+                reused = {role: p for role in sorted(roles)
+                          if (p := folder / (role + ".token")).is_file()
+                          and valid_device(url, p, cached_member, role)}
+                if len(reused) == len(roles):
+                    print(f"已验证成员 {cached_member} 的现有设备凭据，跳过 GitHub 授权。")
+                    return reused
+    request_roles = roles - reused.keys() if reused else roles
+    try:
+        account = authorize(url, request_roles)
+    except HTTPError as exc:
+        if reused and exc.code == 403 and stdio.error_json(exc).get("error") == "no requested role granted":
+            exc.close()
+            for role in sorted(request_roles):
+                print(f"已跳过 {role.title()}，当前账号未获授权。")
+            return reused
+        raise
     issued = account.get("issued")
     if issued is None and account.get("device_token_version") == 1:
         setup = account["setup_token"]
         account = request(url, "/auth/github/account", setup, b"{}")
         if install:
-            account = join_team(url, setup, account, roles)
+            account = join_team(url, setup, account, request_roles)
         allowed = set(available_roles(account["roles"]) + worker_roles(account["roles"]))
-    elif isinstance(issued, dict) and issued.keys() <= roles:
+    elif isinstance(issued, dict) and issued.keys() <= request_roles:
         allowed = set(issued)
     else:
         raise ValueError("Host 返回的设备授权结果不匹配")
     member = account.get("member_id")
     if not member:
         raise ValueError(f"请在 {url}/account 核对成员身份")
-    for role in sorted(roles - allowed):
+    if reused and member != cached_member:
+        raise ValueError(f"当前登录账号 {member} 与本机已有成员 {cached_member} 不一致，请使用 --reauthorize 切换账号")
+    for role in sorted(request_roles - allowed):
         if not install:
             raise ValueError(f"未获授权：{role}")
         print(f"已跳过 {role.title()}，当前账号未获授权。")
-    roles &= allowed
-    if not roles:
+    roles = request_roles & allowed
+    if not roles and not reused:
         raise ValueError("未接入任何身份")
     if install or len(roles) > 1:
         root = host / member.encode().hex()
         if root.is_symlink():
             raise ValueError(f"拒绝使用符号链接 {root}")
-    paths, pending, expired = {}, [], {}
+    paths, pending, expired = dict(reused), [], {}
     for role in sorted(roles):
         filename = role + ".token" if install or len(roles) > 1 else "token"
         path = (args.token_out or root / filename).expanduser().absolute()

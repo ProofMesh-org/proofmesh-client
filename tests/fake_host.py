@@ -26,6 +26,7 @@ class FakeHost:
         self.manifest_available = True
         self.mode = "ok"
         self.device_pats = None
+        self.device_roles = None
         self.tools_hash = "hash-1"
         self.tool_results = {}
         self.get_results = {}
@@ -111,13 +112,18 @@ class FakeHost:
                 with owner._lock:
                     owner.requests.append(("POST", path, body))
                 if path == "/auth/github/device/start":
+                    owner.device_roles = set(body.get("roles", [])) if isinstance(body, dict) and "roles" in body else None
                     return self._send(200, {"device_code": "dev", "user_code": "ABCD-1234",
                                             "expires_in": 900, "interval": 1})
                 if path.endswith("/revoke") and owner.device_pats is not None:
                     return self._send(200, {"active": False})
                 if path == "/auth/github/device/poll":
                     if owner.device_pats is not None:
-                        return self._send(200, {"status": "approved", "member_id": "m1", "issued": owner.device_pats})
+                        issued = ({k: v for k, v in owner.device_pats.items() if k in owner.device_roles}
+                                  if owner.device_roles is not None else owner.device_pats)
+                        if not issued:
+                            return self._send(403, {"error": "no requested role granted"})
+                        return self._send(200, {"status": "approved", "member_id": "m1", "issued": issued})
                     return self._send(200, {"status": "approved", "setup_token": SETUP_TOKEN,
                                             "device_token_version": 1})
                 if path == "/auth/github/device/activate":

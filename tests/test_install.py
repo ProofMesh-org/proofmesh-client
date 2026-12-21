@@ -299,3 +299,54 @@ def test_device_pat_reject_mixed_members(home, fake_host):
     with fake_host as host:
         assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 1
     assert not list(home.rglob("*.token"))
+
+
+def test_device_pat_add_role_skips_valid_existing_tokens_without_revoke(home, fake_host, monkeypatch, capsys):
+    fake_host.device_pats = {
+        role: {"member_id": "m1", "role": role, "token_id": "pat_" + role,
+               "token": "pmt_" + secrets.token_urlsafe(32)}
+        for role in ("draft_verifier", "prover")
+    }
+    monkeypatch.setattr(device_login, "install_verifier", lambda url, path: None)
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 0
+        initial_verifier = next(home.rglob("draft_verifier.token")).read_bytes()
+        host.requests.clear()
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "4"]) == 0
+        starts = [data["roles"] for _, path, data in host.requests if path.endswith("/start")]
+        assert starts == [["prover"]]
+        assert not any(path.endswith("/revoke") for _, path, _ in host.requests)
+        assert next(home.rglob("draft_verifier.token")).read_bytes() == initial_verifier
+        assert next(home.rglob("prover.token")).read_text().strip() == fake_host.device_pats["prover"]["token"]
+        host.requests.clear()
+        # Re-running 'all' when planner is not granted reuses valid prover + verifier tokens cleanly.
+        assert cli.main(["login", "--url", host.origin, "--install", "all"]) == 0
+        starts = [data["roles"] for _, path, data in host.requests if path.endswith("/start")]
+        assert starts == [["planner"]]
+        assert not any(path.endswith("/revoke") for _, path, _ in host.requests)
+    assert "已跳过 Planner" in capsys.readouterr().out
+
+
+def test_device_pat_partial_reuse_rejects_account_mismatch(home, fake_host, monkeypatch, capsys):
+    fake_host.device_pats = {
+        "prover": {"member_id": "m1", "role": "prover", "token_id": "pat_p",
+                   "token": "pmt_" + secrets.token_urlsafe(32)},
+    }
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "1"]) == 0
+        fake_host.device_pats["planner"] = {
+            "member_id": "m2", "role": "planner", "token_id": "pat_pl",
+            "token": "pmt_" + secrets.token_urlsafe(32),
+        }
+        # Simulate signing into a different account on the second authorization.
+        orig_poll = device_login.authorize
+        monkeypatch.setattr(
+            device_login,
+            "authorize",
+            lambda url, roles: {"status": "approved", "member_id": "m2",
+                                "issued": {"planner": fake_host.device_pats["planner"]}},
+        )
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 1
+        monkeypatch.setattr(device_login, "authorize", orig_poll)
+    assert "不一致" in capsys.readouterr().err
+    assert not list(home.rglob("planner.token"))
