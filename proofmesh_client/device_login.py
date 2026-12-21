@@ -12,6 +12,7 @@ import sys
 import time
 import uuid
 from http.client import HTTPException
+from importlib.resources import files
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
@@ -22,15 +23,17 @@ from .util import atomic_write
 from .validation import validate_host_url
 
 VERIFIER_DEVICES = {"draft_verifier", "trusted_verifier"}
-VERIFIER_NOTICE = ("Verifier 已于 v4 独立为 ProofMesh-Verifier 服务（使用 PM_VERIFY_URL / PM_VERIFY_WORKER_TOKEN，不再通过本客户端内置 Docker 或 worker.pyz 直连 Host）。\n"
-                   "请参考独立部署文档：https://github.com/ProofMesh-org/ProofMesh-Verifier")
+ASSETS = files("proofmesh_client").joinpath("installers")
+COMPOSE = ASSETS.joinpath("compose.yml").read_text(encoding="utf-8")
+PARTICIPANT = ASSETS.joinpath("participant.sh").read_text(encoding="utf-8")
+VERIFIER_NOTICE = "请使用菜单 4 通过 Docker 接入草稿验证。独立可信服务见 https://github.com/ProofMesh-org/ProofMesh-Verifier"
 MODES = ("prover", "researcher", "planner", "verifier")
 MENU = """你想怎样参与？（可多选）
 
   1  Prover      领取证明节点，用 Lean 编写并提交证明。任何级别模型可参与
   2  Researcher  参与开放课题的探索，研究思路、寻找反例或提出拆解方案。高级模型可额外勾选
   3  Planner     创建课题、拆分证明任务，审阅并整合成员的成果。仅限受邀的数学组成员
-  4  Verifier    独立验证节点（v4 已迁至 ProofMesh-Verifier 独立部署，选择后显示指引）
+  4  Verifier    用 Docker 运行独立草稿验证节点，需 Docker Compose v2
 
 输入编号，空格分隔。输入 all 全选，回车退出。"""
 
@@ -159,14 +162,9 @@ def login(args):
                 return
         except EOFError:
             raise ValueError("输入中断，请重新运行或显式传入身份，例如 sh install.sh prover") from None
-        if "verifier" in modes:
-            if modes == {"verifier"}:
-                raise ValueError(VERIFIER_NOTICE)
-            print(VERIFIER_NOTICE + "\n")
-            modes.discard("verifier")
-    mapping = {"researcher": "prover"}
+    mapping = {"researcher": "prover", "verifier": "draft_verifier"}
     roles = {mapping.get(mode, mode) for mode in modes} if install else set(args.role or ["prover"])
-    if roles & VERIFIER_DEVICES:
+    if "trusted_verifier" in roles:
         raise ValueError(VERIFIER_NOTICE)
     if args.token_out and (install or len(roles) != 1):
         raise ValueError("--token-out requires one explicit login role")
@@ -322,7 +320,8 @@ args：{json.dumps(argv, ensure_ascii=False)}
 
 def finish_install(url, paths, modes):
     failed = False
-    for role, path in paths.items():
+    agents = {role: path for role, path in paths.items() if role not in VERIFIER_DEVICES}
+    for role, path in agents.items():
         try:
             for idx, method in enumerate(("initialize", "tools/list"), 1):
                 message = {"jsonrpc": "2.0", "id": idx, "method": method, "params": {}}
@@ -338,10 +337,49 @@ def finish_install(url, paths, modes):
         except (HTTPException, OSError, ValueError, KeyError, TypeError):
             print(f"{role} 的 MCP 检查失败，请检查网络和设备授权。", file=sys.stderr)
             failed = True
-    print("客户端安装完成。请选择一种方式接入你的 Agent。")
-    for role, path in paths.items():
+    if agents:
+        print("客户端安装完成。请选择一种方式接入你的 Agent。")
+    for role, path in agents.items():
         show_config(url, role, path)
+    if "draft_verifier" in paths:
+        install_verifier(url, paths["draft_verifier"])
     return int(failed)
+
+
+def install_verifier(url, path):
+    if not url.startswith("https://"):
+        raise ValueError("安装 Verifier 需要 HTTPS 站点")
+    token = stdio.read_token_file(path)
+    enrollment = request(url, "/v1/draft/enroll", token, b"{}")
+    worker = enrollment["worker_id"]
+    if not isinstance(worker, str) or not worker.isascii() or not worker.isalnum() or len(worker) > 64:
+        raise ValueError("无效的草稿节点编号")
+    # Keep the administrator's Compose template intact. Only this overlay
+    # uses the draft-only protocol and waits for a successful Lean receipt.
+    compose = path.with_name("participant.yml")
+    overlay = path.with_name("participant.override.yml")
+    # Compose copies the per-device secret at startup. Keep it out of
+    # container metadata, command lines and generated project files.
+    template = "".join(line for line in COMPOSE.splitlines(True)
+                       if not line.lstrip().startswith("PM_VERIFY_WORKER_TOKEN:"))
+    atomic_write(compose, template)
+    command = ["/bin/bash", "-c", PARTICIPANT.replace("$", "$$")]
+    override = {"entrypoint": command, "secrets": ["draft_pat"],
+                "healthcheck": {"interval": "5s", "start_period": "90s"}}
+    atomic_write(overlay, json.dumps({"services": {"verifier": override},
+                                     "secrets": {"draft_pat": {"environment": "PM_DRAFT_PAT"}}}))
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "PM_VERIFY_", "PROOFMESH_"))}
+    env.update(PM_VERIFY_URL=url, PM_VERIFY_WORKER_ID=worker, PM_DRAFT_PAT=token,
+               COMPOSE_DISABLE_ENV_FILE="1", PM_VERIFY_HEARTBEAT_FILE="/tmp/participant-ready")
+    project = "pm-draft-" + uuid.uuid5(uuid.NAMESPACE_URL, str(path.absolute())).hex
+    try:
+        subprocess.run(["docker", "compose", "-p", project, "-f", str(compose), "-f", str(overlay),
+                        "up", "-d", "--wait", "--wait-timeout", "360"], env=env, check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError("Verifier 未就绪，请检查 Docker Compose v2 和网络，凭据已保留，可直接重试。") from exc
+    if request(url, "/v1/draft/enroll", token, b"{}").get("ready") is not True:
+        raise ValueError("草稿服务尚未确认 Lean 自检，请稍后重试。")
+    print("Verifier 已通过 Lean 草稿自检，在后台等待任务。")
 
 
 def add_login(commands):

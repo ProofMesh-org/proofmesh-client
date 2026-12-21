@@ -21,7 +21,7 @@ proofmesh-mcp-stdio = "proofmesh_client.stdio:main"
 proofmesh-client-bundle = "proofmesh_client.bundle:main"
 
 [tool.setuptools.packages.find]
-include = ["proofmesh_client*"]
+include = ["proofmesh_client*", "proofmesh_build"]
 
 [tool.setuptools.package-data]
 proofmesh_client = ["installers/*.sh", "installers/*.ps1", "installers/*.yml"]

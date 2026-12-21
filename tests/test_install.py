@@ -2,6 +2,7 @@ import io
 import itertools
 import json
 import os
+import secrets
 import shlex
 import subprocess
 import sys
@@ -34,19 +35,25 @@ def test_selections():
         device_login.select_modes(["5"])
 
 
-def test_all_filters_planner_and_prints_verifier_notice(home, fake_host, capsys):
-    fake_host.roles = ["prover", "draft_verifier"]
+@pytest.mark.parametrize("selection", ["all", "1 4", "4"])
+def test_verifier_uses_one_grant_and_only_prover_calls_mcp(home, fake_host, monkeypatch, capsys, selection):
+    roles = ["draft_verifier"] if selection == "4" else ["draft_verifier", "prover"]
+    fake_host.device_pats = {role: {"role": role, "member_id": "m1", "token": "pmt_" + secrets.token_urlsafe(32)}
+                             for role in roles}
+    launched = []
+    monkeypatch.setattr(sys, "stdin", io.StringIO(selection + "\n"))
+    monkeypatch.setattr(device_login, "install_verifier", lambda url, path: launched.append(path.name))
     with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install", "all"]) == 0
+        assert cli.main(["login", "--url", host.origin, "--install"]) == 0
     output = capsys.readouterr().out
-    assert "ProofMesh-Verifier" in output
-    assert "已跳过 Planner" in output and "共用" in output and "当前未开放" in output
-    assert "proofmesh-planner" not in output
-    assert output.count("复制开始") == 1
-    activations = [data for _, path, data in host.requests if path.endswith("/activate")]
-    assert len(activations) == 1
-    assert {x["role"] for x in activations[0]["devices"]} == {"prover"}
-    assert SETUP_TOKEN not in output and "pm_device_" not in output
+    starts = [data["roles"] for _, path, data in host.requests if path.endswith("/start")]
+    assert starts == [sorted(roles + (["planner"] if selection == "all" else []))]
+    assert len(fake_host.mcp_calls) == (0 if selection == "4" else 2)
+    assert launched == ["draft_verifier.token"]
+    assert {p.stem for p in home.rglob("*.token")} == set(roles)
+    assert "pmt_" not in output and "pm_device_" not in output
+    if selection == "all":
+        assert "已跳过 Planner" in output and "共用" in output
 
 
 def test_no_planner_grant_no_activation(home, fake_host):
@@ -57,7 +64,7 @@ def test_no_planner_grant_no_activation(home, fake_host):
     assert not list(home.rglob("*.token"))
 
 
-@pytest.mark.parametrize("extra", [["--install", "4"], ["--install", "verifier", "--direct"], ["--role", "draft_verifier"]])
+@pytest.mark.parametrize("extra", [["--install", "verifier", "--direct"], ["--role", "trusted_verifier"]])
 def test_verifier_shows_independent_service_migration_guide(home, fake_host, capsys, extra):
     with fake_host as host:
         assert cli.main(["login", "--url", host.origin, *extra]) == 1
@@ -154,22 +161,31 @@ def test_auth_poll_backoff(monkeypatch):
     assert slept == [2, 2, 7]
 
 
-def test_interactive_verifier_with_prover_prints_notice_and_installs_prover(home, fake_host, monkeypatch, capsys):
-    fake_host.roles = ["prover"]
-    monkeypatch.setattr(sys, "stdin", io.StringIO("1 4\n"))
-    with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install"]) == 0
-    output = capsys.readouterr().out
-    assert "ProofMesh-Verifier" in output and "复制开始" in output
-    assert {p.name for p in home.rglob("*.token")} == {"prover.token"}
-
-
-def test_interactive_verifier_only_stops_before_auth(home, fake_host, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "stdin", io.StringIO("4\n"))
-    with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install"]) == 1
-    assert "ProofMesh-Verifier" in capsys.readouterr().err
-    assert not host.requests and not list(home.rglob("*.token"))
+@pytest.mark.parametrize("ready", [True, False])
+def test_compose_must_receive_verified_probe(home, monkeypatch, ready):
+    path = home / "draft_verifier.token"
+    token = "pmt_" + secrets.token_urlsafe(32)
+    device_login.atomic_write(path, token)
+    calls = []
+    def enroll(url, route, bearer, data):
+        assert route == "/v1/draft/enroll" and bearer == token
+        calls.append(route)
+        return {"worker_id": "draft1", "ready": ready}
+    def compose(argv, *, env, check):
+        assert check and argv[:2] == ["docker", "compose"] and "--wait" in argv
+        assert token not in str(argv)
+        assert env["PM_DRAFT_PAT"] == token and env["PM_VERIFY_WORKER_ID"] == "draft1"
+        assert "PROOFMESH_TOKEN" not in env
+        assert all(token not in p.read_text() for p in home.glob("*.yml"))
+    monkeypatch.setenv("PROOFMESH_TOKEN", secrets.token_urlsafe(32))
+    monkeypatch.setattr(device_login, "request", enroll)
+    monkeypatch.setattr(subprocess, "run", compose)
+    if ready:
+        device_login.install_verifier("https://example.org", path)
+    else:
+        with pytest.raises(ValueError, match="自检"):
+            device_login.install_verifier("https://example.org", path)
+    assert len(calls) == 2
 
 
 def test_interactive_prover_skips_verifier_notice(home, fake_host, monkeypatch, capsys):
