@@ -245,3 +245,57 @@ def test_budget_allows_final_exploration_handoff_with_attribution(fake_host):
         finally:
             proc.stdin.close()
             proc.wait(timeout=10)
+
+
+def test_v4_orthogonal_tools_budget_and_lease_tracking(fake_host):
+    fake_host.tool_results["decompose_node"] = {"ok": True}
+    with fake_host as host:
+        proc = _proxy(host.origin, "--max-calls", "2", "--auto-release")
+
+        def call(name, arguments):
+            return _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                "params": {"name": name, "arguments": arguments}})
+
+        try:
+            assert "result" in call("claim_node", {"agent_id": "a1"})
+            assert "result" in call("decompose_node", {"mode": "refinement", "agent_id": "a1", "node_id": "n1", "lease_epoch": 3})
+            # Budget is now exhausted (2/2): budgeted v4 orthogonal mutations are blocked, read-only actions pass.
+            assert call("manage_lease", {"action": "renew", "node_id": "n1"})["error"]["code"] == -32010
+            assert call("decompose_node", {"mode": "skeleton", "node_id": "n1"})["error"]["code"] == -32010
+            assert call("submit_proof", {"mode": "draft", "node_id": "n1", "proof_body": "by decide"})["error"]["code"] == -32010
+            assert call("manage_task", {"action": "create"})["error"]["code"] == -32010
+            assert call("replan_node", {"action": "execute"})["error"]["code"] == -32010
+            assert "result" in call("manage_lease", {"action": "status", "node_id": "n1"})
+            assert "result" in call("replan_node", {"action": "list"})
+            assert "result" in call("list_work", {"view": "open_nodes"})
+        finally:
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
+        # decompose_node(refinement) released the claim, so --auto-release must not send save_checkpoint.
+        assert not any((m.get("params") or {}).get("name") == "save_checkpoint" for m in host.mcp_calls)
+
+
+def test_v4_submit_proof_draft_and_retired_draft_unblocks_final_submit():
+    tracker = LeaseTracker()
+    claim_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
+        {"node_id": "n1", "lease_epoch": 5, "dispatched": True})}]}}
+    tracker.observe("claim_node", {"agent_id": "a1"}, claim_reply)
+    submit = {"agent_id": "a1", "node_id": "n1", "lease_epoch": 5,
+              "submission_id": "sub-1", "proof_body": "by decide", "mode": "final"}
+    assert not tracker.allow_submit(submit)
+
+    # Canonical submit_proof(mode="draft") returning retired unlocks final submit for the active claim.
+    retired_reply = {"result": {"isError": True, "content": [
+        {"type": "text", "text": "verify_draft has been retired on this Host"}]}}
+    tracker.observe("submit_proof", {"mode": "draft", "agent_id": "a1", "node_id": "n1", "proof_body": "by decide"}, retired_reply)
+    assert tracker.draft_retired is True
+    assert tracker.allow_submit(submit)
+    assert not tracker.allow_submit({**submit, "proof_body": "   "})
+    assert not tracker.allow_submit({**submit, "lease_epoch": 99})
+
+    # Canonical decompose_node(mode="skeleton") tracks kept_claim like submit_skeleton.
+    skel_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
+        {"ok": True, "kept_claim": {"node_id": "n1_child", "lease_epoch": 6}})}]}}
+    tracker.observe("decompose_node", {"mode": "skeleton", "agent_id": "a1", "node_id": "n1", "lease_epoch": 5}, skel_reply)
+    assert ("a1", "n1") not in tracker.claims
+    assert tracker.claims[("a1", "n1_child")]["lease_epoch"] == 6

@@ -34,20 +34,18 @@ def test_selections():
         device_login.select_modes(["5"])
 
 
-def test_all_filtered_and_delegated_once(home, fake_host, monkeypatch, capsys):
-    launched = []
-    monkeypatch.setattr(device_login, "deploy", lambda *args: launched.append(args))
+def test_all_filters_planner_and_prints_verifier_notice(home, fake_host, capsys):
     fake_host.roles = ["prover", "draft_verifier"]
     with fake_host as host:
         assert cli.main(["login", "--url", host.origin, "--install", "all"]) == 0
     output = capsys.readouterr().out
+    assert "ProofMesh-Verifier" in output
     assert "已跳过 Planner" in output and "共用" in output and "当前未开放" in output
     assert "proofmesh-planner" not in output
     assert output.count("复制开始") == 1
     activations = [data for _, path, data in host.requests if path.endswith("/activate")]
     assert len(activations) == 1
-    assert {x["role"] for x in activations[0]["devices"]} == {"prover", "draft_verifier"}
-    assert len(launched) == 1 and launched[0][1].is_file()
+    assert {x["role"] for x in activations[0]["devices"]} == {"prover"}
     assert SETUP_TOKEN not in output and "pm_device_" not in output
 
 
@@ -59,13 +57,12 @@ def test_no_planner_grant_no_activation(home, fake_host):
     assert not list(home.rglob("*.token"))
 
 
-def test_verifier_only_no_prompt(home, fake_host, monkeypatch, capsys):
-    fake_host.roles = ["verifier"]
-    monkeypatch.setattr(device_login, "deploy", lambda *args: None)
+@pytest.mark.parametrize("extra", [["--install", "4"], ["--install", "verifier", "--direct"], ["--role", "draft_verifier"]])
+def test_verifier_shows_independent_service_migration_guide(home, fake_host, capsys, extra):
     with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 0
-    assert "MCP" not in capsys.readouterr().out
-    assert host.mcp_calls == []
+        assert cli.main(["login", "--url", host.origin, *extra]) == 1
+    assert "ProofMesh-Verifier" in capsys.readouterr().err
+    assert not host.requests and not list(home.rglob("*.token"))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX installer")
@@ -97,31 +94,15 @@ def test_real_installer_and_generated_command(home, fake_host, tmp_path, pat):
         assert Path(args[1]).read_bytes() == old
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX installer")
-def test_verifier_manifest_survives_running_zipapp_rename(home, fake_host, tmp_path, monkeypatch):
-    fake_host.roles = ["verifier"]
-    fake_host.bundle = tmp_path / "dist"
-    bundle.build(fake_host.bundle)
-    docker = tmp_path / "docker"
-    docker.write_text('#!/bin/sh\ntest "$1" = compose && test -s "$5"\n')
-    docker.chmod(0o700)
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    with fake_host as host:
-        script = (host.bundle / "install.sh").read_text().replace("__ORIGIN__", host.origin)
-        subprocess.run(["sh", "-s", "--", "4"], input=script, text=True, timeout=20, check=True)
-    assert next(home.rglob("compose.yml")).read_text() == device_login.COMPOSE
-    assert (home / ".local/share/ProofMesh/v3/client.pyz").is_file()
-
-
 def test_login_never_clobbers_existing_token(home, fake_host):
-    token = home / "verifier.token"
-    fake_host.roles = ["draft_verifier"]
+    token = home / "prover.token"
+    fake_host.roles = ["prover"]
     with fake_host as host:
-        argv = ["login", "--role", "draft_verifier", "--name", "gpu-1", "--url", host.origin,
+        argv = ["login", "--role", "prover", "--name", "laptop-1", "--url", host.origin,
                 "--token-out", str(token)]
         assert cli.main(argv) == 0
         assert cli.main(argv) == 1
-    assert token.read_text().strip() == device_login.enrollment_token(SETUP_TOKEN, "draft_verifier", "gpu-1")
+    assert token.read_text().strip() == device_login.enrollment_token(SETUP_TOKEN, "prover", "laptop-1")
     assert sum(path.endswith("/activate") for _, path, _ in host.requests) == 1
 
 
@@ -173,77 +154,29 @@ def test_auth_poll_backoff(monkeypatch):
     assert slept == [2, 2, 7]
 
 
-def test_verifier_launch_and_failure_preserve_mcp(home, fake_host, monkeypatch, capsys):
-    fake_host.roles = ["prover", "verifier"]
-    monkeypatch.setenv("COMPOSE_FILE", "unexpected.yml")
-    monkeypatch.setattr(device_login.shutil, "which", lambda name: "docker")
-    calls = []
-
-    def run(argv, **kwargs):
-        calls.append(argv)
-        assert argv[:2] == ["docker", "compose"]
-        assert "--wait" in argv
-        manifest = Path(argv[argv.index("-f") + 1]).read_text()
-        assert "participant-v3.0.0" in manifest and "--no-only-own" in manifest
-        assert "COMPOSE_FILE" not in kwargs["env"]
-        assert kwargs["env"]["COMPOSE_DISABLE_ENV_FILE"] == "1"
-        assert "pm_device_" not in str(argv)
-        assert kwargs["env"]["PROOFMESH_TOKEN"].startswith("pm_device_")
-        raise subprocess.CalledProcessError(1, argv)
-
-    monkeypatch.setattr(device_login.subprocess, "run", run)
-    with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install", "1", "4"]) == 1
-    assert not any(path.startswith("/verifier/") for _, path, _ in host.requests)
-    assert len(calls) == 1 and next(home.rglob("prover.token")).is_file()
-    output = capsys.readouterr()
-    assert "复制开始" in output.out
-    assert "pm_device_" not in output.err and "凭据已保留" in output.err
-
-
-def test_direct_verifier_only_uses_explicit_worker(home, fake_host, monkeypatch):
-    fake_host.roles = ["verifier"]
-    worker = home / "worker.pyz"
-    worker.touch()
-    monkeypatch.setenv("PROOFMESH_WORKER_PYZ", str(worker))
-    launched = []
-    monkeypatch.setattr(device_login.subprocess, "run", lambda argv, **kwargs: launched.append(argv))
-    with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install", "4", "--direct"]) == 0
-    command, = launched
-    assert str(worker) in command and "--only-own" in command and "--token-file" in command
-    assert "--sandbox-external" not in command
-    assert not any(path.startswith("/verifier/") for _, path, _ in host.requests)
-
-
-@pytest.mark.parametrize(("answers", "direct"), [("4\n\n", False), ("all\n1\n", False), ("1 4\n2\n", True)])
-def test_interactive_verifier_choice(home, fake_host, monkeypatch, capsys, answers, direct):
-    fake_host.roles = ["prover", "planner", "draft_verifier"]
-    launches = []
-    monkeypatch.setattr(sys, "stdin", io.StringIO(answers))
-    monkeypatch.setattr(device_login, "deploy", lambda url, path, mode: launches.append(mode))
+def test_interactive_verifier_with_prover_prints_notice_and_installs_prover(home, fake_host, monkeypatch, capsys):
+    fake_host.roles = ["prover"]
+    monkeypatch.setattr(sys, "stdin", io.StringIO("1 4\n"))
     with fake_host as host:
         assert cli.main(["login", "--url", host.origin, "--install"]) == 0
-    assert launches == [direct]
     output = capsys.readouterr().out
-    assert output.count("Verifier 接入方式") == 1
-    assert "共享草稿" in output and "仅接本人草稿" in output and "管理员手动授权" in output
-    assert "Docker 一键接入" in output and "复用本机已有环境" in output
+    assert "ProofMesh-Verifier" in output and "复制开始" in output
+    assert {p.name for p in home.rglob("*.token")} == {"prover.token"}
 
 
-@pytest.mark.parametrize("answers", ["4\n3\n", "4\n"])
-def test_bad_or_interrupted_choice_stops_before_auth(home, fake_host, monkeypatch, answers):
-    monkeypatch.setattr(sys, "stdin", io.StringIO(answers))
+def test_interactive_verifier_only_stops_before_auth(home, fake_host, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("4\n"))
     with fake_host as host:
         assert cli.main(["login", "--url", host.origin, "--install"]) == 1
+    assert "ProofMesh-Verifier" in capsys.readouterr().err
     assert not host.requests and not list(home.rglob("*.token"))
 
 
-def test_interactive_prover_skips_verifier_choice(home, fake_host, monkeypatch, capsys):
+def test_interactive_prover_skips_verifier_notice(home, fake_host, monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.StringIO("1\n"))
     with fake_host as host:
         assert cli.main(["login", "--url", host.origin, "--install"]) == 0
-    assert "Verifier 接入方式" not in capsys.readouterr().out
+    assert "PM_VERIFY_URL" not in capsys.readouterr().out
 
 
 def test_interactive_cancel_does_not_replace_install(home, fake_host):
@@ -319,42 +252,13 @@ def test_reinstall_never_guesses_between_accounts(home, fake_host):
         assert host.requests[0][1].endswith("/start")
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Direct Worker requires Linux")
-def test_docker_hint_runs_the_published_client_with_checked_device(home, fake_host, tmp_path, monkeypatch, capsys):
-    bundle.build(tmp_path)
-    archive = tmp_path / "client.pyz"
-    monkeypatch.setattr(sys, "argv", [str(archive)])
-    monkeypatch.setattr(device_login.shutil, "which", lambda _: None)
-    fake_host.roles = ["draft_verifier"]
-    with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install", "verifier"]) == 1
-        retry = shlex.split(capsys.readouterr().err.splitlines()[-1])
-        assert retry[:4] == [sys.executable, "-I", str(archive), "login"]
-        host.get_results["/api/health"] = (200, {"ok": True, "member_id": "m1", "role": "draft_verifier"})
-        host.requests.clear()
-        monkeypatch.delenv("PROOFMESH_WORKER_PYZ", raising=False)
-        result = subprocess.run(retry, capture_output=True, text=True, timeout=10)
-        assert "PROOFMESH_WORKER_PYZ" in result.stderr
-        assert [path for _, path, _ in host.requests] == ["/api/health"]
-
-
-def test_installed_console_and_long_compose_project(home, monkeypatch, capsys):
-    from unittest.mock import Mock
-
-    path = home / ("ab" * 64) / ("cd" * 32) / "draft_verifier.token"
+def test_installed_console_command_format(home, monkeypatch, capsys):
+    path = home / ("ab" * 64) / ("cd" * 32) / "prover.token"
     path.parent.mkdir(parents=True)
     monkeypatch.setattr(sys, "argv", ["proofmesh-client.exe"])
-    device_login.show_config("https://example.org", "prover", path.with_name("prover.token"))
+    device_login.show_config("https://example.org", "prover", path)
     output = capsys.readouterr().out
     assert "command：proofmesh-client" in output and 'args：["mcp",' in output
-    monkeypatch.setattr(device_login.shutil, "which", lambda name: "docker")
-    monkeypatch.setattr(device_login.stdio, "read_token_file", lambda _: "")
-    launch = Mock()
-    monkeypatch.setattr(device_login.subprocess, "run", launch)
-    device_login.deploy("https://example.org", path, False)
-    device_login.deploy("https://example.org", path, False)
-    projects = [call.args[0][3] for call in launch.call_args_list]
-    assert projects[0] == projects[1] and len(projects[0]) <= 63
 
 def test_device_pat_one_grant_multiple_roles(home, fake_host, capsys):
     import secrets
