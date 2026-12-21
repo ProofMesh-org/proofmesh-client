@@ -205,9 +205,12 @@ def test_compose_must_receive_verified_probe(home, monkeypatch, capsys, ready):
     assert "PM_VERIFY_LEAN_MEMORY_MB:-8192" in (home / "participant.yml").read_text()
     overlay = json.loads((home / "participant.override.yml").read_text())
     assert overlay["services"]["verifier"]["healthcheck"]["start_period"] == "180s"
+    assert overlay["services"]["verifier"]["ulimits"]["core"] == {"soft": 0, "hard": 0}
     script = overlay["services"]["verifier"]["entrypoint"][2]
     assert "/usr/local/bin/pm-worker-entrypoint --service-once" in script
+    assert "X-PM-Draft-Capabilities: client-memory-mb" in script
     assert '"memory_mb":8192,' in script
+    assert 'grep -qE' in script
 
 
 def test_interactive_prover_skips_verifier_notice(home, fake_host, monkeypatch, capsys):

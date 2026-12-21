@@ -386,7 +386,7 @@ def install_verifier(url, path):
     compose, overlay = path.with_name("participant.yml"), path.with_name("participant.override.yml")
     atomic_write(compose, "".join(l for l in COMPOSE.splitlines(True) if not l.lstrip().startswith("PM_VERIFY_WORKER_TOKEN:")))
     override = {"entrypoint": ["/bin/bash", "-c", PARTICIPANT.replace("$", "$$")], "secrets": ["draft_pat"],
-                "healthcheck": {"interval": "5s", "start_period": "180s"}}
+                "ulimits": {"core": {"soft": 0, "hard": 0}}, "healthcheck": {"interval": "5s", "start_period": "180s"}}
     atomic_write(overlay, json.dumps({"services": {"verifier": override}, "secrets": {"draft_pat": {"environment": "PM_DRAFT_PAT"}}}))
     env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "PM_VERIFY_", "PROOFMESH_"))}
     env.update(PM_VERIFY_URL=url, PM_VERIFY_WORKER_ID=worker, PM_DRAFT_PAT=token, COMPOSE_DISABLE_ENV_FILE="1", PM_VERIFY_HEARTBEAT_FILE="/tmp/participant-ready")
