@@ -35,3 +35,25 @@ def test_api_and_doctor(fake_host, capsys, monkeypatch):
             assert cli.main(["api", path, *opts]) == 1
         assert cli.main(["api", "/api/echo", *opts, "--data", "{"]) == 1
         assert len(host.requests) == count
+
+
+def test_doctor_checks_draft_enroll_for_draft_verifier(fake_host, capsys, monkeypatch):
+    import secrets
+    tok = "pmt_" + secrets.token_urlsafe(32)
+    fake_host.device_pats = {"draft_verifier": {"member_id": "m1", "role": "draft_verifier", "token": tok}}
+    monkeypatch.setenv("TEST_VERIFIER_TOKEN", tok)
+    with fake_host as host:
+        opts = ["--url", host.origin, "--token-env", "TEST_VERIFIER_TOKEN"]
+        assert cli.main(["doctor", *opts]) == 0
+        out = capsys.readouterr().out
+        assert "/v1/draft/enroll OK (ready=True)" in out
+        host.draft_enroll = (405, {"error": "method not allowed"})
+        assert cli.main(["doctor", *opts]) == 1
+        assert "HTTP 405" in capsys.readouterr().err
+
+
+def test_cli_keyboard_interrupt_exits_130(monkeypatch, capsys):
+    from proofmesh_client import device_login
+    monkeypatch.setattr(device_login, "login", lambda args: (_ for _ in ()).throw(KeyboardInterrupt()))
+    assert cli.main(["login", "--url", "https://example.org", "--install", "1"]) == 130
+    assert "已取消" in capsys.readouterr().err

@@ -24,6 +24,9 @@ def doctor(url, token):
         if runtime.get("service") != "ProofMesh":
             raise ValueError("/api/runtime failed")
         print("/api/runtime OK")
+        if health.get("role") == "draft_verifier":
+            enroll = device_login._draft_enroll(url, token)
+            print(f"/v1/draft/enroll OK (ready={enroll.get('ready')})")
 
 
 def main(argv=None):
@@ -61,6 +64,9 @@ def main(argv=None):
             data = None if args.data is None else json.dumps(json.loads(args.data), allow_nan=False).encode()
             print(json.dumps(device_login.request(args.url, path, token, data), ensure_ascii=False))
         return 0
+    except KeyboardInterrupt:
+        print("已取消", file=sys.stderr)
+        return 130
     except HTTPError as exc:
         delay = (exc.headers or {}).get("Retry-After", "").strip()
         with exc:

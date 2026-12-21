@@ -1,16 +1,7 @@
 """Device flow, shared by scripted setup and explicit login."""
 
-import argparse
-import base64
-import getpass
-import hmac
-import json
-import os
-import shlex
-import subprocess
-import sys
-import time
-import uuid
+import argparse, base64, getpass, hmac, json, os, re
+import shlex, shutil, subprocess, sys, time, uuid
 from http.client import HTTPException
 from pathlib import Path
 from pkgutil import get_data
@@ -71,17 +62,15 @@ def _pollable_path(ep):
 
 
 def request(url, path, token=None, data=None):
-    headers = {"Authorization": "Bearer " + token} if token else {}
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    polling = data is None and _pollable_path(urlsplit(path).path)
-    with stdio.open_query(Request(url + path, data, headers), 30, retryable=polling) as reply:
+    headers = {**({"Authorization": "Bearer " + token} if token else {}), **({"Content-Type": "application/json"} if data is not None else {})}
+    with stdio.open_query(Request(url + path, data, headers), 30, retryable=data is None and _pollable_path(urlsplit(path).path)) as reply:
         return json.load(reply)
 
 
 def authorize(url, roles):
     flow = request(url, "/auth/github/device/start", data=json.dumps({"roles": sorted(roles)}).encode())
-    print("请打开 https://github.com/login/device ，输入一次性授权码", flow["user_code"], flush=True)
+    uri = flow.get("verification_uri") or "https://github.com/login/device"
+    print(f"请打开 {uri} ，输入一次性授权码 {flow['user_code']}（约 {max(1, int(flow['expires_in']) // 60)} 分钟内有效，等待浏览器确认...）", flush=True)
     interval = max(1, int(flow["interval"]))
     until = time.monotonic() + int(flow["expires_in"])
     data = json.dumps({"device_code": flow["device_code"]}).encode()
@@ -151,8 +140,7 @@ def login(args):
     url = args.url.rstrip("/")
     install = args.install is not None
     modes = set()
-    if args.direct:
-        raise ValueError(VERIFIER_NOTICE)
+    if args.direct: raise ValueError(VERIFIER_NOTICE)
     if install:
         if ".dev" in __version__:
             print(f"[DEV 测试版 {__version__}] 仅用于预发站，使用独立安装目录。")
@@ -165,15 +153,15 @@ def login(args):
             raise ValueError("输入中断，请重新运行或显式传入身份，例如 sh install.sh prover") from None
     mapping = {"researcher": "prover", "verifier": "draft_verifier"}
     roles = {mapping.get(mode, mode) for mode in modes} if install else set(args.role or ["prover"])
-    if "trusted_verifier" in roles:
-        raise ValueError(VERIFIER_NOTICE)
-    if args.token_out and (install or len(roles) != 1):
-        raise ValueError("--token-out requires one explicit login role")
-    if args.token_out and args.token_out.expanduser().exists():
-        raise ValueError("凭据文件已存在，请指定新的 --token-out 路径")
+    if "trusted_verifier" in roles: raise ValueError(VERIFIER_NOTICE)
+    if args.token_out and (install or len(roles) != 1): raise ValueError("--token-out requires one explicit login role")
+    if args.token_out and args.token_out.expanduser().exists(): raise ValueError("凭据文件已存在，请指定新的 --token-out 路径")
     if install:
         print("已选  " + "、".join(mode.title() for mode in MODES if mode in modes))
-        print(f"\n[1/3] 检查环境\n  Python {sys.version.split()[0]} 可用\n[2/3] 检查设备授权")
+        print(f"\n[1/3] 检查环境\n  Python {sys.version.split()[0]} 可用")
+        if "verifier" in modes:
+            preflight_verifier(url)
+        print("[2/3] 检查设备授权")
     paths = device_paths(args, url, install, roles)
     if not install:
         for path in paths.values():
@@ -182,10 +170,8 @@ def login(args):
     print("[3/3] 安装与检查")
     if args.publish:
         source = Path(sys.argv[0]).absolute()
-        target = source.with_name("client.pyz")
-        if not source.name.startswith(".client-"):
-            raise ValueError("无法识别安装脚本下载的临时文件")
-        os.replace(source, target)
+        if not source.name.startswith(".client-"): raise ValueError("无法识别安装脚本下载的临时文件")
+        os.replace(source, target := source.with_name("client.pyz"))
         sys.argv[0] = str(target)
     return finish_install(url, paths, modes)
 
@@ -362,40 +348,70 @@ def finish_install(url, paths, modes):
     return int(failed)
 
 
+def _draft_enroll(url, token=None):
+    try:
+        return request(url, "/v1/draft/enroll", token, b"{}")
+    except HTTPError as exc:
+        exc.close()
+        if token is None and exc.code == 401: return None
+        if exc.code in (404, 405, 502, 503): raise ValueError(f"当前站点尚未启用独立草稿验证服务（HTTP {exc.code}）") from None
+        raise
+
+
+def preflight_verifier(url):
+    if not url.startswith("https://"): raise ValueError("安装 Verifier 需要 HTTPS 站点")
+    if not shutil.which("docker"): raise ValueError("未找到 docker，请先安装 Docker 和 Docker Compose v2（>= 2.17）")
+    try:
+        ver = subprocess.run(["docker", "compose", "version", "--short"], capture_output=True, text=True, timeout=10)
+        m = re.search(r"(\d+)\.(\d+)(?:\.\d+)?", ver.stdout or ver.stderr) if ver.returncode == 0 else None
+        if not m or (int(m.group(1)), int(m.group(2))) < (2, 17):
+            raise ValueError("需要 Docker Compose v2（>= 2.17），请安装或升级 docker-compose-plugin")
+        info = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("Docker 环境检查失败，请确认 Docker 已启动并可访问") from exc
+    if info.returncode != 0:
+        raise ValueError("当前用户无权访问 Docker，请执行 sudo usermod -aG docker $USER 后重新登录"
+                         if "permission denied" in (info.stderr + info.stdout).lower() else "Docker 守护进程未启动，请先启动 Docker Desktop 或 dockerd")
+    _draft_enroll(url)
+    print(f"  Docker Compose v{m.group(0)} 可用")
+
+
 def install_verifier(url, path):
-    if not url.startswith("https://"):
-        raise ValueError("安装 Verifier 需要 HTTPS 站点")
+    if not url.startswith("https://"): raise ValueError("安装 Verifier 需要 HTTPS 站点")
     token = stdio.read_token_file(path)
-    enrollment = request(url, "/v1/draft/enroll", token, b"{}")
-    worker = enrollment["worker_id"]
+    worker = _draft_enroll(url, token)["worker_id"]
     if not isinstance(worker, str) or not worker.isascii() or not worker.isalnum() or len(worker) > 64:
         raise ValueError("无效的草稿节点编号")
-    # Keep the administrator's Compose template intact. Only this overlay
-    # uses the draft-only protocol and waits for a successful Lean receipt.
-    compose = path.with_name("participant.yml")
-    overlay = path.with_name("participant.override.yml")
-    # Compose copies the per-device secret at startup. Keep it out of
-    # container metadata, command lines and generated project files.
-    template = "".join(line for line in COMPOSE.splitlines(True)
-                       if not line.lstrip().startswith("PM_VERIFY_WORKER_TOKEN:"))
-    atomic_write(compose, template)
-    command = ["/bin/bash", "-c", PARTICIPANT.replace("$", "$$")]
-    override = {"entrypoint": command, "secrets": ["draft_pat"],
-                "healthcheck": {"interval": "5s", "start_period": "90s"}}
-    atomic_write(overlay, json.dumps({"services": {"verifier": override},
-                                     "secrets": {"draft_pat": {"environment": "PM_DRAFT_PAT"}}}))
+    # Keep the administrator's Compose template intact; only this overlay adds draft secrets.
+    compose, overlay = path.with_name("participant.yml"), path.with_name("participant.override.yml")
+    atomic_write(compose, "".join(l for l in COMPOSE.splitlines(True) if not l.lstrip().startswith("PM_VERIFY_WORKER_TOKEN:")))
+    override = {"entrypoint": ["/bin/bash", "-c", PARTICIPANT.replace("$", "$$")], "secrets": ["draft_pat"],
+                "healthcheck": {"interval": "5s", "start_period": "180s"}}
+    atomic_write(overlay, json.dumps({"services": {"verifier": override}, "secrets": {"draft_pat": {"environment": "PM_DRAFT_PAT"}}}))
     env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "PM_VERIFY_", "PROOFMESH_"))}
-    env.update(PM_VERIFY_URL=url, PM_VERIFY_WORKER_ID=worker, PM_DRAFT_PAT=token,
-               COMPOSE_DISABLE_ENV_FILE="1", PM_VERIFY_HEARTBEAT_FILE="/tmp/participant-ready")
+    env.update(PM_VERIFY_URL=url, PM_VERIFY_WORKER_ID=worker, PM_DRAFT_PAT=token, COMPOSE_DISABLE_ENV_FILE="1", PM_VERIFY_HEARTBEAT_FILE="/tmp/participant-ready")
     project = "pm-draft-" + uuid.uuid5(uuid.NAMESPACE_URL, str(path.absolute())).hex
+    dc = ["docker", "compose", "-p", project, "-f", str(compose), "-f", str(overlay)]
+    image = next((l.split()[1] for l in COMPOSE.splitlines() if l.strip().startswith("image:")), "")
+    try: cached = bool(image) and subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except OSError: cached = False
+    if not cached:
+        print("正在拉取 Verifier 镜像（首次含 Lean + Mathlib 约数 GB）...", flush=True)
+        try: subprocess.run(dc + ["pull"], env=env, check=True)
+        except (OSError, subprocess.CalledProcessError) as exc: raise ValueError("拉取 Verifier 镜像失败，请检查网络或镜像源，凭据已保留，可直接重试。") from exc
+    print("正在启动容器并执行 Lean 自检...", flush=True)
     try:
-        subprocess.run(["docker", "compose", "-p", project, "-f", str(compose), "-f", str(overlay),
-                        "up", "-d", "--wait", "--wait-timeout", "360"], env=env, check=True)
+        subprocess.run(dc + ["up", "-d", "--force-recreate", "--wait", "--wait-timeout", "360"], env=env, check=True)
     except (OSError, subprocess.CalledProcessError) as exc:
-        raise ValueError("Verifier 未就绪，请检查 Docker Compose v2 和网络，凭据已保留，可直接重试。") from exc
-    if request(url, "/v1/draft/enroll", token, b"{}").get("ready") is not True:
+        try:
+            logs = subprocess.run(dc + ["logs", "--no-color", "--tail", "15"], env=env, capture_output=True, text=True, timeout=10)
+            out = ((logs.stdout or "") + (logs.stderr or "")).replace(token, "[REDACTED]").strip()
+            if out: print(out, file=sys.stderr)
+        except (OSError, subprocess.SubprocessError): pass
+        raise ValueError("Verifier 未就绪，请检查 Docker 日志和网络，凭据已保留，可直接重试。") from exc
+    if _draft_enroll(url, token).get("ready") is not True:
         raise ValueError("草稿服务尚未确认 Lean 自检，请稍后重试。")
-    print("Verifier 已通过 Lean 草稿自检，在后台等待任务。")
+    print(f"Verifier 已通过 Lean 草稿自检，在后台等待任务。\n  状态: docker compose -p {project} ps\n  日志: docker compose -p {project} logs -f\n  停止: docker compose -p {project} down")
 
 
 def add_login(commands):
