@@ -69,7 +69,12 @@ def test_verifier_only_no_prompt(home, fake_host, monkeypatch, capsys):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX installer")
-def test_real_installer_and_generated_command(home, fake_host, tmp_path):
+@pytest.mark.parametrize("pat", [True, False])
+def test_real_installer_and_generated_command(home, fake_host, tmp_path, pat):
+    if pat:
+        import secrets
+        fake_host.device_pats = {"prover": {"role": "prover", "member_id": "m1",
+                                             "token": "pmt_" + secrets.token_urlsafe(32)}}
     fake_host.bundle = tmp_path / "dist"
     bundle.build(fake_host.bundle)
     with fake_host as host:
@@ -164,7 +169,7 @@ def test_auth_poll_backoff(monkeypatch):
                     {"status": "authorization_pending"}, {"status": "slow_down"},
                     {"status": "approved", "device_token_version": 1, "setup_token": SETUP_TOKEN}])
     monkeypatch.setattr(device_login, "request", lambda *a, **kw: next(replies))
-    assert device_login.authorize("https://example.org") == SETUP_TOKEN
+    assert device_login.authorize("https://example.org", {"prover"})["setup_token"] == SETUP_TOKEN
     assert slept == [2, 2, 7]
 
 
@@ -350,3 +355,27 @@ def test_installed_console_and_long_compose_project(home, monkeypatch, capsys):
     device_login.deploy("https://example.org", path, False)
     projects = [call.args[0][3] for call in launch.call_args_list]
     assert projects[0] == projects[1] and len(projects[0]) <= 63
+
+def test_device_pat_one_grant_multiple_roles(home, fake_host, capsys):
+    import secrets
+    fake_host.device_pats = {role: {"member_id": "m1", "role": role, "token_id": "pat_" + role,
+                                    "token": "pmt_" + secrets.token_urlsafe(32)}
+                             for role in ("planner", "prover")}
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "2", "3"]) == 0
+        assert [(path, data) for _, path, data in host.requests if path.startswith("/auth/")] == [
+            ("/auth/github/device/start", {"roles": ["planner", "prover"]}),
+            ("/auth/github/device/poll", {"device_code": "dev"})]
+        for role, device in fake_host.device_pats.items():
+            assert next(home.rglob(role + ".token")).read_text().strip() == device["token"]
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "2", "3", "--reauthorize"]) == 0
+        assert sum(path.endswith("/revoke") for _, path, _ in host.requests) == 2
+    assert "pmt_" not in capsys.readouterr().out
+
+
+def test_device_pat_reject_mixed_members(home, fake_host):
+    fake_host.device_pats = {role: {"member_id": member, "role": role, "token": "pmt_" + role}
+                             for role, member in [("prover", "m1"), ("planner", "m2")]}
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 1
+    assert not list(home.rglob("*.token"))

@@ -23,9 +23,13 @@ irm https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist/ins
 
 也可以直接传参，例如 `sh install.sh prover researcher`、`sh install.sh verifier` 或
 `curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- prover verifier`。团队 Host 会自动填写该团队地址。
-Researcher 与 Prover 共用一份凭据。未开放探索时可先做证明，开放后无需重装。首次申请 Planner 时在终端输入高级邀请码，或先用高级链接在个人中心授权。回车跳过、无交互终端或邀请码无效时，只接入获授权的身份。只选未获授权的身份时安装失败。
+Researcher 与 Prover 共用一份凭据。未开放探索时可先做证明，开放后无需重装。Planner 权限需管理员授予。新版 Host 仅签发当前成员已获授权的身份。只选未获授权的身份时安装失败。
 
 重装时，脚本先向同一 Host 校验本机已保存的 v3 设备凭据。仅有一个成员且所选身份都有效时跳过 GitHub 授权。新增身份、多账号或凭据失效时重新授权，仅补发缺失或失效的凭据。要换账号，给原安装脚本追加 `--reauthorize`（PowerShell 使用 `-Reauthorize`）。网络故障时不会覆盖凭据。
+
+### GitHub 设备登录迁移
+
+3.0.1 在一次 GitHub 设备授权中申请所选角色。支持设备 PAT 的 Host 为每个获准角色返回一份个人令牌，客户端自动写入原有的私有凭据文件。安装时只向 GitHub 输入一次性授权码，任何时候都不要把令牌发到聊天里。可在个人中心按角色撤销。旧 Host 返回 v1 setup 时仍走旧设备激活流程。回退到 3.0.0 前须同步回退至支持 v1 激活的 Host，或保留 3.0.1。
 
 ## 连接 Agent
 
