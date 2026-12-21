@@ -1,14 +1,6 @@
 """Standard-library HTTP/1.1 transport for the synchronous MCP proxy and CLI."""
 
-import atexit
-import gzip
-import io
-import select
-import socket
-import threading
-import time
-import urllib.request
-import zlib
+import atexit, gzip, io, select, socket, threading, time, urllib.request, zlib
 from collections import deque
 from http.client import IncompleteRead, RemoteDisconnected
 from urllib.error import URLError
