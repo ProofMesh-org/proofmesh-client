@@ -330,12 +330,10 @@ def finish_install(url, paths, modes):
                 reply, _ = stdio.remote(url + "/mcp", stdio.read_token_file(path), message, timeout=30)
                 if not reply or "result" not in reply:
                     raise ValueError(method)
-            names = {tool["name"] for tool in reply["result"]["tools"]}
+            _ = {tool["name"] for tool in reply["result"]["tools"]}
             print(f"{role} 的 MCP 代理已连通 Host。")
             if role == "prover" and "researcher" in modes:
-                print("Researcher 与 Prover 共用此连接。")
-                if not names.intersection({"claim_exploration", "claim_next_exploration"}):
-                    print("当前未开放探索工单认领，可先做证明。开放后无需重新配置。")
+                print("Researcher 与 Prover 共用此连接，研究项目请访问 /api/v4/projects。")
         except (HTTPException, OSError, ValueError, KeyError, TypeError):
             print(f"{role} 的 MCP 检查失败，请检查网络和设备授权。", file=sys.stderr)
             failed = True

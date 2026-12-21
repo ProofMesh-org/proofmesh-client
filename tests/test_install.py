@@ -55,7 +55,8 @@ def test_verifier_uses_one_grant_and_only_prover_calls_mcp(home, fake_host, monk
     assert {p.stem for p in home.rglob("*.token")} == set(roles)
     assert "pmt_" not in output and "pm_device_" not in output
     if selection == "all":
-        assert "已跳过 Planner" in output and "共用" in output
+        assert "已跳过 Planner" in output and "共用" in output and "/api/v4/projects" in output
+        assert "当前未开放探索工单认领" not in output
 
 
 def test_no_planner_grant_no_activation(home, fake_host):
@@ -201,6 +202,9 @@ def test_compose_must_receive_verified_probe(home, monkeypatch, capsys, ready):
     assert [c[2] if c[1] == "image" else c[-1] if "pull" in c else "up" for c in cmds] == ["inspect", "pull", "up"]
     overlay = json.loads((home / "participant.override.yml").read_text())
     assert overlay["services"]["verifier"]["healthcheck"]["start_period"] == "180s"
+    script = overlay["services"]["verifier"]["entrypoint"][2]
+    assert "/usr/local/bin/pm-worker-entrypoint --service-once" in script
+    assert '"memory_mb":8192,' in script
 
 
 def test_interactive_prover_skips_verifier_notice(home, fake_host, monkeypatch, capsys):
