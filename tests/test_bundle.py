@@ -79,3 +79,18 @@ def test_dev_channel_is_isolated_and_cannot_pass_stable_checks(tmp_path):
     check = [sys.executable, Path(__file__).parents[1] / "scripts/check_bundle.py", tmp_path]
     subprocess.run([*check, "--dev-revision", revision], check=True)
     assert subprocess.run(check).returncode != 0
+
+
+def test_hosted_mirrors_pin_scripts_and_archive_to_same_site(tmp_path):
+    from scripts.build_hosted import build_hosted
+    for revision, host in [(None, "goldbach.tech"), ("a" * 40, "dwknowledge.cloud")]:
+        directory = tmp_path / host
+        build_hosted(directory, revision)
+        for name in ("install.sh", "install.ps1"):
+            script = (directory / name).read_text()
+            assert f"https://proofmesh.{host}" in script and "$origin/client/v3" in script
+            assert "__ORIGIN__" not in script and "raw.githubusercontent.com" not in script
+        check = [sys.executable, "scripts/check_bundle.py", str(directory)]
+        if revision:
+            check.extend(["--dev-revision", revision])
+        subprocess.run(check, check=True)

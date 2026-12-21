@@ -16,7 +16,7 @@ from http.client import HTTPException
 from importlib.resources import files
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
 from . import __version__, stdio
@@ -72,8 +72,8 @@ def request(url, path, token=None, data=None):
         return json.load(reply)
 
 
-def authorize(url):
-    flow = request(url, "/auth/github/device/start", data=b"{}")
+def authorize(url, roles):
+    flow = request(url, "/auth/github/device/start", data=json.dumps({"roles": sorted(roles)}).encode())
     print("请打开 https://github.com/login/device ，输入一次性授权码", flow["user_code"], flush=True)
     interval = max(1, int(flow["interval"]))
     until = time.monotonic() + int(flow["expires_in"])
@@ -88,12 +88,12 @@ def authorize(url):
             exc.close()
             interval += 5
             continue
-        if result["status"] == "approved" and result.get("device_token_version") == 1:
-            return result["setup_token"]
+        if result["status"] == "approved":
+            return result
         if result["status"] == "slow_down":
             interval += 5
         elif result["status"] != "authorization_pending":
-            raise ValueError("授权被拒绝或 Host 不支持设备凭据 v1")
+            raise ValueError("授权被拒绝或已过期")
     raise ValueError("授权码已过期，请重试")
 
 
@@ -110,8 +110,7 @@ def select_modes(choices):
 def join_team(url, setup, account, roles):
     if account.get("pending") and not account.get("member_id"):
         raise ValueError("旧成员绑定申请正在等待管理员核准，请勿重复加入")
-    grants = account["roles"]
-    missing = roles.difference(available_roles(grants), worker_roles(grants))
+    missing = roles.difference(available_roles(account["roles"]), worker_roles(account["roles"]))
     code = ""
     if "planner" in missing:
         if sys.stdin.isatty():
@@ -127,18 +126,14 @@ def join_team(url, setup, account, roles):
         except HTTPError as exc:
             exc.close()
             if exc.code == 403 and code:
-                print("高级邀请未通过验证。")
                 missing.remove("planner")
                 code = ""
             elif exc.code in (400, 409) and not account.get("member_id") and sys.stdin.isatty():
-                member = input("成员 ID 不可用，请另填 1–32 位字母或数字开头的 ID（可含 . _ -）：").strip()
+                member = input("成员 ID 不可用，请另填 ID：").strip()
                 if not member:
                     raise ValueError("已取消加入") from None
             elif exc.code in (403, 404, 405):
-                print(f"此 Host 未允许自助加入，请前往 {url}/account 核对邀请和成员绑定。")
                 break
-            elif exc.code in (400, 409):
-                raise ValueError(f"成员 ID 不可用，请在 {url}/account 核对或修改") from None
             else:
                 raise
     return account
@@ -231,19 +226,25 @@ def device_paths(args, url, install, roles):
             if member and all(p.is_file() and valid_device(url, p, member, role) for role, p in paths.items()):
                 print(f"已验证成员 {member} 的现有设备凭据，跳过 GitHub 授权。")
                 return paths
-    setup = authorize(url)
-    account = request(url, "/auth/github/account", setup, b"{}")
-    if install:
-        account = join_team(url, setup, account, roles)
+    account = authorize(url, roles)
+    issued = account.get("issued")
+    if issued is None and account.get("device_token_version") == 1:
+        setup = account["setup_token"]
+        account = request(url, "/auth/github/account", setup, b"{}")
+        if install:
+            account = join_team(url, setup, account, roles)
+        allowed = set(available_roles(account["roles"]) + worker_roles(account["roles"]))
+    elif isinstance(issued, dict) and issued.keys() <= roles:
+        allowed = set(issued)
+    else:
+        raise ValueError("Host 返回的设备授权结果不匹配")
     member = account.get("member_id")
     if not member:
-        raise ValueError(f"请先运行安装脚本或在 {url}/account 加入团队")
-    allowed = set(available_roles(account["roles"]) + worker_roles(account["roles"]))
+        raise ValueError(f"请在 {url}/account 核对成员身份")
     for role in sorted(roles - allowed):
         if not install:
             raise ValueError(f"未获授权：{role}")
-        print("已跳过 Planner，仅限通过高级邀请链接获授权的数学组成员。" if role == "planner"
-              else f"已跳过 {role}，当前账号未获授权。")
+        print(f"已跳过 {role.title()}，当前账号未获授权。")
     roles &= allowed
     if not roles:
         raise ValueError("未接入任何身份")
@@ -260,16 +261,22 @@ def device_paths(args, url, install, roles):
         if path.is_symlink() or (path.exists() and not install):
             raise ValueError(f"{path} 已存在，请另选路径")
         if path.exists() and valid_device(url, path, member, role, expired):
+            if issued is not None:
+                extra = issued[role]
+                request(url, "/api/me/tokens/" + quote(extra["token_id"], safe="") + "/revoke", extra["token"], b"{}")
             continue
         pending.append({"role": role, "name": args.name})
     if pending:
-        payload = json.dumps({"devices": pending}).encode()
-        issued = request(url, "/auth/github/device/activate", setup, payload)
+        legacy = issued is None
+        if legacy:
+            payload = json.dumps({"devices": pending}).encode()
+            issued = request(url, "/auth/github/device/activate", setup, payload)
         for spec in pending:
             role = spec["role"]
             device = issued[role]
             if (device["role"] != role or device.get("member_id") != member
-                    or device["token"] != enrollment_token(setup, role, args.name)):
+                    or (legacy and device["token"] != enrollment_token(setup, role, args.name))
+                    or (not legacy and not device["token"].startswith("pmt_"))):
                 raise ValueError("Host 返回的设备凭据不匹配")
         for spec in pending:
             role = spec["role"]

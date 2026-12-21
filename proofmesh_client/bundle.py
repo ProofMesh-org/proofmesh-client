@@ -23,12 +23,8 @@ def _write(bundle, name, data):
     bundle.writestr(entry, data)
 
 
-def package_root():
-    return Path(__file__).resolve().parent
-
-
 def installer_files(revision=None):
-    root = package_root() / "installers"
+    root = Path(__file__).resolve().parent / "installers"
     # Keep POSIX scripts runnable and Compose identical on CRLF checkouts.
     assets = {path.name: path.read_bytes().replace(b"\r\n", b"\n") for path in root.iterdir() if path.is_file()}
     if revision is None:
@@ -56,7 +52,7 @@ def installer_files(revision=None):
 
 def archive(assets=None, version=__version__):
     """Return a deterministic zipapp containing only this package."""
-    root = package_root()
+    root = Path(__file__).resolve().parent
     output = BytesIO()
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as bundle:
         _write(bundle, "__main__.py",
@@ -71,12 +67,8 @@ def archive(assets=None, version=__version__):
     return output.getvalue()
 
 
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
-
-
 def manifest(artifacts):
-    files = {name: {"sha256": digest(data), "size": len(data)} for name, data in artifacts.items()}
+    files = {name: {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)} for name, data in artifacts.items()}
     return {
         "schema": 1,
         "client_version": __version__,
@@ -98,8 +90,9 @@ def build(outdir, *, dev_revision=None):
     }
     for name, data in artifacts.items():
         (outdir / name).write_bytes(data)
-    (outdir / (ARCHIVE_NAME + ".sha256")).write_text(digest(artifacts[ARCHIVE_NAME]) + "\n", encoding="ascii")
     document = manifest(artifacts)
+    checksum = document["files"][ARCHIVE_NAME]["sha256"]
+    (outdir / (ARCHIVE_NAME + ".sha256")).write_text(checksum + "\n", encoding="ascii")
     if dev_revision:
         document.update(client_version=version, channel="dev", engine_commit=dev_revision)
     (outdir / MANIFEST_NAME).write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")

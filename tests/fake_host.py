@@ -25,6 +25,7 @@ class FakeHost:
         self.bundle = Path(bundle) if bundle is not None else None
         self.manifest_available = True
         self.mode = "ok"
+        self.device_pats = None
         self.tools_hash = "hash-1"
         self.tool_results = {}
         self.get_results = {}
@@ -67,6 +68,9 @@ class FakeHost:
                 if self.path in owner.get_results:
                     return self._send(*owner.get_results[self.path])
                 if path == "/api/health":
+                    for role, device in (owner.device_pats or {}).items():
+                        if self.headers.get("Authorization") == "Bearer " + device["token"]:
+                            return self._send(200, {"ok": True, "member_id": device["member_id"], "role": role})
                     if not self._authorized():
                         return self._send(401, {"error": "credential required"})
                     return self._send(200, {"ok": True, "version": "2.15.0", "backend": "mock",
@@ -109,7 +113,11 @@ class FakeHost:
                 if path == "/auth/github/device/start":
                     return self._send(200, {"device_code": "dev", "user_code": "ABCD-1234",
                                             "expires_in": 900, "interval": 1})
+                if path.endswith("/revoke") and owner.device_pats is not None:
+                    return self._send(200, {"active": False})
                 if path == "/auth/github/device/poll":
+                    if owner.device_pats is not None:
+                        return self._send(200, {"status": "approved", "member_id": "m1", "issued": owner.device_pats})
                     return self._send(200, {"status": "approved", "setup_token": SETUP_TOKEN,
                                             "device_token_version": 1})
                 if path == "/auth/github/device/activate":
