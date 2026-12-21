@@ -141,3 +141,82 @@ def test_compression_required_429_is_structured_and_not_replayed(monkeypatch, ca
     err = capsys.readouterr().err
     assert "Host HTTP 429; retry after 30s" in err
     assert "compression required" not in err
+
+
+@pytest.mark.parametrize(("name", "arguments"), [
+    ("list_work", {"view": "tasks"}),
+    ("inspect_task", {"view": "summary"}),
+    ("search_knowledge", {"scope": "lemmas"}),
+    ("manage_lease", {"action": "status"}),
+    ("manage_lease", {"action": "list"}),
+    ("task_notes", {"action": "list"}),
+    ("notices", {"action": "list"}),
+    ("replan_node", {"action": "list"}),
+])
+def test_v4_orthogonal_read_tools_retry_once_on_429(monkeypatch, name, arguments):
+    monkeypatch.setattr(stdio.time, "sleep", Mock())
+    opener = Mock()
+    monkeypatch.setattr(stdio, "opener", opener)
+    opener.open.side_effect = [denied("1"), denied("30")]
+    msg = {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": name, "arguments": arguments}, "id": 9}
+    reply, meta = stdio.remote("https://example.test", None, msg)
+    assert opener.open.call_count == 2
+    assert reply["error"]["code"] == -32013
+    assert reply["error"]["data"] == {"http_status": 429, "retry_after_seconds": 30}
+    assert meta["refused"]
+
+
+@pytest.mark.parametrize(("name", "arguments"), [
+    ("manage_lease", {"action": "renew"}),
+    ("task_notes", {"action": "post"}),
+    ("notices", {"action": "ack"}),
+    ("replan_node", {"action": "execute"}),
+    ("replan_node", {"action": "propose"}),
+    ("decompose_node", {"mode": "skeleton"}),
+    ("manage_task", {"action": "create"}),
+    ("submit_proof", {"mode": "draft"}),
+])
+def test_v4_orthogonal_mutating_tools_never_retry(monkeypatch, name, arguments):
+    opener = Mock()
+    monkeypatch.setattr(stdio, "opener", opener)
+    opener.open.side_effect = denied("1")
+    msg = {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": name, "arguments": arguments}, "id": 9}
+    with pytest.raises(HTTPError):
+        stdio.remote("https://example.test", None, msg)
+    assert opener.open.call_count == 1
+
+
+@pytest.mark.parametrize("path", [
+    "/api/v4/projects",
+    "/api/v4/projects/goldbach",
+    "/api/v4/projects/goldbach/work?limit=20",
+    "/api/v4/projects/goldbach/work/w1",
+    "/api/v4/projects/goldbach/deliveries",
+    "/api/v4/projects/goldbach/deliveries/d1",
+    "/api/v4/projects/goldbach/knowledge",
+    "/api/v4/projects/goldbach/knowledge/k1",
+])
+def test_v4_projects_rest_reads_retry_once_on_get(monkeypatch, path):
+    monkeypatch.setattr(stdio.time, "sleep", Mock())
+    opener = Mock()
+    monkeypatch.setattr(stdio, "opener", opener)
+    opener.open.side_effect = [denied("1"), io.BytesIO(b"{}")]
+    assert cli.main(["api", path, "--url", "https://example.test"]) == 0
+    assert opener.open.call_count == 2
+
+
+@pytest.mark.parametrize("path", [
+    "/api/v4/projects//work",
+    "/api/v4/projects/goldbach/benches/lean4",
+    "/api/v4/projects/goldbach/work/w1/claim",
+    "/api/v4/projects/goldbach/work/w1/deliveries",
+    "/api/v4/projects/goldbach/deliveries/d1/review",
+    "/api/v4/projects/goldbach/unknown",
+])
+def test_v4_projects_non_read_paths_do_not_retry(monkeypatch, path):
+    monkeypatch.setattr(stdio.time, "sleep", Mock())
+    opener = Mock()
+    monkeypatch.setattr(stdio, "opener", opener)
+    opener.open.side_effect = [denied("1")]
+    assert cli.main(["api", path, "--url", "https://example.test"]) == 1
+    assert opener.open.call_count == 1

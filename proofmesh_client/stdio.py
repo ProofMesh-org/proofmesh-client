@@ -20,17 +20,35 @@ from .http_transport import build_opener
 
 POLL_TOOLS = ("get_task_overview", "get_cluster_verifiers", "get_leaderboard", "get_dispatch_queue", "list_tasks",
               "get_task_summary", "list_exploration", "list_notes", "list_open_nodes", "list_active_leases",
+              "get_lease_status", "list_replan_proposals", "search_verified_lemmas", "list_global_notices",
               "search_toolkit_catalog", "search_success_cases", "check_route_barriers", "read_exploration_context")
 BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft", "submit_refinement",
-                  "submit_skeleton", "create_task", "replan_node", "claim_exploration", "claim_next_exploration",
-                  "renew_exploration", "delegate_exploration", "check_exploration",
+                  "submit_skeleton", "decompose_node", "create_task", "replan_node", "claim_exploration",
+                  "claim_next_exploration", "renew_exploration", "delegate_exploration", "check_exploration",
                   "submit_exploration_candidate", "guide_exploration_node", "apply_exploration_candidate",
                   "review_exploration_candidate", "resolve_exploration")
 FINAL_HANDOFF_FIELDS = {"work_id", "agent_id", "epoch", "content", "category", "tokens_used", "model_id", "harness"}
 BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(release=True) or report_failure and stop"
 RESEARCH_BUDGET_MESSAGE = "Local participant budget exceeded; publish a final exploration handoff and stop"
 CLAIM_TOOLS = ("claim_node", "claim_next_node", "submit_skeleton")
-TERMINAL_TOOLS = ("submit_proof", "submit_refinement", "submit_skeleton", "report_failure")
+TERMINAL_TOOLS = ("submit_proof", "submit_refinement", "submit_skeleton", "decompose_node", "report_failure")
+
+
+_ORTHO = {
+    "list_work": (None, "list_tasks"), "inspect_task": (None, "get_task_summary"), "search_knowledge": (None, "search_verified_lemmas"),
+    "manage_lease": ("action", {"renew": "renew_lease", "status": "get_lease_status", "list": "list_active_leases"}),
+    "submit_proof": ("mode", {"draft": "verify_draft"}), "manage_task": ("action", {"create": "create_task"}),
+    "decompose_node": ("mode", {"skeleton": "submit_skeleton", "refinement": "submit_refinement"}),
+    "replan_node": ("action", {"list": "list_replan_proposals", "propose": "propose_replan"}),
+    "task_notes": ("action", {"list": "list_notes"}), "notices": ("action", {"list": "list_global_notices"}),
+}
+
+
+def resolve_tool(name, arguments):
+    spec = _ORTHO.get(name)
+    if not spec:
+        return name
+    return spec[1].get(arguments.get(spec[0]) if isinstance(arguments, dict) else None, name) if spec[0] else spec[1]
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -91,6 +109,7 @@ def tool_data(response):
 
 def claim_window(name, arguments, response):
     """Return the node lease carried by a claim reply, if the reply grants one."""
+    name = resolve_tool(name, arguments)
     if name not in CLAIM_TOOLS or not request_succeeded(response):
         return None
     data = tool_data(response)
@@ -120,6 +139,7 @@ class LeaseTracker:
         self.verified = {}
         self.receipts = set()
         self.pending = {}
+        self.draft_retired = False
 
     @staticmethod
     def key(args):
@@ -133,11 +153,19 @@ class LeaseTracker:
         if not isinstance(args.get("node_id"), str) or not isinstance(args.get("agent_id", ""), str):
             return False
         key = self.key(args)
-        return (self.claims.get(key, {}).get("lease_epoch") == args["lease_epoch"]
-                and digest_args([args.get("proof_body"), args.get("helpers", "")]) in self.verified.get(key, ()))
+        verified = (self.draft_retired and isinstance(args.get("proof_body"), str) and bool(args["proof_body"].strip())
+                    or digest_args([args.get("proof_body"), args.get("helpers", "")]) in self.verified.get(key, ()))
+        return self.claims.get(key, {}).get("lease_epoch") == args["lease_epoch"] and verified
 
     def observe(self, name, args, response):
-        if not isinstance(args, dict) or not request_succeeded(response):
+        if not isinstance(args, dict):
+            return
+        name = resolve_tool(name, args)
+        if name == "verify_draft" and isinstance(response, dict):
+            res = response.get("result")
+            if isinstance(res, dict) and res.get("isError") and "retired" in json.dumps(res.get("content", "")).lower():
+                self.draft_retired = True
+        if not request_succeeded(response):
             return
         if name in ("verify_draft", "submit_proof", "get_verification_job"):
             data = tool_data(response)
@@ -195,7 +223,7 @@ def remote(url, token, message, timeout=1100):
     req = Request(url, data=json.dumps(message).encode(), headers=headers)
     params = message.get("params") if isinstance(message, dict) else None
     polling = (isinstance(params, dict) and message.get("method") == "tools/call"
-               and "id" in message and params.get("name") in POLL_TOOLS)
+               and "id" in message and resolve_tool(params.get("name"), params.get("arguments")) in POLL_TOOLS)
     try:
         response = open_query(req, timeout, retryable=polling)
     except HTTPError as exc:
@@ -323,11 +351,12 @@ def main(argv=None):
                         if capped and isinstance(params, dict):
                             name = params.get("name")
                             arguments = params.get("arguments")
+                            resolved = resolve_tool(name, arguments)
                             handoff = (isinstance(arguments, dict) and arguments.get("category") == "handoff"
                                        and FINAL_HANDOFF_FIELDS.issuperset(arguments))
-                            blocked = (name in BUDGETED_TOOLS
-                                       or (name == "publish_exploration" and not handoff)
-                                       or (name == "submit_proof" and not leases.allow_submit(arguments)))
+                            blocked = (resolved in BUDGETED_TOOLS
+                                       or (resolved == "publish_exploration" and not handoff)
+                                       or (resolved == "submit_proof" and not leases.allow_submit(arguments)))
                     if blocked:
                         budget_message = budget_exceeded_message(args, started, calls, "exploration" in str(name))
                         response = error(message, -32010, budget_message)

@@ -7,13 +7,11 @@ import hmac
 import json
 import os
 import shlex
-import shutil
 import subprocess
 import sys
 import time
 import uuid
 from http.client import HTTPException
-from importlib.resources import files
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
@@ -23,17 +21,16 @@ from . import __version__, stdio
 from .util import atomic_write
 from .validation import validate_host_url
 
-# login --publish renames the running zipapp. Its resource loader retains the
-# temporary filename, so read the bundled manifest while it is still available.
-COMPOSE = files("proofmesh_client").joinpath("installers", "compose.yml").read_text(encoding="utf-8")
 VERIFIER_DEVICES = {"draft_verifier", "trusted_verifier"}
+VERIFIER_NOTICE = ("Verifier 已于 v4 独立为 ProofMesh-Verifier 服务（使用 PM_VERIFY_URL / PM_VERIFY_WORKER_TOKEN，不再通过本客户端内置 Docker 或 worker.pyz 直连 Host）。\n"
+                   "请参考独立部署文档：https://github.com/ProofMesh-org/ProofMesh-Verifier")
 MODES = ("prover", "researcher", "planner", "verifier")
 MENU = """你想怎样参与？（可多选）
 
   1  Prover      领取证明节点，用 Lean 编写并提交证明。任何级别模型可参与
   2  Researcher  参与开放课题的探索，研究思路、寻找反例或提出拆解方案。高级模型可额外勾选
   3  Planner     创建课题、拆分证明任务，审阅并整合成员的成果。仅限受邀的数学组成员
-  4  Verifier    提供本机算力，运行 Lean 检查证明。
+  4  Verifier    独立验证节点（v4 已迁至 ProofMesh-Verifier 独立部署，选择后显示指引）
 
 输入编号，空格分隔。输入 all 全选，回车退出。"""
 
@@ -46,12 +43,9 @@ def available_roles(grants):
 
 
 def worker_roles(grants):
-    roles = set(grants)
-    if roles & {"admin", "trusted_verifier", "verifier"}:
-        roles.add("draft_verifier")
-    if "admin" in roles:
-        roles.add("trusted_verifier")
-    return sorted(roles & VERIFIER_DEVICES)
+    r = set(grants)
+    out = ({"draft_verifier"} if r & {"admin", "trusted_verifier", "verifier"} else set()) | ({"trusted_verifier"} if "admin" in r else set())
+    return sorted(out & VERIFIER_DEVICES)
 
 
 def enrollment_token(setup, role, name):
@@ -60,14 +54,23 @@ def enrollment_token(setup, role, name):
     return "pm_device_" + base64.urlsafe_b64encode(mac).rstrip(b"=").decode()
 
 
+def _pollable_path(ep):
+    if ep in ("/api/tasks", "/api/dispatch/queue", "/api/cluster/live", "/api/leaderboard", "/api/verifiers", "/api/research/projects", "/api/v4/projects"):
+        return True
+    if ep.startswith("/api/tasks/"):
+        t = ep[11:]
+        return bool(t) and not t.startswith("/") and ("/" not in t or (t.count("/") == 1 and t.endswith(("/explorations", "/notes"))))
+    if ep.startswith("/api/v4/projects/"):
+        p = ep[17:].split("/")
+        return all(p) and (len(p) == 1 or (len(p) in (2, 3) and p[1] in ("work", "deliveries", "knowledge")))
+    return False
+
+
 def request(url, path, token=None, data=None):
     headers = {"Authorization": "Bearer " + token} if token else {}
     if data is not None:
         headers["Content-Type"] = "application/json"
-    endpoint = urlsplit(path).path
-    tail = endpoint.removeprefix("/api/tasks/")
-    polling = data is None and (endpoint in ("/api/tasks", "/api/dispatch/queue", "/api/cluster/live", "/api/leaderboard", "/api/verifiers", "/api/research/projects")
-                                or (tail != endpoint and bool(tail) and not tail.startswith("/") and ("/" not in tail or (tail.count("/") == 1 and tail.endswith(("/explorations", "/notes"))))))
+    polling = data is None and _pollable_path(urlsplit(path).path)
     with stdio.open_query(Request(url + path, data, headers), 30, retryable=polling) as reply:
         return json.load(reply)
 
@@ -144,6 +147,8 @@ def login(args):
     url = args.url.rstrip("/")
     install = args.install is not None
     modes = set()
+    if args.direct:
+        raise ValueError(VERIFIER_NOTICE)
     if install:
         if ".dev" in __version__:
             print(f"[DEV 测试版 {__version__}] 仅用于预发站，使用独立安装目录。")
@@ -152,29 +157,24 @@ def login(args):
             modes = select_modes(args.install or input(MENU + "\n> ").split())
             if not modes:
                 return
-            if "verifier" in modes and not args.install and not args.direct:
-                print("\nVerifier 接入方式（正式验证需管理员手动授权）")
-                print("  1  Docker 一键接入（推荐）  后台运行，自检通过后可接本人和其他成员的共享草稿。")
-                print("  2  复用本机已有环境        仅接本人草稿，需已配置 Linux 沙箱、Lean、Mathlib 和 Worker，前台运行。")
-                choice = input("请输入编号，回车选择 1：").strip()
-                if choice not in ("", "1", "2"):
-                    raise ValueError("请选择 1 或 2")
-                args.direct = choice == "2"
         except EOFError:
-            raise ValueError("输入中断，请重新运行或显式传入身份，例如 sh install.sh verifier") from None
-    mapping = {"researcher": "prover", "verifier": "draft_verifier"}
+            raise ValueError("输入中断，请重新运行或显式传入身份，例如 sh install.sh prover") from None
+        if "verifier" in modes:
+            if modes == {"verifier"}:
+                raise ValueError(VERIFIER_NOTICE)
+            print(VERIFIER_NOTICE + "\n")
+            modes.discard("verifier")
+    mapping = {"researcher": "prover"}
     roles = {mapping.get(mode, mode) for mode in modes} if install else set(args.role or ["prover"])
-    if args.direct and "verifier" not in modes:
-        raise ValueError("--direct 仅适用于安装 Verifier")
+    if roles & VERIFIER_DEVICES:
+        raise ValueError(VERIFIER_NOTICE)
     if args.token_out and (install or len(roles) != 1):
         raise ValueError("--token-out requires one explicit login role")
-    if len(roles & VERIFIER_DEVICES) > 1:
-        raise ValueError("choose one verifier role")
     if args.token_out and args.token_out.expanduser().exists():
         raise ValueError("凭据文件已存在，请指定新的 --token-out 路径")
     if install:
         print("已选  " + "、".join(mode.title() for mode in MODES if mode in modes))
-        print(f"开放派单课题的草稿源码可能发到其他成员的验证设备上。\n\n[1/3] 检查环境\n  Python {sys.version.split()[0]} 可用\n[2/3] 检查设备授权")
+        print(f"\n[1/3] 检查环境\n  Python {sys.version.split()[0]} 可用\n[2/3] 检查设备授权")
     paths = device_paths(args, url, install, roles)
     if not install:
         for path in paths.values():
@@ -188,7 +188,7 @@ def login(args):
             raise ValueError("无法识别安装脚本下载的临时文件")
         os.replace(source, target)
         sys.argv[0] = str(target)
-    return finish_install(url, paths, modes, args.direct)
+    return finish_install(url, paths, modes)
 
 
 def valid_device(url, path, member, role, expired=None):
@@ -320,10 +320,9 @@ args：{json.dumps(argv, ensure_ascii=False)}
 ---------------- 复制结束 ----------------""")
 
 
-def finish_install(url, paths, modes, direct):
+def finish_install(url, paths, modes):
     failed = False
-    agents = {role: path for role, path in paths.items() if role not in VERIFIER_DEVICES}
-    for role, path in agents.items():
+    for role, path in paths.items():
         try:
             for idx, method in enumerate(("initialize", "tools/list"), 1):
                 message = {"jsonrpc": "2.0", "id": idx, "method": method, "params": {}}
@@ -339,43 +338,10 @@ def finish_install(url, paths, modes, direct):
         except (HTTPException, OSError, ValueError, KeyError, TypeError):
             print(f"{role} 的 MCP 检查失败，请检查网络和设备授权。", file=sys.stderr)
             failed = True
-    if agents:
-        print("客户端安装完成。请选择一种方式接入你的 Agent。")
-        for role, path in agents.items():
-            show_config(url, role, path)
-    if "draft_verifier" in paths:
-        try:
-            deploy(url, paths["draft_verifier"], direct)
-        except (OSError, HTTPException, subprocess.CalledProcessError) as exc:
-            raise ValueError("Verifier 未就绪，请检查部署资产与运行环境，凭据已保留，可单独重试。") from exc
+    print("客户端安装完成。请选择一种方式接入你的 Agent。")
+    for role, path in paths.items():
+        show_config(url, role, path)
     return int(failed)
-
-
-def deploy(url, path, direct):
-    if direct:
-        worker = Path(os.environ.get("PROOFMESH_WORKER_PYZ", ""))
-        if not worker.is_absolute() or not worker.is_file():
-            raise ValueError("请将 PROOFMESH_WORKER_PYZ 设为可信 worker.pyz 的绝对路径")
-        print("正在前台启动 Direct Verifier，仅接本人草稿，退出终端将停止服务。", flush=True)
-        subprocess.run([sys.executable, "-I", str(worker), "--url", url, "--token-file", str(path),
-                        "--only-own", "--no-auto-discover"], check=True)
-        return
-    if not shutil.which("docker"):
-        message = "未找到 Docker。请安装并启动 Docker（含 Compose v2），然后重跑原安装命令。"
-        if sys.platform == "linux":
-            retry = shlex.join([*client_command(), "login", "--url", url, "--install", "verifier", "--direct"])
-            message += f"\n仅限已配置 Lean 沙箱、PROOFMESH_LEAN_PROJECT 和 PROOFMESH_WORKER_PYZ 的 Linux 主机：\n{retry}"
-        raise ValueError(message)
-    compose = path.with_name("compose.yml")
-    atomic_write(compose, COMPOSE)
-    env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSE_")}
-    env.update(PROOFMESH_URL=url, PROOFMESH_TOKEN=stdio.read_token_file(path), COMPOSE_DISABLE_ENV_FILE="1")
-    project = f"pm-{path.parent.parent.name}-{path.parent.name}"
-    if len(project) > 63:
-        project = "pm-" + uuid.uuid5(uuid.NAMESPACE_URL, project).hex
-    subprocess.run(["docker", "compose", "-p", project, "-f", str(compose),
-                    "up", "-d", "--wait", "--wait-timeout", "360"], env=env, check=True)
-    print("Verifier 已在后台运行，Host 已确认 Lean 和 Mathlib 自检通过。可接本人和其他成员的共享草稿，正式验证需管理员手动授权。")
 
 
 def add_login(commands):
@@ -384,7 +350,7 @@ def add_login(commands):
     parser.add_argument("--name", default="v3-" + uuid.uuid4().hex[:12])
     parser.add_argument("--token-out", type=Path)
     parser.add_argument("--reauthorize", action="store_true", help="sign in again to switch GitHub accounts")
-    parser.add_argument("--direct", action="store_true", help="run a configured local Worker with --install verifier")
+    parser.add_argument("--direct", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--publish", action="store_true", help=argparse.SUPPRESS)
     roles = parser.add_mutually_exclusive_group()
     roles.add_argument("--role", action="append", choices=["prover", "planner", *sorted(VERIFIER_DEVICES)])

@@ -15,7 +15,8 @@ Client 版本与 Engine 版本独立。v3 使用契约 1。CI 用固定 Engine f
 
 - install、register、run、clients、connect 和自动卸载退出。脚本输出标准启动参数，由用户或其 Agent 完成注册。
 - provide、prover-prompt、--agent-slot、无效的 --allow-agent-approve-replan 参数退出。Agent 自行调度，权限由 Host 决定。
-- worker enroll 改用 login 的 draft_verifier 或 trusted_verifier。components 和 worker 管理命令退出。需要 Direct 模式时，在配置好 Lean 沙箱、PROOFMESH_LEAN_PROJECT 和 PROOFMESH_WORKER_PYZ 的 Linux 机器执行 `sh install.sh verifier --direct`。v3 CLI 对应 `proofmesh-client login --url "$PROOFMESH_URL" --install verifier --direct`。部署与维护由 Engine 负责，Direct 默认只接本人草稿。Docker 自检通过后可接开放课题的共享草稿，正式验证需管理员手动授权。默认 Docker 方案不注册系统服务。Docker 管理员能读取容器环境，勿公开 inspect、config 输出。
+- Verifier 部署已随 ProofMesh v4（Cutover-3B）迁至独立服务 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier)（`PM_VERIFY_URL` / `PM_VERIFY_WORKER_TOKEN` / `PM_VERIFY_WORKER_ID` + `--service`）；原 `worker.pyz` 与直连 `pm-host` 的 Docker/Direct 路径退役。客户端内置的 `compose.yml` 与 Engine `deploy/verifier/compose.yml` 保持一致；菜单选 Verifier 或传 `--direct` 时输出独立部署指引。
+- MCP stdio 代理已兼容 v4 正交工具集（`list_work`、`inspect_task`、`search_knowledge`、`manage_lease`、`submit_proof(mode=draft|final)`、`decompose_node(mode=skeleton|refinement)`、`task_notes`、`notices`、`manage_task`、`replan_node`），并在 Host 退役内置 `verify_draft` 时放行当前有效租约的 `submit_proof` 提交；`api` 命令对 `/api/v4/projects` 只读路径支持有界 429 重试。
 - status、planner-watch、live、dispatch-queue、tiers、search-toolkit、notes、proposals、credits、leaderboard、verifiers、metacognition、reflect、red-team 及其别名改用 Web、MCP 或 api。api 不提供轮询、报表格式化、export-merged 和 certificate 的文件导出功能。依赖旧导出校验的自动化先保留固定版本。
 - upgrade、--restart 退出。重跑脚本或核对同版本摘要后替换 pyz，随后自行重启 Agent。
 
