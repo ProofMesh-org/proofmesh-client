@@ -25,6 +25,10 @@ class FakeHost:
         self.bundle = Path(bundle) if bundle is not None else None
         self.manifest_available = True
         self.mode = "ok"
+        self.device_pats = None
+        self.device_roles = None
+        self.draft_enroll = None
+        self.tools_hash = "hash-1"
         self.tool_results = {}
         self.get_results = {}
         self.requests = []
@@ -66,6 +70,9 @@ class FakeHost:
                 if self.path in owner.get_results:
                     return self._send(*owner.get_results[self.path])
                 if path == "/api/health":
+                    for role, device in (owner.device_pats or {}).items():
+                        if self.headers.get("Authorization") == "Bearer " + device["token"]:
+                            return self._send(200, {"ok": True, "member_id": device["member_id"], "role": role})
                     if not self._authorized():
                         return self._send(401, {"error": "credential required"})
                     return self._send(200, {"ok": True, "version": "2.15.0", "backend": "mock",
@@ -87,49 +94,12 @@ class FakeHost:
                     name = path[1:]
                     return self._send(200, (owner.bundle / name).read_text().replace("__ORIGIN__", owner.origin),
                                       "text/plain")
-                if path == "/api/tasks":
-                    if not self._authorized():
-                        return self._send(401, {"error": "credential required"})
-                    return self._send(200, [{"task_id": "demo", "module_name": "Demo", "status": "ACTIVE",
-                                             "backend": "mock", "paused_count": 1}])
                 if path == "/api/tasks/demo":
                     return self._send(200, {"task_id": "demo", "module_name": "Demo", "status": "ACTIVE",
                                             "backend": "mock", "merge_error": None, "paused_count": 0,
                                             "pending_proposals": [],
                                             "nodes": [{"node_id": "n1", "status": "OPEN", "claimed_by": None,
                                                        "lease_expires_at": 0, "depends_on": []}]})
-                if path == "/api/cluster/live":
-                    return self._send(200, {
-                        "online": {"planners": {"count": 1}, "provers": {"count": 2},
-                                   "verifiers": {"verifier_mode": "remote", "backend": "mock",
-                                                 "online_workers": 1, "busy_slots": 0, "total_slots": 1}},
-                        "runtime": {"uptime_seconds": 10, "total_active_minutes": 1,
-                                    "total_compile_seconds": 0, "verify_pass_rate_pct": 100,
-                                    "verify_runs_total": 1},
-                        "outcomes": {"tasks_merged": 0, "tasks_total": 1, "verified_leaves": 0},
-                        "tokens": {"self_reported_total": 0}, "alerts": []})
-                if path == "/api/leaderboard":
-                    return self._send(200, {"leaderboard_markdown": "board-md"})
-                if path == "/api/verifiers":
-                    return self._send(200, {"mode": "remote", "workers": []})
-                if path == "/api/tasks/demo/credits":
-                    return self._send(200, {"attribution_markdown": "credits-md"})
-                if path == "/api/tasks/demo/merged":
-                    return self._send(200, {"status": "MERGED", "merge_error": None,
-                                            "merged_source": "theorem demo : True := by trivial\n"})
-                if path == "/api/tasks/demo/metacognition":
-                    return self._send(200, {"enabled": True, "task_id": "demo", "findings": []})
-                if path == "/api/tasks/demo/reflect":
-                    return self._send(200, {"task_id": "demo", "findings": []})
-                if path == "/api/tasks/demo/red-team":
-                    return self._send(200, {"task_id": "demo", "findings": [],
-                                            "summary": {"findings": 0, "highest_severity": "none"}})
-                if path == "/api/dispatch/queue":
-                    return self._send(200, {"backend": "mock", "paused_count": 0, "queue": []})
-                if path == "/api/models/tiers":
-                    return self._send(200, {"sources": ["test"], "tiers": {}})
-                if path == "/api/toolkit/search":
-                    return self._send(200, {"available": True, "entries": []})
                 return self._send(404, {"error": "not found"})
 
             def do_POST(self):
@@ -143,16 +113,25 @@ class FakeHost:
                 with owner._lock:
                     owner.requests.append(("POST", path, body))
                 if path == "/auth/github/device/start":
+                    owner.device_roles = set(body.get("roles", [])) if isinstance(body, dict) and "roles" in body else None
                     return self._send(200, {"device_code": "dev", "user_code": "ABCD-1234",
                                             "expires_in": 900, "interval": 1})
+                if path.endswith("/revoke") and owner.device_pats is not None:
+                    return self._send(200, {"active": False})
                 if path == "/auth/github/device/poll":
+                    if owner.device_pats is not None:
+                        issued = ({k: v for k, v in owner.device_pats.items() if k in owner.device_roles}
+                                  if owner.device_roles is not None else owner.device_pats)
+                        if not issued:
+                            return self._send(403, {"error": "no requested role granted"})
+                        return self._send(200, {"status": "approved", "member_id": "m1", "issued": issued})
                     return self._send(200, {"status": "approved", "setup_token": SETUP_TOKEN,
                                             "device_token_version": 1})
                 if path == "/auth/github/device/activate":
                     if self.headers.get("Authorization") != "Bearer " + SETUP_TOKEN:
                         return self._send(403, {"error": "bad setup token"})
                     devices = body.get("devices") if isinstance(body, dict) and "devices" in body else [body]
-                    issued = {item["role"]: {"role": item["role"], "token":
+                    issued = {item["role"]: {"role": item["role"], "member_id": "m1", "token":
                                              enrollment_token(SETUP_TOKEN, item["role"], item["name"])}
                               for item in devices}
                     if isinstance(body, dict) and "devices" not in body:
@@ -161,16 +140,20 @@ class FakeHost:
                 if path == "/auth/github/account":
                     return self._send(200, {"member_id": "m1", "roles": owner.roles,
                                             "verifier_mode": "remote", "login": "demo"})
-                if path.startswith("/api/me/agents"):
-                    if path.endswith("/attach"):
-                        return self._send(200, {"token": "pm_agent_test", "agent_id": "a1"})
-                    if path.endswith("/heartbeat"):
-                        return self._send(200, {"stop": False})
-                    if path.endswith("/disconnect"):
-                        return self._send(200, {"ok": True})
+                if path == "/api/echo":
+                    return self._send(200, body)
+                if path == "/v1/draft/enroll":
+                    if owner.draft_enroll is not None:
+                        return self._send(*owner.draft_enroll)
+                    verifier = (owner.device_pats or {}).get("draft_verifier")
+                    if verifier and self.headers.get("Authorization") == "Bearer " + verifier["token"]:
+                        return self._send(200, {"worker_id": "draft1", "ready": True})
+                    return self._send(401, {"error": "credential required"})
                 if path == "/mcp":
                     if not self._authorized():
                         return self._send(401, {"error": "credential required"})
+                    if owner.mode == "rate_limit":
+                        return self._send(429, {"error": "rate limit"}, headers={"Retry-After": "60"})
                     if owner.mode == "maintenance":
                         return self._send(503, {"error": "host_maintenance"})
                     if owner.mode == "upgrade":
@@ -214,7 +197,7 @@ class FakeHost:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("X-ProofMesh-Version", "2.15.0")
-                self.send_header("X-ProofMesh-Tools-Hash", "hash-1")
+                self.send_header("X-ProofMesh-Tools-Hash", owner.tools_hash)
                 self.end_headers()
                 self.wfile.write(data)
 

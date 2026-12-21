@@ -1,7 +1,7 @@
 name: ProofMesh Client
 on:
   push:
-    branches: [main]
+    branches: [dev, main]
   pull_request:
   workflow_dispatch:
 
@@ -25,8 +25,6 @@ jobs:
             python: '3.13'
           - os: windows-latest
             python: '3.12'
-          # macOS ships no systemd; run one Python version there so the
-          # interactive-only client paths stay covered (ProofMesh#255).
           - os: macos-latest
             python: '3.11'
     steps:
@@ -54,11 +52,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
+      - run: python scripts/check_scope.py
       - name: Remote client must not import Engine modules
         run: |
           python - <<'PY'
           import sys
-          import proofmesh_client.stdio
+          import proofmesh_client.stdio, proofmesh_client.cli, proofmesh_client.device_login
           leaked = sorted(m for m in sys.modules if m == "proofmesh" or m.startswith("proofmesh."))
           assert not leaked, leaked
           print("remote client import closure is Engine-free")
@@ -91,7 +90,88 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install 'psycopg[binary]>=3.2'
+      - run: python -m proofmesh_client.bundle dist
       - name: Client proxy against the pinned dev Engine
         env:
           PROOFMESH_E2E_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/proofmesh
-        run: python scripts/e2e_engine.py --engine engine
+        run: python scripts/e2e_engine.py --engine engine --bundle dist/client.pyz
+
+  participant-smoke:
+    needs: [verify, import-isolation, engine-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ProofMesh-org/ProofMesh
+          ref: 98f733367302888ab4efbe427dc1b1d4363def2a  # Engine v3.4.0 + participant-v3.1.0 + Verifier #18/#19
+          path: engine
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ProofMesh-org/ProofMesh
+          ref: ff7e0eb2e5faaddbc4e914e8f45969ddd1ecc3f5
+          path: fallback
+          persist-credentials: false
+      - name: Resolve pinned independent ProofMesh-Verifier revision
+        id: verifier
+        run: |
+          sha=$(jq -er '.verifier.commit | select(test("^[0-9a-f]{40}$"))' engine/tests/cross_repo/workbenches-v1.json)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: ProofMesh-org/ProofMesh-Verifier
+          ref: ${{ steps.verifier.outputs.sha }}
+          path: independent-verifier
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install musl toolchain for static Linux pm-worker
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      # Stable promotion belongs to Engine after its production checks. A Client
+      # merge must be testable before the corresponding public image exists.
+      - name: Build the pinned participant candidate for integration tests
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          image=$(awk '$1=="image:" {print $2}' engine/deploy/verifier/compose.yml)
+          cargo build --release --locked --manifest-path independent-verifier/Cargo.toml \
+            --target x86_64-unknown-linux-musl -p pm-worker --bin pm-worker
+          bin="independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker"
+          mkdir -p "$RUNNER_TEMP/worker/amd64"
+          install -m 0755 "$bin" "$RUNNER_TEMP/worker/amd64/pm-worker"
+          install -m 0555 engine/deploy/verifier/participant-entrypoint.sh \
+            "$RUNNER_TEMP/worker/participant-entrypoint.sh"
+          docker build --network=none --build-arg TARGETARCH=amd64 \
+            -f engine/deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
+      - name: Exercise the packaged client with real v4 Host, Lean and Mathlib
+        run: |
+          set -euo pipefail
+          cmp engine/deploy/verifier/compose.yml proofmesh_client/installers/compose.yml
+          python -m pip install 'psycopg[binary]>=3.2'
+          python -m proofmesh_client.bundle dist
+          python scripts/check_bundle.py dist
+          cargo build --locked --manifest-path engine/rust/Cargo.toml -p pm-host --bin pm-host
+          cargo build --locked --manifest-path independent-verifier/Cargo.toml --bin pm-verifier-server
+          image=$(awk '$1=="image:" {print $2}' engine/deploy/verifier/compose.yml)
+          python engine/scripts/e2e_participant.py --host engine/rust/target/debug/pm-host \
+            --fallback fallback --client dist/client.pyz \
+            --verifier-server independent-verifier/target/debug/pm-verifier-server \
+            --image "$image"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: tested-dist
+          path: dist/
+          if-no-files-found: error

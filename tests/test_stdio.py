@@ -197,3 +197,156 @@ def test_async_verification_and_exact_submit_retry(fake_host, ok):
             proc.stdin.close()
             assert proc.wait(timeout=10) == 0
         assert any(m["params"]["name"] == "save_checkpoint" for m in host.mcp_calls) == (not ok)
+
+
+def test_refused_calls_refund_budget_and_tools_change_notifies(fake_host):
+    with fake_host as host:
+        proc = _proxy(host.origin, "--max-calls", "1")
+        try:
+            _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            request = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                       "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}}
+            host.mode = "rate_limit"
+            query = {**request, "params": {"name": "list_tasks", "arguments": {}}}
+            assert _call(proc, query)["error"]["code"] == -32013
+            for mode, code in [("maintenance", -32012), ("upgrade", -32011)]:
+                host.mode = mode
+                assert _call(proc, request)["error"]["code"] == code
+            host.mode = "ok"
+            host.tools_hash = "hash-2"
+            assert "result" in _call(proc, request)
+            proc.stdin.close()
+            proc.wait(timeout=10)
+            assert json.loads(proc.stdout.read())["method"] == "notifications/tools/list_changed"
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=10)
+
+
+def test_budget_allows_final_exploration_handoff_with_attribution(fake_host):
+    with fake_host as host:
+        proc = _proxy(host.origin, "--max-calls", "0")
+        try:
+            blocked = _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                   "params": {"name": "claim_exploration", "arguments": {"work_id": 7, "agent_id": "a1"}}})
+            assert blocked["error"]["code"] == -32010
+            assert "handoff" in blocked["error"]["message"]
+
+            obs = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                               "params": {"name": "publish_exploration", "arguments": {
+                                   "work_id": 7, "agent_id": "a1", "epoch": 1, "category": "observation", "content": "hi"}}})
+            assert obs["error"]["code"] == -32010
+
+            handoff = _call(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                   "params": {"name": "publish_exploration", "arguments": {
+                                       "work_id": 7, "agent_id": "a1", "epoch": 1, "category": "handoff",
+                                       "content": "summary", "tokens_used": 120, "model_id": "m-a", "harness": "cli"}}})
+            assert "result" in handoff
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=10)
+
+
+def test_v4_orthogonal_tools_budget_and_lease_tracking(fake_host):
+    fake_host.tool_results["decompose_node"] = {"ok": True}
+    with fake_host as host:
+        proc = _proxy(host.origin, "--max-calls", "2", "--auto-release")
+
+        def call(name, arguments):
+            return _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                "params": {"name": name, "arguments": arguments}})
+
+        try:
+            assert "result" in call("claim_node", {"agent_id": "a1"})
+            assert "result" in call("decompose_node", {"mode": "refinement", "agent_id": "a1", "node_id": "n1", "lease_epoch": 3})
+            # Budget is now exhausted (2/2): budgeted v4 orthogonal mutations are blocked, read-only actions pass.
+            assert call("manage_lease", {"action": "renew", "node_id": "n1"})["error"]["code"] == -32010
+            assert call("decompose_node", {"mode": "skeleton", "node_id": "n1"})["error"]["code"] == -32010
+            assert call("submit_proof", {"mode": "draft", "node_id": "n1", "proof_body": "by decide"})["error"]["code"] == -32010
+            assert call("manage_task", {"action": "create"})["error"]["code"] == -32010
+            assert call("replan_node", {"action": "execute"})["error"]["code"] == -32010
+            assert "result" in call("manage_lease", {"action": "status", "node_id": "n1"})
+            assert "result" in call("replan_node", {"action": "list"})
+            assert "result" in call("list_work", {"view": "open_nodes"})
+        finally:
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
+        # decompose_node(refinement) released the claim, so --auto-release must not send save_checkpoint.
+        assert not any((m.get("params") or {}).get("name") == "save_checkpoint" for m in host.mcp_calls)
+
+
+def test_v4_submit_proof_draft_and_retired_draft_unblocks_final_submit():
+    tracker = LeaseTracker()
+    claim_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
+        {"node_id": "n1", "lease_epoch": 5, "dispatched": True})}]}}
+    tracker.observe("claim_node", {"agent_id": "a1"}, claim_reply)
+    submit = {"agent_id": "a1", "node_id": "n1", "lease_epoch": 5,
+              "submission_id": "sub-1", "proof_body": "by decide", "mode": "final"}
+    assert not tracker.allow_submit(submit)
+
+    # Canonical submit_proof(mode="draft") returning retired unlocks final submit for the active claim.
+    retired_reply = {"result": {"isError": True, "content": [
+        {"type": "text", "text": "verify_draft has been retired on this Host"}]}}
+    tracker.observe("submit_proof", {"mode": "draft", "agent_id": "a1", "node_id": "n1", "proof_body": "by decide"}, retired_reply)
+    assert tracker.draft_retired is True
+    assert tracker.allow_submit(submit)
+    assert not tracker.allow_submit({**submit, "proof_body": "   "})
+    assert not tracker.allow_submit({**submit, "lease_epoch": 99})
+
+    # Canonical decompose_node(mode="skeleton") tracks kept_claim like submit_skeleton.
+    skel_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
+        {"ok": True, "kept_claim": {"node_id": "n1_child", "lease_epoch": 6}})}]}}
+    tracker.observe("decompose_node", {"mode": "skeleton", "agent_id": "a1", "node_id": "n1", "lease_epoch": 5}, skel_reply)
+    assert ("a1", "n1") not in tracker.claims
+    assert tracker.claims[("a1", "n1_child")]["lease_epoch"] == 6
+
+
+def test_claim_without_agent_id_tracks_claimed_by_across_explicit_and_implicit_calls(fake_host):
+    # Regression: claim_node without agent_id receives claimed_by from Host; both
+    # explicit agent_id=claimed_by and implicit (omitted) agent_id must match the lease.
+    claim_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
+        {"node_id": "n1", "lease_epoch": 7, "dispatched": True, "claimed_by": "member-1"})}]}}
+    assert claim_window("claim_node", {}, claim_reply) == {
+        "node_id": "n1", "lease_epoch": 7, "agent_id": "member-1",
+    }
+
+    tracker = LeaseTracker()
+    tracker.observe("claim_node", {}, claim_reply)
+    assert tracker.claims[("member-1", "n1")]["lease_epoch"] == 7
+
+    # Draft verified without agent_id unlocks final submit with explicit agent_id=claimed_by
+    ok_reply = {"result": {"content": [{"type": "text", "text": json.dumps({"ok": True})}]}}
+    tracker.observe("submit_proof", {"mode": "draft", "node_id": "n1", "proof_body": "by decide"}, ok_reply)
+    assert tracker.allow_submit({
+        "node_id": "n1", "agent_id": "member-1", "lease_epoch": 7,
+        "submission_id": "sub-1", "proof_body": "by decide",
+    })
+    assert tracker.allow_submit({
+        "node_id": "n1", "lease_epoch": 7,
+        "submission_id": "sub-1", "proof_body": "by decide",
+    })
+    # Different explicit agent_id must NOT match member-1's claim.
+    assert not tracker.allow_submit({
+        "node_id": "n1", "agent_id": "other-agent", "lease_epoch": 7,
+        "submission_id": "sub-1", "proof_body": "by decide",
+    })
+
+    # Releasing via save_checkpoint(agent_id="member-1", release=True) clears the tracked lease.
+    tracker.observe("save_checkpoint", {"node_id": "n1", "agent_id": "member-1", "lease_epoch": 7, "release": True}, ok_reply)
+    assert not tracker.claims
+
+    # End-to-end proxy test: claim without agent_id, release with claimed_by -> no duplicate auto-release.
+    fake_host.tool_results["claim_node"] = {"node_id": "n1", "lease_epoch": 7, "dispatched": True, "claimed_by": "member-1"}
+    with fake_host as host:
+        proc = _proxy(host.origin, "--auto-release")
+        try:
+            _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": "claim_node", "arguments": {}}})
+            _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                         "params": {"name": "save_checkpoint", "arguments": {
+                             "node_id": "n1", "agent_id": "member-1", "lease_epoch": 7, "release": True}}})
+        finally:
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
+        releases = [m for m in host.mcp_calls if (m.get("params") or {}).get("name") == "save_checkpoint"]
+        assert len(releases) == 1

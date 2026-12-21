@@ -1,12 +1,7 @@
-"""Line-delimited MCP proxy over HTTP, with local client-side budgets.
-
-This is the remote half of the old ``proofmesh.mcp_stdio``. It imports only
-stdlib and this package: no database, service, verifier or Host modules. The
-local ``--db`` mode is delegated to an installed Engine distribution.
-"""
+"""Line-delimited remote MCP proxy with local budgets and lease tracking."""
 
 import argparse
-from http.client import IncompleteRead
+from http.client import HTTPException, IncompleteRead
 import hashlib
 import json
 import math
@@ -16,29 +11,44 @@ import signal
 import sys
 import time
 import uuid
-from contextlib import ExitStack
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request
 
-from .http_transport import build_opener, open_query
+from .http_transport import build_opener
 
-MAINTENANCE_ERROR = "host_maintenance"
-MAINTENANCE_MESSAGE = "Host is under maintenance."
-HOST_UPGRADE_MESSAGE = "Host upgrade in progress"
-MAINTENANCE_RPC_CODE = -32012
-
+POLL_TOOLS = ("get_task_overview", "get_cluster_verifiers", "get_leaderboard", "get_dispatch_queue", "list_tasks",
+              "get_task_summary", "list_exploration", "list_notes", "list_open_nodes", "list_active_leases",
+              "get_lease_status", "list_replan_proposals", "search_verified_lemmas", "list_global_notices",
+              "search_toolkit_catalog", "search_success_cases", "check_route_barriers", "read_exploration_context")
 BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft", "submit_refinement",
-                  "submit_skeleton", "create_task", "replan_node", "claim_exploration", "claim_next_exploration",
-                  "renew_exploration", "delegate_exploration", "check_exploration",
+                  "submit_skeleton", "decompose_node", "create_task", "replan_node", "claim_exploration",
+                  "claim_next_exploration", "renew_exploration", "delegate_exploration", "check_exploration",
                   "submit_exploration_candidate", "guide_exploration_node", "apply_exploration_candidate",
                   "review_exploration_candidate", "resolve_exploration")
-FINAL_HANDOFF_FIELDS = {"work_id", "agent_id", "epoch", "content", "category", "tokens_used"}
+FINAL_HANDOFF_FIELDS = {"work_id", "agent_id", "epoch", "content", "category", "tokens_used", "model_id", "harness"}
 BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(release=True) or report_failure and stop"
 RESEARCH_BUDGET_MESSAGE = "Local participant budget exceeded; publish a final exploration handoff and stop"
 CLAIM_TOOLS = ("claim_node", "claim_next_node", "submit_skeleton")
-TERMINAL_TOOLS = ("submit_proof", "submit_refinement", "submit_skeleton", "report_failure")
+TERMINAL_TOOLS = ("submit_proof", "submit_refinement", "submit_skeleton", "decompose_node", "report_failure")
+
+
+_ORTHO = {
+    "list_work": (None, "list_tasks"), "inspect_task": (None, "get_task_summary"), "search_knowledge": (None, "search_verified_lemmas"),
+    "manage_lease": ("action", {"renew": "renew_lease", "status": "get_lease_status", "list": "list_active_leases"}),
+    "submit_proof": ("mode", {"draft": "verify_draft"}), "manage_task": ("action", {"create": "create_task"}),
+    "decompose_node": ("mode", {"skeleton": "submit_skeleton", "refinement": "submit_refinement"}),
+    "replan_node": ("action", {"list": "list_replan_proposals", "propose": "propose_replan"}),
+    "task_notes": ("action", {"list": "list_notes"}), "notices": ("action", {"list": "list_global_notices"}),
+}
+
+
+def resolve_tool(name, arguments):
+    spec = _ORTHO.get(name)
+    if not spec:
+        return name
+    return spec[1].get(arguments.get(spec[0]) if isinstance(arguments, dict) else None, name) if spec[0] else spec[1]
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -46,19 +56,31 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def error(rpc_id, code, message):
-    return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
+opener = build_opener(NoRedirect())
 
 
-def maintenance_error(message, *, http_status=None):
-    if not isinstance(message, dict) or "id" not in message:
+def error(request, code, message, **fields):
+    if isinstance(request, dict) and "id" not in request:
         return None
-    reply = error(message.get("id"), MAINTENANCE_RPC_CODE, MAINTENANCE_MESSAGE)
-    details = {"error": MAINTENANCE_ERROR}
-    if http_status is not None:
-        details["http_status"] = http_status
-    reply["error"]["data"] = details
-    return reply
+    rpc_id = request.get("id") if isinstance(request, dict) else None
+    return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message, **fields}}
+
+
+def open_query(request, timeout, *, retryable):
+    """Only replay an explicitly allowed read once, within its original timeout."""
+    deadline = time.monotonic() + timeout
+    try:
+        return opener.open(request, timeout=timeout)
+    except HTTPError as exc:
+        delay = (exc.headers or {}).get("Retry-After", "").strip()
+        if exc.code != 429 or not retryable or not re.fullmatch("0?[12]", delay) or deadline - time.monotonic() <= int(delay):
+            raise
+        exc.close()
+        time.sleep(int(delay))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise
+    return opener.open(request, timeout=remaining)
 
 
 def budget_exceeded_message(args, started, calls, research=False):
@@ -74,35 +96,32 @@ def budget_exceeded_message(args, started, calls, research=False):
 
 
 def request_succeeded(response):
-    if not isinstance(response, dict) or "error" in response:
-        return False
-    result = response.get("result")
-    return isinstance(result, dict) and not result.get("isError")
+    result = response.get("result") if isinstance(response, dict) else None
+    return isinstance(result, dict) and "error" not in response and not result.get("isError")
+
+
+def tool_data(response):
+    try:
+        return json.loads(response["result"]["content"][0]["text"])
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
 
 
 def claim_window(name, arguments, response):
     """Return the node lease carried by a claim reply, if the reply grants one."""
+    name = resolve_tool(name, arguments)
     if name not in CLAIM_TOOLS or not request_succeeded(response):
         return None
-    content = response["result"].get("content")
-    if not isinstance(content, list) or not content or not isinstance(content[0], dict):
-        return None
-    try:
-        data = json.loads(content[0].get("text", ""))
-    except (TypeError, ValueError):
-        return None
+    data = tool_data(response)
     if name == "submit_skeleton":
         data = data.get("kept_claim") if isinstance(data, dict) else None
     if not isinstance(data, dict) or data.get("dispatched") is False:
         return None
     node_id, epoch = data.get("node_id"), data.get("lease_epoch")
-    agent_id = arguments.get("agent_id") if isinstance(arguments, dict) else None
+    agent_id = (arguments.get("agent_id") if isinstance(arguments, dict) else None) or data.get("claimed_by")
     if not isinstance(node_id, str) or type(epoch) is not int or (agent_id is not None and not isinstance(agent_id, str)):
         return None
-    claim = {"node_id": node_id, "lease_epoch": epoch}
-    if agent_id is not None:
-        claim["agent_id"] = agent_id
-    return claim
+    return {"node_id": node_id, "lease_epoch": epoch, **({"agent_id": agent_id} if agent_id is not None else {})}
 
 
 def digest_args(value):
@@ -113,14 +132,18 @@ class LeaseTracker:
     """Track verified drafts and durable submission receipts inside one proxy process."""
 
     def __init__(self):
-        self.claims = {}
-        self.verified = {}
-        self.receipts = set()
-        self.pending = {}
+        self.claims, self.verified, self.receipts, self.pending, self.draft_retired = {}, {}, set(), {}, False
 
     @staticmethod
     def key(args):
         return args.get("agent_id"), args.get("node_id")
+
+    def resolve_key(self, args):
+        key = self.key(args)
+        if key in self.claims or args.get("agent_id") is not None:
+            return key
+        matches = [k for k in self.claims if k[1] == key[1]]
+        return matches[0] if len(matches) == 1 else key
 
     def allow_submit(self, args):
         if not isinstance(args, dict) or not args.get("submission_id") or type(args.get("lease_epoch")) is not int:
@@ -129,18 +152,23 @@ class LeaseTracker:
             return True
         if not isinstance(args.get("node_id"), str) or not isinstance(args.get("agent_id", ""), str):
             return False
-        key = self.key(args)
-        return (self.claims.get(key, {}).get("lease_epoch") == args["lease_epoch"]
-                and digest_args([args.get("proof_body"), args.get("helpers", "")]) in self.verified.get(key, ()))
+        key = self.resolve_key(args)
+        verified = (self.draft_retired and isinstance(args.get("proof_body"), str) and bool(args["proof_body"].strip())
+                    or digest_args([args.get("proof_body"), args.get("helpers", "")]) in self.verified.get(key, ()))
+        return self.claims.get(key, {}).get("lease_epoch") == args["lease_epoch"] and verified
 
     def observe(self, name, args, response):
-        if not isinstance(args, dict) or not request_succeeded(response):
+        if not isinstance(args, dict):
+            return
+        name = resolve_tool(name, args)
+        if name == "verify_draft" and isinstance(response, dict):
+            res = response.get("result")
+            if isinstance(res, dict) and res.get("isError") and "retired" in json.dumps(res.get("content", "")).lower():
+                self.draft_retired = True
+        if not request_succeeded(response):
             return
         if name in ("verify_draft", "submit_proof", "get_verification_job"):
-            try:
-                data = json.loads(response["result"]["content"][0]["text"])
-            except (IndexError, KeyError, TypeError, ValueError):
-                return
+            data = tool_data(response)
             if not isinstance(data, dict):
                 return
             if name == "get_verification_job":
@@ -153,7 +181,7 @@ class LeaseTracker:
                 name, args = original
                 data = data.get("result") or {}
             elif data.get("pending"):
-                claim = self.claims.get(self.key(args))
+                claim = self.claims.get(self.resolve_key(args))
                 job_id = data.get("job_id")
                 if claim and isinstance(job_id, str):
                     # Bind a result polled later to the lease at enqueue time.
@@ -161,7 +189,7 @@ class LeaseTracker:
                 return
             if not isinstance(data, dict) or not data.get("ok"):
                 return
-        key = self.key(args)
+        key = self.resolve_key(args)
         current = self.claims.get(key)
         if current and args.get("lease_epoch", current["lease_epoch"]) == current["lease_epoch"]:
             if name == "verify_draft":
@@ -179,8 +207,13 @@ class LeaseTracker:
             self.claims[key] = claim
 
 
-POLL_TOOLS = ("get_task_overview", "get_cluster_verifiers", "get_leaderboard",
-              "get_dispatch_queue", "list_tasks", "get_task_summary")
+def error_json(exc):
+    try:
+        payload = exc.read(1025) if exc.fp else b""
+        body = json.loads(payload) if len(payload) <= 1024 else None
+    except (HTTPException, OSError, ValueError, RecursionError):
+        return {}
+    return body if isinstance(body, dict) else {}
 
 
 def remote(url, token, message, timeout=1100):
@@ -190,61 +223,35 @@ def remote(url, token, message, timeout=1100):
     req = Request(url, data=json.dumps(message).encode(), headers=headers)
     params = message.get("params") if isinstance(message, dict) else None
     polling = (isinstance(params, dict) and message.get("method") == "tools/call"
-               and "id" in message and params.get("name") in POLL_TOOLS)
+               and "id" in message and resolve_tool(params.get("name"), params.get("arguments")) in POLL_TOOLS)
     try:
-        response = open_query(build_opener(NoRedirect()), req, timeout=timeout, retryable=polling)
+        response = open_query(req, timeout, retryable=polling)
     except HTTPError as exc:
-        if exc.code == 429 and polling:
-            with exc:
-                delay = exc.headers.get("Retry-After", "") if exc.headers else ""
-            reply = error(message["id"], -32013, "Query rate limit exceeded")
-            details = {"http_status": 429}
-            if re.fullmatch(r"[0-9]{1,9}", delay):
-                details["retry_after_seconds"] = int(delay)
-            reply["error"]["data"] = details
-            return reply, {"version": None, "tools_hash": None, "query_refused": True}
-        if exc.code != 503:
-            raise
+        details = {"http_status": exc.code}
         with exc:
-            payload = exc.read(1025)
-            if len(payload) > 1024:
+            body = error_json(exc) if exc.code in (429, 503) else {}
+            if exc.code == 429 and body.get("error") == "compression required":
+                code, reason, details["error"] = -32013, "Compression required; send Accept-Encoding: gzip", "compression_required"
+            elif exc.code == 429 and polling:
+                code, reason = -32013, "Query rate limit exceeded"
+            elif exc.code == 503 and body.get("error") == "host_maintenance":
+                code, reason, details["error"] = -32012, "Host is under maintenance.", "host_maintenance"
+            elif exc.code == 503 and body == {"error": "Host upgrade in progress"}:
+                code, reason = -32011, body["error"]
+            else:
                 raise
-            try:
-                length = int(exc.headers.get("Content-Length", ""))
-            except ValueError:
-                length = 0
-            if not exc.headers.get("Transfer-Encoding") and length > len(payload):
-                raise IncompleteRead(payload, length - len(payload)) from exc
-            try:
-                body = json.loads(payload)
-            except (ValueError, RecursionError):
-                body = None
-        if isinstance(body, dict) and body.get("error") == MAINTENANCE_ERROR:
-            return (maintenance_error(message, http_status=503),
-                    {"version": None, "tools_hash": None, "maintenance_refused": True})
-        if body == {"error": HOST_UPGRADE_MESSAGE}:
-            reply = None
-            if not isinstance(message, dict) or "id" in message:
-                reply = error(message.get("id") if isinstance(message, dict) else None,
-                              -32011, HOST_UPGRADE_MESSAGE)
-                details = {"http_status": 503}
-                delay = exc.headers.get("Retry-After", "")
-                if re.fullmatch(r"[0-9]{1,9}", delay):
-                    details["retry_after_seconds"] = int(delay)
-                reply["error"]["data"] = details
-            return reply, {"version": None, "tools_hash": None, "upgrade_refused": True}
-        raise
+            if code != -32012 and re.fullmatch(r"[0-9]{1,9}", delay := (exc.headers or {}).get("Retry-After", "").strip()):
+                details["retry_after_seconds"] = int(delay)
+        reply = error(message, code, reason, data=details)
+        return reply, {"version": None, "tools_hash": None, "refused": True}
     with response:
         meta = {"version": response.headers.get("X-ProofMesh-Version"),
                 "tools_hash": response.headers.get("X-ProofMesh-Tools-Hash")}
         return (None if response.status == 202 else json.load(response)), meta
 
 
-_TOKEN_ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-
-
 def token_env_name(value):
-    if not _TOKEN_ENV.fullmatch(value or ""):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value or ""):
         raise argparse.ArgumentTypeError("--token-env must be an ASCII shell identifier")
     return value
 
@@ -275,36 +282,37 @@ def mcp_url(value):
     return value
 
 
+def add_credentials(parser):
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--token", default=None)
+    group.add_argument("--token-env", default="PROOFMESH_TOKEN", type=token_env_name,
+                        help="environment variable holding the member token")
+    group.add_argument("--token-file", type=Path,
+                        help="read the member token from a private file instead of the environment")
+
+
+def credential(args):
+    if args.token_file is not None:
+        return read_token_file(args.token_file)
+    return args.token if args.token is not None else os.getenv(args.token_env)
+
+
 def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description="Proxy line-delimited MCP to a ProofMesh Host.")
     parser.add_argument("--url", required=True, help="Host base URL or full /mcp endpoint")
-    parser.add_argument("--token", default=None)
-    parser.add_argument("--token-env", default="PROOFMESH_TOKEN", type=token_env_name,
-                        help="environment variable holding the member token")
-    parser.add_argument("--token-file", type=Path,
-                        help="read the member token from a private file instead of the environment")
-    parser.add_argument("--agent-slot", type=int, help="attach this client to an enabled Prover slot")
+    add_credentials(parser)
     parser.add_argument("--max-minutes", type=float, default=os.getenv("PROOFMESH_MAX_MINUTES"))
     parser.add_argument("--max-calls", type=int, default=os.getenv("PROOFMESH_MAX_CALLS"))
     parser.add_argument("--auto-release", action="store_true",
                         default=os.getenv("PROOFMESH_AUTO_RELEASE") == "1",
                         help="release an active node lease with save_checkpoint(release=True) when the proxy exits")
-    parser.add_argument("--allow-agent-approve-replan", action="store_true",
-                        default=os.getenv("PROOFMESH_ALLOW_AGENT_APPROVE_REPLAN") == "1")
     args = parser.parse_args(argv)
     if args.max_minutes is not None and (not math.isfinite(args.max_minutes) or args.max_minutes < 0):
         parser.error("--max-minutes must be finite and non-negative")
     if args.max_calls is not None and args.max_calls < 0:
         parser.error("--max-calls must be non-negative")
-    if args.token_file is not None:
-        try:
-            args.token = read_token_file(args.token_file)
-        except ValueError as exc:
-            parser.error(str(exc))
-    elif args.token is None:
-        args.token = os.getenv(args.token_env)
     try:
+        args.token = credential(args)
         args.url = mcp_url(args.url)
     except ValueError as exc:
         parser.error(str(exc))
@@ -312,7 +320,6 @@ def main(argv=None):
     calls = 0
     last_tools_hash = None
     leases = LeaseTracker()
-    lifecycle = ExitStack()
 
     def terminate(signum, frame):
         raise SystemExit(0)
@@ -323,14 +330,6 @@ def main(argv=None):
         except (ValueError, OSError):
             pass
     try:
-        if args.agent_slot is not None:
-            from .provider import stdio_slot
-            if not args.url or not args.token:
-                parser.error("--agent-slot needs --url and a named member token")
-            try:
-                args.token = lifecycle.enter_context(stdio_slot(args.url, args.token, args.agent_slot))
-            except (ValueError, OSError) as exc:
-                parser.error(f"failed to attach Prover slot: {exc}")
         for line in sys.stdin.buffer:
             notify = False
             tool_call = False
@@ -352,31 +351,29 @@ def main(argv=None):
                         if capped and isinstance(params, dict):
                             name = params.get("name")
                             arguments = params.get("arguments")
+                            resolved = resolve_tool(name, arguments)
                             handoff = (isinstance(arguments, dict) and arguments.get("category") == "handoff"
                                        and FINAL_HANDOFF_FIELDS.issuperset(arguments))
-                            blocked = (name in BUDGETED_TOOLS
-                                       or (name == "publish_exploration" and not handoff)
-                                       or (name == "submit_proof" and not leases.allow_submit(arguments)))
+                            blocked = (resolved in BUDGETED_TOOLS
+                                       or (resolved == "publish_exploration" and not handoff)
+                                       or (resolved == "submit_proof" and not leases.allow_submit(arguments)))
                     if blocked:
                         budget_message = budget_exceeded_message(args, started, calls, "exploration" in str(name))
-                        response = error(message["id"], -32010, budget_message) if "id" in message else None
+                        response = error(message, -32010, budget_message)
                     else:
                         response, meta = remote(args.url, args.token, message)
-                        if tool_call and (meta.get("upgrade_refused") or meta.get("maintenance_refused")
-                                          or meta.get("query_refused")):
+                        if tool_call and meta.get("refused"):
                             calls -= 1
                         tools_hash = meta["tools_hash"]
                         if tools_hash:
                             listed = isinstance(message, dict) and message.get("method") == "tools/list"
                             notify = last_tools_hash is not None and tools_hash != last_tools_hash and not listed
                             last_tools_hash = tools_hash
-                except (OSError, ValueError, URLError, IncompleteRead) as exc:
-                    print(f"Proxy error: {exc}", file=sys.stderr)
+                except (OSError, ValueError, URLError, HTTPException) as exc:
+                    print(f"Proxy error: {type(exc).__name__}", file=sys.stderr)
                     detail = ("Incomplete HTTP response; request outcome unknown"
                               if isinstance(exc, IncompleteRead) else "Proxy request failed")
-                    response = (None if isinstance(message, dict) and "id" not in message
-                                else error(message.get("id") if isinstance(message, dict) else None,
-                                           -32603, detail))
+                    response = error(message, -32603, detail)
             if tool_call and isinstance(params, dict):
                 leases.observe(params.get("name"), params.get("arguments", {}), response)
             if response is not None:
@@ -399,9 +396,8 @@ def main(argv=None):
                 reply, _ = remote(args.url, args.token, message, timeout=15)
                 if not request_succeeded(reply):
                     print("Auto-release rejected for", active_claim["node_id"], file=sys.stderr)
-            except (OSError, ValueError, URLError, IncompleteRead) as exc:
-                print(f"Auto-release failed: {exc}", file=sys.stderr)
-        lifecycle.close()
+            except (OSError, ValueError, URLError, HTTPException) as exc:
+                print(f"Auto-release failed: {type(exc).__name__}", file=sys.stderr)
 
 
 if __name__ == "__main__":

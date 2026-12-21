@@ -1,37 +1,15 @@
 # ProofMesh Client 仓库约定
 
-- Python 3.11+ 标准库是唯一运行时依赖。pytest 仅用于开发。
-- `proofmesh_client` 是成员客户端包；**不要导入 Engine 的 `proofmesh` 包**。
-  客户端只通过 HTTP/MCP 消费 Host。
-- 客户端不打开数据库、不实现 Host、不包含 Verifier、Worker 或页面。Host 持有
-  schema、证明状态、成员权限和协议。
-- `proofmesh_client/stdio.py` 必须保持 Engine-free；CI 会检查导入隔离。
-- Client 不提供 `--db` 本地模式；`proofmesh-mcp-stdio` 只接受 `--url`。
-- profile 目录哈希输入 `[host, member, role]`、`profile.json` 字段、keyring slot、
-  DPAPI 格式、systemd unit 和 Windows 计划任务名称都是兼容面，改动需要迁移方案。
-- `client.pyz`、`client.pyz.sha256`、`install.sh`、`install.ps1`、`client-bundle.json`
-  和 `client-catalog.json` 必须从干净检出构建。Host 的
-  `--client-artifacts-dir`/静态发布目录提供四个稳定路径；`client-bundle.json`
-  可选，缺失时 Client 按 `client.pyz.sha256` 做内容哈希热更新。
-- 组件账本 `components.json` 只记录路径、版本、服务名和哈希，不记录明文 token。
-- Worker 是 Engine 制品；Client 只按 `worker-bundle.json` 下载/校验/注册独立服务，
-  不把 Worker 代码打进 `client.pyz`。
-- 测试只用 fake Host 和公开玩具题。禁止提交真实令牌、设备凭据、KProof、租约或
-  未核验证明。
+- Python 3.11+，运行时仅标准库。pytest 只用于开发。不得导入 Engine 包、访问数据库或提供 --db 模式。
+- 成员 CLI 只有 mcp、login、doctor、api。客户端保留协议转发、预算与租约保护、设备授权、配置说明和分发。
+- 禁止新增 Agent 适配表、路径探测、配置改写和回滚器、后台服务管理、模型启动参数、Prover 提示词或 Host REST 报表封装。允许输出供用户复制的通用 MCP 配置说明。
+- Verifier 生命周期属于 Engine。不得把 Worker 代码装进 client.pyz。保留脚本按需调用 Engine 部署入口的能力。
+- 不提交真实凭据、KProof、未核验证明、租约或工作目录。使用 fake Host 和公开玩具题。
+- 保留契约 1、设备派生向量、标准输入输出协议和私有凭据权限。兼容性变更需同步迁移与回退说明。
+- PR 聚焦单一议题，部分覆盖用 Refs。附 pytest、构建、隔离运行和相关的 Engine 冒烟证据。
 
-## 版本发布流程
+## 发布
 
-1. `proofmesh_client/__init__.py` 的 `__version__` 与 `pyproject.toml` 的 `version`
-   在同一提交改为同一版本。
-2. tag `vX.Y.Z` 必须打在包含全部发布内容的提交上。
-3. 发布前从干净检出运行 `pytest -q`、`python -m proofmesh_client.bundle dist`，并核对
-   `client-bundle.json` 与 `client.pyz.sha256` 一致。
-4. 在 GitHub Release 上传 `client.pyz`、摘要、安装脚本、catalog 和 manifest，并置为
-   Latest。
-5. 记录支持的 Host 契约版本和 Engine 版本窗口。
-
-## PR
-
-- 一个 PR 聚焦一个 Issue；标题用 `<type>(<scope>): <简短说明>`。
-- 部分完成写 `Refs ProofMesh-org/ProofMesh#275`，完整覆盖才写 `Closes`。
-- PR 正文记录 `pytest -q` 和 `client.pyz` 冒烟结果。
+1. 同一提交更新 pyproject.toml 和 proofmesh_client/__init__.py。干净检出按 CONTRIBUTING.md 验证，确认矩阵、导入隔离、engine-smoke 和目标部署的设备登录通过。
+2. 在包含全部内容的提交打 vX.Y.Z 标签。发布流程生成草稿，检查 5 个附件、版本和迁移说明。
+3. 验证 Host 实际下载、脚本替换、Web 引导、Verifier 部署与回滚后再公开 Release 并设为 Latest，记录已测版本组合。
