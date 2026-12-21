@@ -1,7 +1,7 @@
 # Participant image with precompiled Lean and Mathlib, amd64 + arm64.
 services:
   verifier:
-    image: ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.0.0
+    image: ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.1.0
     init: true
     restart: unless-stopped
     tmpfs: [/tmp:mode=1777]
@@ -9,7 +9,11 @@ services:
       PM_VERIFY_URL: ${PM_VERIFY_URL:?missing independent verifier URL}
       PM_VERIFY_WORKER_TOKEN: ${PM_VERIFY_WORKER_TOKEN:?missing verifier worker credential}
       PM_VERIFY_WORKER_ID: ${PM_VERIFY_WORKER_ID:?missing verifier worker id}
-      PM_VERIFY_PLANS: ${PM_VERIFY_PLANS:-/verify/plans}
+      # Leave PM_VERIFY_PLANS empty by default. The entrypoint derives the
+      # local Lean baseline so the Worker can fetch data-only payloads from a
+      # remote verifier without receiving executable or workspace paths.
+      PM_VERIFY_PLANS: ${PM_VERIFY_PLANS:-}
+      PM_VERIFY_LEAN_MEMORY_MB: ${PM_VERIFY_LEAN_MEMORY_MB:-1024}
       PM_VERIFY_HEARTBEAT_FILE: ${PM_VERIFY_HEARTBEAT_FILE:-/tmp/proofmesh-heartbeat}
       HOME: /tmp
     command: [--service]
