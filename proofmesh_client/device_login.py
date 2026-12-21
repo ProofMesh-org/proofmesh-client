@@ -157,17 +157,17 @@ def login(args):
     if args.token_out and (install or len(roles) != 1): raise ValueError("--token-out requires one explicit login role")
     if args.token_out and args.token_out.expanduser().exists(): raise ValueError("凭据文件已存在，请指定新的 --token-out 路径")
     if install:
-        print("已选  " + "、".join(mode.title() for mode in MODES if mode in modes))
-        print(f"\n[1/3] 检查环境\n  Python {sys.version.split()[0]} 可用")
+        print("已选  " + "、".join(mode.title() for mode in MODES if mode in modes), flush=True)
+        print(f"\n[1/3] 检查环境\n  Python {sys.version.split()[0]} 可用", flush=True)
         if "verifier" in modes:
             preflight_verifier(url)
-        print("[2/3] 检查设备授权")
+        print("[2/3] 检查设备授权", flush=True)
     paths = device_paths(args, url, install, roles)
     if not install:
         for path in paths.values():
             print(path)
         return
-    print("[3/3] 安装与检查")
+    print("[3/3] 安装与检查", flush=True)
     if args.publish:
         source = Path(sys.argv[0]).absolute()
         if not source.name.startswith(".client-"): raise ValueError("无法识别安装脚本下载的临时文件")
@@ -286,6 +286,7 @@ def device_paths(args, url, install, roles):
                 atomic_write(paths[role], issued[role]["token"] + "\n", replace=role in expired)
             except OSError as exc:
                 raise ValueError(f"设备已授权但无法写入 {paths[role]}，请核对设备并重新授权") from exc
+        if install: print(f"已通过 GitHub 授权并签发凭据（成员 {member}：{', '.join(s['role'] for s in pending)}）。", flush=True)
     return paths
 
 
@@ -380,6 +381,7 @@ def install_verifier(url, path):
     worker = _draft_enroll(url, token)["worker_id"]
     if not isinstance(worker, str) or not worker.isascii() or not worker.isalnum() or len(worker) > 64:
         raise ValueError("无效的草稿节点编号")
+    print(f"已确认草稿节点注册（{worker[:12]}…），正在准备容器...", flush=True)
     # Keep the administrator's Compose template intact; only this overlay adds draft secrets.
     compose, overlay = path.with_name("participant.yml"), path.with_name("participant.override.yml")
     atomic_write(compose, "".join(l for l in COMPOSE.splitlines(True) if not l.lstrip().startswith("PM_VERIFY_WORKER_TOKEN:")))

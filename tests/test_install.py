@@ -54,6 +54,7 @@ def test_verifier_uses_one_grant_and_only_prover_calls_mcp(home, fake_host, monk
     assert launched == ["draft_verifier.token"]
     assert {p.stem for p in home.rglob("*.token")} == set(roles)
     assert "pmt_" not in output and "pm_device_" not in output
+    assert "已通过 GitHub 授权并签发凭据" in output
     if selection == "all":
         assert "已跳过 Planner" in output and "共用" in output and "/api/v4/projects" in output
         assert "当前未开放探索工单认领" not in output
@@ -193,6 +194,7 @@ def test_compose_must_receive_verified_probe(home, monkeypatch, capsys, ready):
     if ready:
         device_login.install_verifier("https://example.org", path)
         out = capsys.readouterr().out
+        assert "已确认草稿节点注册" in out
         assert "docker compose -p pm-draft-" in out and "logs -f" in out and "down" in out
         assert token not in out
     else:
@@ -200,6 +202,7 @@ def test_compose_must_receive_verified_probe(home, monkeypatch, capsys, ready):
             device_login.install_verifier("https://example.org", path)
     assert len(calls) == 2
     assert [c[2] if c[1] == "image" else c[-1] if "pull" in c else "up" for c in cmds] == ["inspect", "pull", "up"]
+    assert "PM_VERIFY_LEAN_MEMORY_MB:-8192" in (home / "participant.yml").read_text()
     overlay = json.loads((home / "participant.override.yml").read_text())
     assert overlay["services"]["verifier"]["healthcheck"]["start_period"] == "180s"
     script = overlay["services"]["verifier"]["entrypoint"][2]
