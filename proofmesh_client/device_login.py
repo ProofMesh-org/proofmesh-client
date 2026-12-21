@@ -12,8 +12,8 @@ import sys
 import time
 import uuid
 from http.client import HTTPException
-from importlib.resources import files
 from pathlib import Path
+from pkgutil import get_data
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request
@@ -23,9 +23,10 @@ from .util import atomic_write
 from .validation import validate_host_url
 
 VERIFIER_DEVICES = {"draft_verifier", "trusted_verifier"}
-ASSETS = files("proofmesh_client").joinpath("installers")
-COMPOSE = ASSETS.joinpath("compose.yml").read_text(encoding="utf-8")
-PARTICIPANT = ASSETS.joinpath("participant.sh").read_text(encoding="utf-8")
+# Read before --publish renames the zipapp. Keeping a zipfile.Path open
+# would lock the temporary archive on Windows and prevent os.replace.
+COMPOSE = get_data("proofmesh_client", "installers/compose.yml").decode("utf-8")
+PARTICIPANT = get_data("proofmesh_client", "installers/participant.sh").decode("utf-8").replace("\r\n", "\n")
 VERIFIER_NOTICE = "请使用菜单 4 通过 Docker 接入草稿验证。独立可信服务见 https://github.com/ProofMesh-org/ProofMesh-Verifier"
 MODES = ("prover", "researcher", "planner", "verifier")
 MENU = """你想怎样参与？（可多选）
