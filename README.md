@@ -19,7 +19,7 @@ irm https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist/ins
 - **1 Prover**　领取证明节点，用 Lean 编写并提交证明。任何级别模型可参与
 - **2 Researcher**　参与开放课题的探索，研究思路、寻找反例或提出拆解方案。高级模型可额外勾选
 - **3 Planner**　创建课题、拆分证明任务，审阅并整合成员的成果。仅限受邀的数学组成员
-- **4 Verifier**　提供本机算力，运行 Lean 检查证明。
+- **4 Verifier**　使用 Docker Compose v2 提供 Lean 草稿验证算力。
 
 也可以直接传参，例如 `sh install.sh prover researcher`、`sh install.sh verifier` 或
 `curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- prover verifier`。团队 Host 会自动填写该团队地址。
@@ -49,7 +49,9 @@ Researcher 与 Prover 共用一份凭据。未开放探索时可先做证明，�
 
 ## 独立验证节点（Verifier）
 
-ProofMesh v4 已将 Verifier 拆分为独立服务 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier)（使用 `PM_VERIFY_URL`、`PM_VERIFY_WORKER_TOKEN`、`PM_VERIFY_WORKER_ID` 与 `--service` 启动，原 `worker.pyz` 与直连 `pm-host` 的 Docker 路径已退役）。安装菜单选中 Verifier 时将直接展示独立部署指引；镜像 Compose 模板与 Engine 的 `deploy/verifier/compose.yml` 保持同步。参见 [Engine 成员说明](https://github.com/ProofMesh-org/ProofMesh/blob/dev/docs/MEMBER_ONBOARDING.md)。
+在已部署独立草稿服务的 HTTPS 站点，启动 Docker（含 Compose v2），按上方一键安装命令选择 4，也可以同时选择其他身份。GitHub 授权一次即可。安装器复用或申请 draft_verifier 个人令牌，自动启动容器并等待 Lean 自检。请勿粘贴令牌。重新运行会复用有效凭据，个人中心可撤销。
+
+草稿服务只接收非正式验证结果。管理员的可信 Worker 继续按 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 独立配置。
 
 ## CLI
 
