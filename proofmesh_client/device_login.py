@@ -208,16 +208,11 @@ def device_paths(args, url, install, roles):
             return reused
         raise
     issued = account.get("issued")
-    if issued is None and account.get("device_token_version") == 1:
-        setup = account["setup_token"]
-        account = request(url, "/auth/github/account", setup, b"{}")
-        if account.get("pending") and not account.get("member_id"):
-            raise ValueError("旧成员绑定申请正在等待管理员核准，请勿重复加入")
-        allowed = set(available_roles(account["roles"]) + worker_roles(account["roles"]))
-    elif isinstance(issued, dict) and issued.keys() <= request_roles:
-        allowed = set(issued)
-    else:
+    if account.get("device_token_version") == 1:
+        raise ValueError("已停止支持 v1 设备激活，请联系管理员升级 Host 以签发设备 PAT 后重新登录")
+    if not isinstance(issued, dict) or not issued.keys() <= request_roles:
         raise ValueError("Host 返回的设备授权结果不匹配")
+    allowed = set(issued)
     member = account.get("member_id")
     if not member:
         raise ValueError(f"请在 {url}/account 核对成员身份")
@@ -243,32 +238,24 @@ def device_paths(args, url, install, roles):
         if path.is_symlink() or (path.exists() and not install):
             raise ValueError(f"{path} 已存在，请另选路径")
         if path.exists() and valid_device(url, path, member, role, expired):
-            if issued is not None:
-                extra = issued[role]
-                request(url, "/api/me/tokens/" + quote(extra["token_id"], safe="") + "/revoke", extra["token"], b"{}")
+            extra = issued[role]
+            request(url, "/api/me/tokens/" + quote(extra["token_id"], safe="") + "/revoke", extra["token"], b"{}")
             continue
-        pending.append({"role": role, "name": args.name})
+        pending.append(role)
     if pending:
-        legacy = issued is None
-        if legacy:
-            payload = json.dumps({"devices": pending}).encode()
-            issued = request(url, "/auth/github/device/activate", setup, payload)
-        for spec in pending:
-            role = spec["role"]
+        for role in pending:
             device = issued[role]
             if (device["role"] != role or device.get("member_id") != member
-                    or (legacy and device["token"] != enrollment_token(setup, role, args.name))
-                    or (not legacy and not device["token"].startswith("pmt_"))):
+                    or not device["token"].startswith("pmt_")):
                 raise ValueError("Host 返回的设备凭据不匹配")
-        for spec in pending:
-            role = spec["role"]
+        for role in pending:
             try:
                 if role in expired and stdio.read_token_file(paths[role]) != expired[role]:
                     raise ValueError("凭据文件已变化，请重新运行安装脚本")
                 atomic_write(paths[role], issued[role]["token"] + "\n", replace=role in expired)
             except OSError as exc:
                 raise ValueError(f"设备已授权但无法写入 {paths[role]}，请核对设备并重新授权") from exc
-        if install: print(f"已通过 GitHub 授权并签发凭据（成员 {member}：{', '.join(s['role'] for s in pending)}）。", flush=True)
+        if install: print(f"已通过 GitHub 授权并签发凭据（成员 {member}：{', '.join(pending)}）。", flush=True)
     return paths
 
 

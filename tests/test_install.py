@@ -60,11 +60,8 @@ def test_verifier_uses_one_grant_and_only_prover_calls_mcp(home, fake_host, monk
         assert "当前未开放探索工单认领" not in output
 
 
-@pytest.mark.parametrize("pat", [True, False])
-def test_no_planner_grant_no_activation(home, fake_host, capsys, pat):
-    fake_host.roles = ["prover"]
-    if pat:
-        fake_host.device_pats = {}
+def test_no_planner_grant_no_activation(home, fake_host, capsys):
+    fake_host.device_pats = {}
     with fake_host as host:
         assert cli.main(["login", "--url", host.origin, "--install", "3"]) == 1
     assert not any(path in ("/api/github/join", "/auth/github/device/activate") for _, path, _ in host.requests)
@@ -74,28 +71,15 @@ def test_no_planner_grant_no_activation(home, fake_host, capsys, pat):
     assert "管理员" in captured.out + captured.err
 
 
-def test_legacy_setup_only_activates_existing_grants(home, fake_host, monkeypatch, capsys):
-    fake_host.roles = ["prover"]
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+@pytest.mark.parametrize("args", [["--install", "1", "3"], ["--role", "prover"]])
+def test_legacy_setup_rejected_without_followup_requests(home, fake_host, capsys, args):
+    fake_host.device_pats = None
     with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 0
-    assert "/api/github/join" not in [path for _, path, _ in host.requests]
-    assert [d["role"] for _, path, data in host.requests if path.endswith("/activate")
-            for d in data["devices"]] == ["prover"]
-    assert [p.stem for p in home.rglob("*.token")] == ["prover"]
-    output = capsys.readouterr().out
-    assert "已跳过 Planner" in output and "邀请码" not in output and SETUP_TOKEN not in output
-
-
-def test_pending_legacy_account_never_joins_or_activates(home, monkeypatch, capsys):
-    monkeypatch.setattr(device_login, "authorize", lambda *_: {"device_token_version": 1, "setup_token": SETUP_TOKEN})
-    def pending(url, path, token, data):
-        assert path == "/auth/github/account"
-        return {"pending": "m1"}
-    monkeypatch.setattr(device_login, "request", pending)
-    assert cli.main(["login", "--url", "https://example.org", "--install", "1"]) == 1
-    assert "等待管理员核准" in capsys.readouterr().err
+        assert cli.main(["login", "--url", host.origin, *args]) == 1
+    assert [path for _, path, _ in host.requests] == ["/auth/github/device/start", "/auth/github/device/poll"]
     assert not list(home.rglob("*.token"))
+    output = capsys.readouterr()
+    assert "升级 Host" in output.err and SETUP_TOKEN not in output.out + output.err
 
 
 @pytest.mark.parametrize("extra", [["--install", "verifier", "--direct"], ["--role", "trusted_verifier"]])
@@ -107,12 +91,7 @@ def test_verifier_shows_independent_service_migration_guide(home, fake_host, cap
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX installer")
-@pytest.mark.parametrize("pat", [True, False])
-def test_real_installer_and_generated_command(home, fake_host, tmp_path, pat):
-    if pat:
-        import secrets
-        fake_host.device_pats = {"prover": {"role": "prover", "member_id": "m1",
-                                             "token": "pmt_" + secrets.token_urlsafe(32)}}
+def test_real_installer_and_generated_command(home, fake_host, tmp_path):
     fake_host.bundle = tmp_path / "dist"
     bundle.build(fake_host.bundle)
     with fake_host as host:
@@ -137,14 +116,15 @@ def test_real_installer_and_generated_command(home, fake_host, tmp_path, pat):
 
 def test_login_never_clobbers_existing_token(home, fake_host):
     token = home / "prover.token"
-    fake_host.roles = ["prover"]
+    original = fake_host.device_pats["prover"]["token"]
     with fake_host as host:
         argv = ["login", "--role", "prover", "--name", "laptop-1", "--url", host.origin,
                 "--token-out", str(token)]
         assert cli.main(argv) == 0
+        fake_host.device_pats["prover"]["token"] = "pmt_new"
         assert cli.main(argv) == 1
-    assert token.read_text().strip() == device_login.enrollment_token(SETUP_TOKEN, "prover", "laptop-1")
-    assert sum(path.endswith("/activate") for _, path, _ in host.requests) == 1
+    assert token.read_text().strip() == original
+    assert not any(path.endswith("/activate") for _, path, _ in host.requests)
 
 
 def test_granted_planner_separate_mcp_and_no_private_values(home, fake_host, capsys):
@@ -164,21 +144,12 @@ def test_reinstall_reuses_prover_without_rotation(home, fake_host, capsys):
         first = next(home.rglob("prover.token"))
         initial = first.read_bytes()
         assert cli.main(args + ["1", "3"]) == 0
-    activations = [data["devices"] for _, path, data in host.requests if path.endswith("/activate")]
-    assert [[entry["role"] for entry in devices] for devices in activations] == [["prover"], ["planner"]]
+    assert [data["roles"] for _, path, data in host.requests if path.endswith("/start")] == [["prover"], ["planner"]]
     assert first.read_bytes() == initial
 
 
-def test_wrong_activation_never_publishes_partial_batch(home, fake_host, monkeypatch):
-    real = device_login.request
-
-    def mismatch(url, path, *args, **kwargs):
-        response = real(url, path, *args, **kwargs)
-        if path.endswith("/activate"):
-            response["prover"]["token"] = "wrong"
-        return response
-
-    monkeypatch.setattr(device_login, "request", mismatch)
+def test_wrong_pat_never_publishes_partial_batch(home, fake_host):
+    fake_host.device_pats["prover"]["token"] = "wrong"
     with fake_host as host:
         assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 1
     assert not list(home.rglob("*.token"))
@@ -277,7 +248,7 @@ def test_powershell_install_and_reinstall(home, fake_host):
             subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
                             "-File", str(installer), "1", "2"], timeout=40, check=True)
             assert (home / "ProofMesh/v3/client.pyz").read_bytes() == (host.bundle / "client.pyz").read_bytes()
-    assert sum(path.endswith("/activate") for _, path, _ in host.requests) == 1
+    assert sum(path.endswith("/start") for _, path, _ in host.requests) == 1
 
 
 def test_reinstall_checks_saved_device_before_signin(home, fake_host):
@@ -306,10 +277,11 @@ def test_reinstall_preserves_credentials_on_host_error_and_refreshes_revoked(hom
         assert cli.main(args) == 1
         assert token.read_bytes() == original
         assert not any(path.startswith("/auth/") for _, path, _ in host.requests)
+        fake_host.device_pats["prover"]["token"] = "pmt_rotated"
         host.get_results["/api/health"] = (401, {})
         assert cli.main(args) == 0
         assert token.read_bytes() != original
-        assert any(path.endswith("/activate") for _, path, _ in host.requests)
+        assert any(path.endswith("/poll") for _, path, _ in host.requests)
 
 
 def test_reinstall_never_guesses_between_accounts(home, fake_host):
