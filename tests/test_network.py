@@ -53,42 +53,23 @@ def bad_proxy_server():
 
 @pytest.fixture
 def forwarding_proxy_server():
-    """Minimal HTTP forwarding proxy that relays GET/POST to the target URL."""
+    """Minimal local HTTP proxy stub that responds OK directly without outbound requests."""
     hits = []
 
-    class RelayProxy(BaseHTTPRequestHandler):
+    class StubProxy(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
-        def _relay(self):
+        def do_GET(self):
             hits.append(self.path)
-            length = int(self.headers.get("Content-Length", "0") or 0)
-            body = self.rfile.read(length) if length else None
-            headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "proxy-connection", "connection")}
-            req = urllib.request.Request(self.path, data=body, headers=headers, method=self.command)
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            try:
-                with opener.open(req, timeout=5) as resp:
-                    payload = resp.read()
-                    self.send_response(resp.status)
-                    for k, v in resp.headers.items():
-                        if k.lower() not in ("transfer-encoding", "connection"):
-                            self.send_header(k, v)
-                    self.end_headers()
-                    self.wfile.write(payload)
-            except urllib.error.HTTPError as exc:
-                payload = exc.read()
-                self.send_response(exc.code)
-                for k, v in exc.headers.items():
-                    if k.lower() not in ("transfer-encoding", "connection"):
-                        self.send_header(k, v)
-                self.end_headers()
-                self.wfile.write(payload)
+            payload = b'{"version":"4.0.0"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
 
-        do_GET = _relay
-        do_POST = _relay
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), RelayProxy) as srv:
+    with ThreadingHTTPServer(("127.0.0.1", 0), StubProxy) as srv:
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:
@@ -305,3 +286,88 @@ def test_install_sh_falls_back_to_direct_when_proxy_broken(tmp_path, fake_host):
 def test_http_transport_pool_timeout_and_direct_proxy_override():
     assert http_transport._DEFAULT_POOL.timeout == 20
     assert http_transport.CONNECT_TIMEOUT == 10.0
+
+
+@pytest.mark.parametrize(("status", "headers", "expected_error", "expected_snippet"), [
+    (401, {}, "unauthorized", "HTTP 401"),
+    (403, {}, "forbidden", "HTTP 403"),
+    (404, {}, "not_found", "HTTP 404"),
+    (429, {"Retry-After": "45"}, "rate_limited", "retry after 45s"),
+    (500, {}, "server_error", "HTTP 500"),
+    (502, {}, "server_error", "HTTP 502"),
+])
+def test_mcp_stdio_surfaces_structured_http_errors_without_leaking_token(status, headers, expected_error, expected_snippet):
+    secret = "pmt_super_secret_token_should_never_echo"
+
+    class StatusServer(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+            body = json.dumps({"error": f"raw {secret}"}).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+    root = Path(__file__).resolve().parents[1]
+    with ThreadingHTTPServer(("127.0.0.1", 0), StatusServer) as srv:
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "proofmesh_client.stdio",
+                 "--url", f"http://127.0.0.1:{srv.server_port}/mcp", "--token", secret],
+                cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, bufsize=1,
+            )
+            try:
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                                             "params": {"name": "claim_node", "arguments": {}}}) + "\n")
+                proc.stdin.flush()
+                reply = json.loads(proc.stdout.readline())
+            finally:
+                proc.stdin.close()
+                stderr = proc.stderr.read()
+                assert proc.wait(timeout=10) == 0
+            err = reply["error"]
+            assert err["code"] == -32603
+            assert expected_snippet in err["message"]
+            assert err["data"]["http_status"] == status
+            assert err["data"]["error"] == expected_error
+            if status == 429:
+                assert err["data"]["retry_after_seconds"] == 45
+            assert secret not in json.dumps(reply) and secret not in stderr
+            assert f"HTTP {status}" in stderr
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=5)
+
+
+def test_mcp_stdio_network_error_includes_reason_and_diagnostics():
+    dead_port = _unused_port()
+    root = Path(__file__).resolve().parents[1]
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "proofmesh_client.stdio",
+         "--url", f"http://127.0.0.1:{dead_port}/mcp", "--token", "tok", "--proxy", "direct"],
+        cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, bufsize=1,
+    )
+    try:
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 9, "method": "initialize", "params": {}}) + "\n")
+        proc.stdin.flush()
+        reply = json.loads(proc.stdout.readline())
+    finally:
+        proc.stdin.close()
+        stderr = proc.stderr.read()
+        assert proc.wait(timeout=10) == 0
+    err = reply["error"]
+    assert err["code"] == -32603
+    assert "reason" in err["data"] and err["data"]["reason"]
+    assert "连接被拒绝" in err["message"] or "doctor" in err["message"]
+    assert "Proxy error:" in stderr

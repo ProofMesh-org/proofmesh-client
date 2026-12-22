@@ -76,7 +76,14 @@ def main(argv=None):
         with exc:
             note = " (compression required)" if exc.code == 429 and stdio.error_json(exc).get("error") == "compression required" else ""
         wait = f"; retry after {delay}s" if exc.code == 429 and delay.isascii() and delay.isdigit() else ""
-        print(f"Host HTTP {exc.code}{note}{wait}", file=sys.stderr)
+        extra = ""
+        if exc.code == 401:
+            extra = " (请核对站点和凭据来源，使用 doctor 检查，必要时重新授权)"
+        elif exc.code == 403:
+            extra = " (当前凭据无权访问该接口或角色)"
+        elif exc.code == 404:
+            extra = " (请核对 --url 与路径)"
+        print(f"Host HTTP {exc.code}{note}{wait}{extra}", file=sys.stderr)
     except HTTPException as exc:
         if getattr(args, "url", None):
             print(f"{args.command} failed: {network.format_network_error(exc, args.url, active_mode=stdio.active_proxy_mode)}", file=sys.stderr)

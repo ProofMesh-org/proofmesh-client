@@ -346,6 +346,10 @@ def finish_install(url, paths, modes, proxy=None):
             print(f"{role} 的 MCP 代理已连通 Host。")
             if role == "prover" and "researcher" in modes:
                 print("Researcher 与 Prover 共用此连接，研究项目请访问 /api/v4/projects。")
+        except HTTPError as exc:
+            exc.close()
+            print(f"{role} 的 MCP 检查失败（HTTP {exc.code}），请检查网络和设备授权。", file=sys.stderr)
+            failed = True
         except (HTTPException, OSError, ValueError, KeyError, TypeError):
             print(f"{role} 的 MCP 检查失败，请检查网络和设备授权。", file=sys.stderr)
             failed = True

@@ -234,6 +234,36 @@ def error_json(exc):
     return body if isinstance(body, dict) else {}
 
 
+def http_error_details(exc):
+    """Map an unmapped Host HTTPError to a safe JSON-RPC message and data dict."""
+    code = exc.code
+    delay = (exc.headers or {}).get("Retry-After", "").strip()
+    retry = int(delay) if re.fullmatch(r"[0-9]{1,9}", delay) else None
+    data = {"http_status": code}
+    if code == 401:
+        data["error"] = "unauthorized"
+        msg = "Host HTTP 401 (unauthorized): check Host URL and token source; run doctor and reauthorize if needed"
+    elif code == 403:
+        data["error"] = "forbidden"
+        msg = "Host HTTP 403 (forbidden): current credential lacks permission for this endpoint or role"
+    elif code == 404:
+        data["error"] = "not_found"
+        msg = "Host HTTP 404 (not found): check --url points to the Host /mcp endpoint"
+    elif code == 429:
+        data["error"] = "rate_limited"
+        if retry is not None:
+            data["retry_after_seconds"] = retry
+        msg = f"Host HTTP 429 (rate limited); retry after {retry}s" if retry is not None else "Host HTTP 429 (rate limited)"
+    elif 500 <= code < 600:
+        data["error"] = "server_error"
+        if retry is not None:
+            data["retry_after_seconds"] = retry
+        msg = f"Host HTTP {code} (server error)"
+    else:
+        msg = f"Host HTTP {code}"
+    return msg, data
+
+
 def remote(url, token, message, timeout=1100):
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     if token:
@@ -397,12 +427,20 @@ def main(argv=None):
                             listed = isinstance(message, dict) and message.get("method") == "tools/list"
                             notify = last_tools_hash is not None and tools_hash != last_tools_hash and not listed
                             last_tools_hash = tools_hash
+                except HTTPError as exc:
+                    detail, data = http_error_details(exc)
+                    try:
+                        exc.close()
+                    except OSError:
+                        pass
+                    print(f"Proxy error: HTTPError - {detail}", file=sys.stderr)
+                    response = error(message, -32603, detail, data=data)
                 except (OSError, ValueError, URLError, HTTPException) as exc:
                     hint = network.format_network_error(exc, args.url, active_mode=active_proxy_mode)
                     print(f"Proxy error: {type(exc).__name__} - {hint}", file=sys.stderr)
                     detail = ("Incomplete HTTP response; request outcome unknown"
                               if isinstance(exc, IncompleteRead) else f"Proxy request failed: {hint}")
-                    response = error(message, -32603, detail)
+                    response = error(message, -32603, detail, data={"reason": type(exc).__name__})
             if tool_call and isinstance(params, dict):
                 leases.observe(params.get("name"), params.get("arguments", {}), response)
             if response is not None:
