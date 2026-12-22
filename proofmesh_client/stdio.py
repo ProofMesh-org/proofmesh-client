@@ -1,16 +1,7 @@
 """Line-delimited remote MCP proxy with local budgets and lease tracking."""
 
-import argparse
+import argparse, hashlib, json, math, os, re, signal, sys, time, uuid
 from http.client import HTTPException, IncompleteRead
-import hashlib
-import json
-import math
-import os
-import re
-import signal
-import sys
-import time
-import uuid
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -92,6 +83,8 @@ def open_query(request, timeout, *, retryable):
     except HTTPError as exc:
         delay = (exc.headers or {}).get("Retry-After", "").strip()
         if exc.code != 429 or not retryable or not re.fullmatch("0?[12]", delay) or deadline - time.monotonic() <= int(delay):
+            raise
+        if http_error_details(exc)[1]["error"] == "compression_required":
             raise
         exc.close()
         time.sleep(int(delay))
@@ -226,12 +219,16 @@ class LeaseTracker:
 
 
 def error_json(exc):
+    # Retry policy and the final diagnostic share a single bounded body read.
+    if hasattr(exc, "_proofmesh_json"):
+        return exc._proofmesh_json
     try:
         payload = exc.read(1025) if exc.fp else b""
         body = json.loads(payload) if len(payload) <= 1024 else None
     except (HTTPException, OSError, ValueError, RecursionError):
         return {}
-    return body if isinstance(body, dict) else {}
+    exc._proofmesh_json = body if isinstance(body, dict) else {}
+    return exc._proofmesh_json
 
 
 def http_error_details(exc):
@@ -249,6 +246,9 @@ def http_error_details(exc):
     elif code == 404:
         data["error"] = "not_found"
         msg = "Host HTTP 404 (not found): check --url points to the Host /mcp endpoint"
+    elif code == 429 and error_json(exc).get("error") == "compression required":
+        data["error"] = "compression_required"
+        msg = "Host HTTP 429 (compression required): check proxy forwarding of Accept-Encoding: gzip and response decoding"
     elif code == 429:
         data["error"] = "rate_limited"
         if retry is not None:
@@ -277,9 +277,10 @@ def remote(url, token, message, timeout=1100):
     except HTTPError as exc:
         details = {"http_status": exc.code}
         with exc:
-            body = error_json(exc) if exc.code in (429, 503) else {}
-            if exc.code == 429 and body.get("error") == "compression required":
-                code, reason, details["error"] = -32013, "Compression required; send Accept-Encoding: gzip", "compression_required"
+            body = error_json(exc) if exc.code == 503 else {}
+            reason, mapped = http_error_details(exc)
+            if exc.code == 401 or mapped.get("error") == "compression_required":
+                code, details = (-32603 if exc.code == 401 else -32013), mapped
             elif exc.code == 429 and polling:
                 code, reason = -32013, "Query rate limit exceeded"
             elif exc.code == 503 and body.get("error") == "host_maintenance":
@@ -288,7 +289,7 @@ def remote(url, token, message, timeout=1100):
                 code, reason = -32011, body["error"]
             else:
                 raise
-            if code != -32012 and re.fullmatch(r"[0-9]{1,9}", delay := (exc.headers or {}).get("Retry-After", "").strip()):
+            if "error" not in details and re.fullmatch(r"[0-9]{1,9}", delay := (exc.headers or {}).get("Retry-After", "").strip()):
                 details["retry_after_seconds"] = int(delay)
         reply = error(message, code, reason, data=details)
         return reply, {"version": None, "tools_hash": None, "refused": True}
