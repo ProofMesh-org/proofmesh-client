@@ -356,7 +356,7 @@ def test_mcp_stdio_network_error_includes_reason_and_diagnostics():
         [sys.executable, "-m", "proofmesh_client.stdio",
          "--url", f"http://127.0.0.1:{dead_port}/mcp", "--token", "tok", "--proxy", "direct"],
         cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, bufsize=1,
+        encoding="utf-8", bufsize=1, env={**os.environ, "PYTHONIOENCODING": "utf-8"},
     )
     try:
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 9, "method": "initialize", "params": {}}) + "\n")
