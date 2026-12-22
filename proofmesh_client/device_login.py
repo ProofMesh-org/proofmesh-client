@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
-from . import __version__, stdio
+from . import __version__, network, stdio
 from .util import atomic_write
 from .validation import validate_host_url
 
@@ -159,9 +159,17 @@ def login(args):
     if install:
         print("已选  " + "、".join(mode.title() for mode in MODES if mode in modes), flush=True)
         print(f"\n[1/3] 检查环境\n  Python {sys.version.split()[0]} 可用", flush=True)
+        net = stdio.configure_network(
+            url,
+            getattr(args, "proxy", None),
+            quiet=False,
+            always_probe=not network.is_loopback(url),
+        )
         if "verifier" in modes:
             preflight_verifier(url)
         print("[2/3] 检查设备授权", flush=True)
+    else:
+        net = stdio.configure_network(url, getattr(args, "proxy", None), quiet=True)
     paths = device_paths(args, url, install, roles)
     if not install:
         for path in paths.values():
@@ -173,7 +181,7 @@ def login(args):
         if not source.name.startswith(".client-"): raise ValueError("无法识别安装脚本下载的临时文件")
         os.replace(source, target := source.with_name("client.pyz"))
         sys.argv[0] = str(target)
-    return finish_install(url, paths, modes)
+    return finish_install(url, paths, modes, proxy=net.pinned_arg)
 
 
 def valid_device(url, path, member, role, expired=None):
@@ -295,12 +303,15 @@ def client_command():
     return [sys.executable, "-I", str(client)] if client.suffix == ".pyz" else ["proofmesh-client"]
 
 
-def show_config(url, role, path):
+def show_config(url, role, path, proxy=None):
     name = "proofmesh-planner" if role == "planner" else "proofmesh"
     if ".dev" in __version__:
         name += "-dev"
     command, *argv = client_command()
-    argv += ["mcp", "--url", url + "/mcp", "--token-file", str(path)]
+    argv += ["mcp", "--url", url + "/mcp"]
+    if proxy:
+        argv += ["--proxy", proxy]
+    argv += ["--token-file", str(path)]
     join = subprocess.list2cmdline if os.name == "nt" else shlex.join
     print(f"""
 方式一：手动配置 MCP
@@ -321,7 +332,7 @@ args：{json.dumps(argv, ensure_ascii=False)}
 ---------------- 复制结束 ----------------""")
 
 
-def finish_install(url, paths, modes):
+def finish_install(url, paths, modes, proxy=None):
     failed = False
     agents = {role: path for role, path in paths.items() if role not in VERIFIER_DEVICES}
     for role, path in agents.items():
@@ -341,7 +352,7 @@ def finish_install(url, paths, modes):
     if agents:
         print("客户端安装完成。请选择一种方式接入你的 Agent。")
     for role, path in agents.items():
-        show_config(url, role, path)
+        show_config(url, role, path, proxy=proxy)
     if "draft_verifier" in paths:
         install_verifier(url, paths["draft_verifier"])
     return int(failed)
@@ -420,6 +431,7 @@ def add_login(commands):
     parser.add_argument("--name", default="v3-" + uuid.uuid4().hex[:12])
     parser.add_argument("--token-out", type=Path)
     parser.add_argument("--reauthorize", action="store_true", help="sign in again to switch GitHub accounts")
+    parser.add_argument("--proxy", default=None, help="network proxy mode: auto, direct, system, or http(s)://host:port")
     parser.add_argument("--direct", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--publish", action="store_true", help=argparse.SUPPRESS)
     roles = parser.add_mutually_exclusive_group()
