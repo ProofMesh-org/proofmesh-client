@@ -20,7 +20,7 @@ def doctor(url, token):
         if health.get("ok") is not True:
             raise ValueError("/api/health failed")
         print("/api/health OK")
-        runtime = device_login.request(url, "/api/runtime", token)
+        runtime = device_login.request(url, "/api/runtime", None if health.get("role") in device_login.VERIFIER_DEVICES else token)
         if runtime.get("service") != "ProofMesh":
             raise ValueError("/api/runtime failed")
         print("/api/runtime OK")

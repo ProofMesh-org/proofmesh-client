@@ -15,7 +15,7 @@ echo "Draft verifier started ($PM_VERIFY_URL)"
 idle=0
 while true; do
     if ! reply=$(printf 'Authorization: Bearer %s\n' "$PM_VERIFY_WORKER_TOKEN" |
-        curl --silent --show-error --max-time 20 --max-filesize 2097152 --proto '=https' \
+        curl --silent --show-error --compressed --max-time 20 --max-filesize 2097152 --proto '=https' \
             --header @- --header 'X-PM-Draft-Capabilities: client-memory-mb' --request POST "$PM_VERIFY_URL/v1/draft/plan" \
             --output /tmp/plan --write-out '%{http_code}:%header{x-plan-file}'); then
         sleep 10; continue
@@ -28,7 +28,7 @@ while true; do
             plan=$PM_VERIFY_PLANS/$name.json
             if grep -qE '(^|[^\\])"memory_mb"[[:space:]]*:' /tmp/plan; then m=''; else m='"memory_mb":8192,'; fi
             { printf '%s%s' "$prefix" "$m"; tail -c +2 /tmp/plan; } >"$plan"
-            if /usr/local/bin/pm-worker-entrypoint --service-once; then touch "$ready"; echo "Draft job completed"
+            if PM_VERIFY_HEARTBEAT_FILE=$([ -f "$ready" ] && echo "$ready" || echo /tmp/worker-loop) /usr/local/bin/pm-worker-entrypoint --service-once; then touch "$ready"; echo "Draft job completed"
             else echo "Draft job failed, retrying" >&2; sleep 10
             fi
             idle=0; unlink "$plan" ;;

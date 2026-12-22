@@ -493,3 +493,54 @@ def test_install_sh_falls_back_to_versioned_python311_plus(home, fake_host, tmp_
         result = subprocess.run(["sh", "-s", "--", "1"], input=script, env=env,
                                 capture_output=True, text=True, timeout=20, check=True)
     assert "prover 的 MCP 代理已连通 Host" in result.stdout
+
+
+def test_install_ps1_python_downloader_supports_gzip_and_blocks_redirects(tmp_path):
+    import gzip, hashlib, re
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    ps1 = (Path(__file__).resolve().parents[1] / "proofmesh_client/installers/install.ps1").read_text(encoding="utf-8")
+    snippet = re.search(r"'([^']+urllib\.request[^']+)'\s*\|\s*& \$python", ps1).group(1)
+    payload = b"PK\x03\x04fake-client-pyz-bytes"
+    digest = hashlib.sha256(payload).hexdigest().encode()
+    seen_encodings = []
+
+    class GzipServer(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            seen_encodings.append(self.headers.get("Accept-Encoding"))
+            if self.path == "/redir/client.pyz":
+                self.send_response(302)
+                self.send_header("Location", "/client.pyz")
+                self.end_headers()
+                return
+            raw = payload if self.path.endswith("/client.pyz") else digest
+            if "gzip" not in (self.headers.get("Accept-Encoding") or ""):
+                self.send_response(429)
+                self.end_headers()
+                return
+            body = gzip.compress(raw)
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    out_file = tmp_path / "downloaded.pyz"
+    with HTTPServer(("127.0.0.1", 0), GzipServer) as srv:
+        t = Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_port}"
+            subprocess.run([sys.executable, "-I", "-", base, str(out_file)],
+                           input=snippet, text=True, check=True, timeout=15)
+            assert out_file.read_bytes() == payload
+            assert seen_encodings == ["gzip", "gzip"]
+            redir = subprocess.run([sys.executable, "-I", "-", base + "/redir", str(tmp_path / "r.pyz")],
+                                   input=snippet, text=True, capture_output=True, timeout=15)
+            assert redir.returncode != 0
+        finally:
+            srv.shutdown()
