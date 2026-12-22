@@ -7,15 +7,16 @@ import sys
 from http.client import HTTPException
 from urllib.error import HTTPError
 
-from . import __version__, device_login, stdio
+from . import __version__, device_login, network, stdio
 from .validation import validate_host_url
 
 
-def doctor(url, token):
+def doctor(url, token, proxy=None):
     if sys.version_info < (3, 11):
         raise ValueError("Python 3.11+ required")
     print("Python", sys.version.split()[0])
     if url:
+        stdio.configure_network(url, proxy, diagnose=True)
         health = device_login.request(url, "/api/health", token)
         if health.get("ok") is not True:
             raise ValueError("/api/health failed")
@@ -44,6 +45,8 @@ def main(argv=None):
     api = commands.add_parser("api", help="send a JSON GET or POST to the Host")
     for command in (check, api):
         command.add_argument("--url", required=command is api)
+        command.add_argument("--proxy", default=None,
+                             help="network proxy mode: auto, direct, system, or http(s)://host:port")
         stdio.add_credentials(command)
     api.add_argument("path", metavar="PATH")
     api.add_argument("--data", metavar="JSON")
@@ -56,12 +59,13 @@ def main(argv=None):
             args.url = args.url.rstrip("/")
         token = stdio.credential(args)
         if args.command == "doctor":
-            doctor(args.url, token)
+            doctor(args.url, token, args.proxy)
         else:
             path = args.path
             if not path.startswith("/") or path.startswith("//") or "\\" in path or "#" in path:
                 raise ValueError("expected a Host-relative path starting with a single /")
             data = None if args.data is None else json.dumps(json.loads(args.data), allow_nan=False).encode()
+            stdio.configure_network(args.url, args.proxy, quiet=True)
             print(json.dumps(device_login.request(args.url, path, token, data), ensure_ascii=False))
         return 0
     except KeyboardInterrupt:
@@ -72,9 +76,26 @@ def main(argv=None):
         with exc:
             note = " (compression required)" if exc.code == 429 and stdio.error_json(exc).get("error") == "compression required" else ""
         wait = f"; retry after {delay}s" if exc.code == 429 and delay.isascii() and delay.isdigit() else ""
-        print(f"Host HTTP {exc.code}{note}{wait}", file=sys.stderr)
-    except (HTTPException, subprocess.SubprocessError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        extra = ""
+        if exc.code == 401:
+            extra = " (请核对站点和凭据来源，使用 doctor 检查，必要时重新授权)"
+        elif exc.code == 403:
+            extra = " (当前凭据无权访问该接口或角色)"
+        elif exc.code == 404:
+            extra = " (请核对 --url 与路径)"
+        print(f"Host HTTP {exc.code}{note}{wait}{extra}", file=sys.stderr)
+    except HTTPException as exc:
+        if getattr(args, "url", None):
+            print(f"{args.command} failed: {network.format_network_error(exc, args.url, active_mode=stdio.active_proxy_mode)}", file=sys.stderr)
+        else:
+            print(f"{args.command} failed: {type(exc).__name__}", file=sys.stderr)
+    except (subprocess.SubprocessError, KeyError, TypeError, json.JSONDecodeError) as exc:
         print(f"{args.command} failed: {type(exc).__name__}", file=sys.stderr)
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        if getattr(args, "url", None):
+            print(f"{args.command}: {network.format_network_error(exc, args.url, active_mode=stdio.active_proxy_mode)}", file=sys.stderr)
+        else:
+            print(f"{args.command}: {exc}", file=sys.stderr)
+    except ValueError as exc:
         print(f"{args.command}: {exc}", file=sys.stderr)
     return 1

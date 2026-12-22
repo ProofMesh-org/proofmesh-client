@@ -18,8 +18,25 @@ $dir = Join-Path $env:LOCALAPPDATA 'ProofMesh\v3'
 [IO.Directory]::CreateDirectory($dir) | Out-Null
 $tmp = Join-Path $dir ('.client-' + [IO.Path]::GetRandomFileName())
 try {
-    'import gzip,hashlib,pathlib,sys,urllib.request as u; R=type("R",(u.HTTPRedirectHandler,),{"redirect_request":lambda *a:(_ for _ in ()).throw(RuntimeError("redirect"))}); o=u.build_opener(R); f=lambda p:(lambda r:(lambda b:gzip.decompress(b) if r.headers.get("Content-Encoding","").lower()=="gzip" else b)(r.read()))(o.open(u.Request(sys.argv[1]+"/"+p,headers={"Accept-Encoding":"gzip"}),timeout=120)); d=f("client.pyz"); pathlib.Path(sys.argv[2]).write_bytes(d); sys.exit(0 if hashlib.sha256(d).hexdigest()==f("client.pyz.sha256").decode().strip() else "client.pyz checksum mismatch")' | & $python @opts -I - $artifacts $tmp
-    if ($LASTEXITCODE) { throw 'client.pyz checksum mismatch' }
+    'import gzip,hashlib,os,pathlib,sys,urllib.error as e,urllib.request as u
+R=type("R",(u.HTTPRedirectHandler,),{"redirect_request":lambda *a:(_ for _ in ()).throw(RuntimeError("redirect"))})
+def fetch(direct,t):
+    o=u.build_opener(u.ProxyHandler({}),R) if direct else u.build_opener(R)
+    def get(p):
+        with o.open(u.Request(sys.argv[1]+"/"+p,headers={"Accept-Encoding":"gzip"}),timeout=t) as r:
+            b=r.read()
+            return gzip.decompress(b) if r.headers.get("Content-Encoding","").lower()=="gzip" else b
+    return get("client.pyz"),get("client.pyz.sha256")
+force=os.environ.get("PROOFMESH_PROXY","").strip().lower()=="direct"
+try: d,s=fetch(force,120 if force or not u.getproxies() else 20)
+except e.HTTPError: raise
+except OSError as x:
+    if force or not u.getproxies(): raise
+    print(f"[ProofMesh] proxy download failed ({x}), retrying direct...",file=sys.stderr)
+    d,s=fetch(True,120)
+pathlib.Path(sys.argv[2]).write_bytes(d)
+sys.exit(0 if hashlib.sha256(d).hexdigest()==s.decode().strip() else "client.pyz checksum mismatch")' | & $python @opts -I - $artifacts $tmp
+    if ($LASTEXITCODE) { throw 'client.pyz download or checksum failed' }
     if ($Reauthorize) { $Roles = @($Roles) + '--reauthorize' }
     if ($Direct) { $Roles = @($Roles) + '--direct' }
     & $python @opts -I -X utf8 $tmp login --publish --url $origin --install @Roles

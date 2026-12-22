@@ -17,10 +17,13 @@ def _stale(conn):
     return bool(readable or errors)
 
 
+CONNECT_TIMEOUT = 10.0
+
+
 class ConnectionPool:
     """Bounded idle list, newest matching origin first. Never share in-flight sockets."""
 
-    def __init__(self, *, idle_timeout=45, max_per_host=8, max_total=32):
+    def __init__(self, *, idle_timeout=20, max_per_host=8, max_total=32):
         self.timeout = idle_timeout
         self.per_host = max_per_host
         self.total = max_total
@@ -130,8 +133,16 @@ class _KeepAlive:
         while True:
             reused = conn is not None
             if not reused:
-                conn = http_class(req.host, timeout=timeout, **options)
+                connect_timeout = min(timeout, CONNECT_TIMEOUT) if timeout is not None else CONNECT_TIMEOUT
+                conn = http_class(req.host, timeout=connect_timeout, **options)
             try:
+                if not reused:
+                    conn.connect()
+                    if conn.sock:
+                        try:
+                            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                        except OSError:
+                            pass
                 conn.timeout = timeout
                 if conn.sock:
                     conn.sock.settimeout(timeout)
@@ -156,8 +167,9 @@ class KeepAliveHTTPSHandler(_KeepAlive, urllib.request.HTTPSHandler):
     pass
 
 
-def build_opener(*handlers, pool=None):
+def build_opener(*handlers, pool=None, proxy_handler=None):
     http = KeepAliveHTTPHandler()
     https = KeepAliveHTTPSHandler()
     http.pool = https.pool = pool if pool is not None else _DEFAULT_POOL
-    return urllib.request.build_opener(http, https, *handlers)
+    chain = (proxy_handler, http, https, *handlers) if proxy_handler is not None else (http, https, *handlers)
+    return urllib.request.build_opener(*chain)

@@ -16,6 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request
 
+from . import network
 from .http_transport import build_opener
 
 POLL_TOOLS = ("get_task_overview", "get_cluster_verifiers", "get_leaderboard", "get_dispatch_queue", "list_tasks",
@@ -57,6 +58,23 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 opener = build_opener(NoRedirect())
+_owned_opener = opener
+active_proxy_mode = None
+
+
+def configure_network(url, mode=None, *, quiet=False, always_probe=False, diagnose=False, stream=None):
+    global opener, _owned_opener, active_proxy_mode
+    if opener is not _owned_opener and mode is None and not diagnose:
+        return network.NetworkSelection("auto", "system", None, None, opener)
+    if diagnose:
+        selection = network.diagnose_network(url, mode, extra_handlers=(NoRedirect(),), stream=stream)
+    else:
+        selection = network.preflight_and_select(
+            url, mode, extra_handlers=(NoRedirect(),), quiet=quiet, always_probe=always_probe, stream=stream
+        )
+    opener = _owned_opener = selection.opener
+    active_proxy_mode = selection.effective
+    return selection
 
 
 def error(request, code, message, **fields):
@@ -216,6 +234,36 @@ def error_json(exc):
     return body if isinstance(body, dict) else {}
 
 
+def http_error_details(exc):
+    """Map an unmapped Host HTTPError to a safe JSON-RPC message and data dict."""
+    code = exc.code
+    delay = (exc.headers or {}).get("Retry-After", "").strip()
+    retry = int(delay) if re.fullmatch(r"[0-9]{1,9}", delay) else None
+    data = {"http_status": code}
+    if code == 401:
+        data["error"] = "unauthorized"
+        msg = "Host HTTP 401 (unauthorized): check Host URL and token source; run doctor and reauthorize if needed"
+    elif code == 403:
+        data["error"] = "forbidden"
+        msg = "Host HTTP 403 (forbidden): current credential lacks permission for this endpoint or role"
+    elif code == 404:
+        data["error"] = "not_found"
+        msg = "Host HTTP 404 (not found): check --url points to the Host /mcp endpoint"
+    elif code == 429:
+        data["error"] = "rate_limited"
+        if retry is not None:
+            data["retry_after_seconds"] = retry
+        msg = f"Host HTTP 429 (rate limited); retry after {retry}s" if retry is not None else "Host HTTP 429 (rate limited)"
+    elif 500 <= code < 600:
+        data["error"] = "server_error"
+        if retry is not None:
+            data["retry_after_seconds"] = retry
+        msg = f"Host HTTP {code} (server error)"
+    else:
+        msg = f"Host HTTP {code}"
+    return msg, data
+
+
 def remote(url, token, message, timeout=1100):
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     if token:
@@ -301,6 +349,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Proxy line-delimited MCP to a ProofMesh Host.")
     parser.add_argument("--url", required=True, help="Host base URL or full /mcp endpoint")
     add_credentials(parser)
+    parser.add_argument("--proxy", default=None,
+                        help="network proxy mode: auto, direct, system, or http(s)://host:port")
     parser.add_argument("--max-minutes", type=float, default=os.getenv("PROOFMESH_MAX_MINUTES"))
     parser.add_argument("--max-calls", type=int, default=os.getenv("PROOFMESH_MAX_CALLS"))
     parser.add_argument("--auto-release", action="store_true",
@@ -314,8 +364,16 @@ def main(argv=None):
     try:
         args.token = credential(args)
         args.url = mcp_url(args.url)
+        if args.proxy is not None:
+            network.validate_proxy_mode(args.proxy)
     except ValueError as exc:
         parser.error(str(exc))
+    try:
+        selection = configure_network(args.url, args.proxy, quiet=True)
+        if selection.fallback_reason:
+            print(f"ProofMesh MCP: {selection.fallback_reason}，已自动切换直连", file=sys.stderr)
+    except ValueError as exc:
+        print(f"ProofMesh MCP warning: {exc}", file=sys.stderr)
     started = time.monotonic()
     calls = 0
     last_tools_hash = None
@@ -369,11 +427,20 @@ def main(argv=None):
                             listed = isinstance(message, dict) and message.get("method") == "tools/list"
                             notify = last_tools_hash is not None and tools_hash != last_tools_hash and not listed
                             last_tools_hash = tools_hash
+                except HTTPError as exc:
+                    detail, data = http_error_details(exc)
+                    try:
+                        exc.close()
+                    except OSError:
+                        pass
+                    print(f"Proxy error: HTTPError - {detail}", file=sys.stderr)
+                    response = error(message, -32603, detail, data=data)
                 except (OSError, ValueError, URLError, HTTPException) as exc:
-                    print(f"Proxy error: {type(exc).__name__}", file=sys.stderr)
+                    hint = network.format_network_error(exc, args.url, active_mode=active_proxy_mode)
+                    print(f"Proxy error: {type(exc).__name__} - {hint}", file=sys.stderr)
                     detail = ("Incomplete HTTP response; request outcome unknown"
-                              if isinstance(exc, IncompleteRead) else "Proxy request failed")
-                    response = error(message, -32603, detail)
+                              if isinstance(exc, IncompleteRead) else f"Proxy request failed: {hint}")
+                    response = error(message, -32603, detail, data={"reason": type(exc).__name__})
             if tool_call and isinstance(params, dict):
                 leases.observe(params.get("name"), params.get("arguments", {}), response)
             if response is not None:
