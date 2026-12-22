@@ -1,7 +1,16 @@
 """Line-delimited remote MCP proxy with local budgets and lease tracking."""
 
-import argparse, hashlib, json, math, os, re, signal, sys, time, uuid
+import argparse
 from http.client import HTTPException, IncompleteRead
+import hashlib
+import json
+import math
+import os
+import re
+import signal
+import sys
+import time
+import uuid
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -226,7 +235,7 @@ def error_json(exc):
         payload = exc.read(1025) if exc.fp else b""
         body = json.loads(payload) if len(payload) <= 1024 else None
     except (HTTPException, OSError, ValueError, RecursionError):
-        return {}
+        body = None
     exc._proofmesh_json = body if isinstance(body, dict) else {}
     return exc._proofmesh_json
 
@@ -280,7 +289,10 @@ def remote(url, token, message, timeout=1100):
             body = error_json(exc) if exc.code == 503 else {}
             reason, mapped = http_error_details(exc)
             if exc.code == 401 or mapped.get("error") == "compression_required":
-                code, details = (-32603 if exc.code == 401 else -32013), mapped
+                code = -32603 if exc.code == 401 else -32013
+                details = mapped
+                if exc.code == 401:
+                    print(f"Proxy error: HTTPError - {reason}", file=sys.stderr)
             elif exc.code == 429 and polling:
                 code, reason = -32013, "Query rate limit exceeded"
             elif exc.code == 503 and body.get("error") == "host_maintenance":

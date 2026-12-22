@@ -229,6 +229,7 @@ def test_v4_projects_non_read_paths_do_not_retry(monkeypatch, path):
 
 
 def test_401_explains_auth_without_echoing_the_credential_or_response(monkeypatch, capsys):
+    monkeypatch.setattr(stdio, "configure_network", Mock())
     def reject(*args, **kwargs):
         raise HTTPError("https://example.test", 401, "secret-marker", {"Retry-After": "1"},
                          io.BytesIO(b'{"error":"secret-marker"}'))
