@@ -17,8 +17,8 @@ install_proofmesh() (
     mkdir -p "$dir"
     tmp=$(mktemp "$dir/.client-XXXXXXXX")
     trap 'rm -f "$tmp"' EXIT
-    curl -fsS --max-time 120 -o "$tmp" "$artifacts/client.pyz"
-    digest=$(curl -fsS --max-time 30 "$artifacts/client.pyz.sha256")
+    curl -fsS --compressed --max-time 120 -o "$tmp" "$artifacts/client.pyz"
+    digest=$(curl -fsS --compressed --max-time 30 "$artifacts/client.pyz.sha256")
     "$py" -I -c 'import hashlib,sys
 with open(sys.argv[1],"rb") as f: hashlib.file_digest(f,"sha256").hexdigest()==sys.argv[2].strip() or sys.exit("client.pyz checksum mismatch")' "$tmp" "$digest"
     if [ ! -t 0 ]; then

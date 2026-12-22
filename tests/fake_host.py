@@ -81,6 +81,9 @@ class FakeHost:
                 if path == "/client-bundle.json" and owner.bundle and owner.manifest_available:
                     return self._send(200, (owner.bundle / "client-bundle.json").read_bytes())
                 if path == "/api/runtime":
+                    for role, device in (owner.device_pats or {}).items():
+                        if role in ("draft_verifier", "trusted_verifier") and self.headers.get("Authorization") == "Bearer " + device["token"]:
+                            return self._send(403, {"error": "verifier role restricted to worker endpoints"})
                     return self._send(200, {"service": "ProofMesh", "api_mode": "headless",
                                             "client_artifacts_hosted": owner.bundle is not None,
                                             "version": "2.14.0",
