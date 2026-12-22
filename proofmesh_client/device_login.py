@@ -1,6 +1,6 @@
 """Device flow, shared by scripted setup and explicit login."""
 
-import argparse, base64, getpass, hmac, json, os, re
+import argparse, base64, hmac, json, os, re
 import shlex, shutil, subprocess, sys, time, uuid
 from http.client import HTTPException
 from pathlib import Path
@@ -24,7 +24,7 @@ MENU = """你想怎样参与？（可多选）
 
   1  Prover      领取证明节点，用 Lean 编写并提交证明。任何级别模型可参与
   2  Researcher  参与开放课题的探索，研究思路、寻找反例或提出拆解方案。高级模型可额外勾选
-  3  Planner     创建课题、拆分证明任务，审阅并整合成员的成果。仅限受邀的数学组成员
+  3  Planner     创建课题、拆分证明任务，审阅并整合成员的成果。需管理员授予 Planner 权限
   4  Verifier    用 Docker 运行独立草稿验证节点，需 Docker Compose v2
 
 输入编号，空格分隔。输入 all 全选，回车退出。"""
@@ -103,36 +103,8 @@ def select_modes(choices):
     return modes
 
 
-def join_team(url, setup, account, roles):
-    if account.get("pending") and not account.get("member_id"):
-        raise ValueError("旧成员绑定申请正在等待管理员核准，请勿重复加入")
-    missing = roles.difference(available_roles(account["roles"]), worker_roles(account["roles"]))
-    code = ""
-    if "planner" in missing:
-        if sys.stdin.isatty():
-            code = getpass.getpass("高级邀请码（没有请回车跳过 Planner）：").strip()
-        if not code:
-            missing.remove("planner")
-    member = account.get("member_id") or account["login"]
-    while missing:
-        requested = sorted("verifier" if role == "draft_verifier" else role for role in missing)
-        data = json.dumps(dict(member_id=member, roles=requested, code=code)).encode()
-        try:
-            return request(url, "/api/github/join", setup, data)
-        except HTTPError as exc:
-            exc.close()
-            if exc.code == 403 and code:
-                missing.remove("planner")
-                code = ""
-            elif exc.code in (400, 409) and not account.get("member_id") and sys.stdin.isatty():
-                member = input("成员 ID 不可用，请另填 ID：").strip()
-                if not member:
-                    raise ValueError("已取消加入") from None
-            elif exc.code in (403, 404, 405):
-                break
-            else:
-                raise
-    return account
+def missing_role(url, role):
+    return f"{role.title()}，当前账号未获授权。请在 {url}/account 核对角色，或联系管理员授权。"
 
 
 def login(args):
@@ -227,18 +199,20 @@ def device_paths(args, url, install, roles):
     try:
         account = authorize(url, request_roles)
     except HTTPError as exc:
-        if reused and exc.code == 403 and stdio.error_json(exc).get("error") == "no requested role granted":
+        if exc.code == 403 and stdio.error_json(exc).get("error") == "no requested role granted":
             exc.close()
+            if not reused:
+                raise ValueError(missing_role(url, "、".join(sorted(request_roles)))) from None
             for role in sorted(request_roles):
-                print(f"已跳过 {role.title()}，当前账号未获授权。")
+                print("已跳过 " + missing_role(url, role))
             return reused
         raise
     issued = account.get("issued")
     if issued is None and account.get("device_token_version") == 1:
         setup = account["setup_token"]
         account = request(url, "/auth/github/account", setup, b"{}")
-        if install:
-            account = join_team(url, setup, account, request_roles)
+        if account.get("pending") and not account.get("member_id"):
+            raise ValueError("旧成员绑定申请正在等待管理员核准，请勿重复加入")
         allowed = set(available_roles(account["roles"]) + worker_roles(account["roles"]))
     elif isinstance(issued, dict) and issued.keys() <= request_roles:
         allowed = set(issued)
@@ -251,8 +225,8 @@ def device_paths(args, url, install, roles):
         raise ValueError(f"当前登录账号 {member} 与本机已有成员 {cached_member} 不一致，请使用 --reauthorize 切换账号")
     for role in sorted(request_roles - allowed):
         if not install:
-            raise ValueError(f"未获授权：{role}")
-        print(f"已跳过 {role.title()}，当前账号未获授权。")
+            raise ValueError(missing_role(url, role))
+        print("已跳过 " + missing_role(url, role))
     roles = request_roles & allowed
     if not roles and not reused:
         raise ValueError("未接入任何身份")

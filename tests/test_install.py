@@ -60,11 +60,41 @@ def test_verifier_uses_one_grant_and_only_prover_calls_mcp(home, fake_host, monk
         assert "当前未开放探索工单认领" not in output
 
 
-def test_no_planner_grant_no_activation(home, fake_host):
+@pytest.mark.parametrize("pat", [True, False])
+def test_no_planner_grant_no_activation(home, fake_host, capsys, pat):
     fake_host.roles = ["prover"]
+    if pat:
+        fake_host.device_pats = {}
     with fake_host as host:
         assert cli.main(["login", "--url", host.origin, "--install", "3"]) == 1
-    assert not any(path.endswith("/activate") for _, path, _ in host.requests)
+    assert not any(path in ("/api/github/join", "/auth/github/device/activate") for _, path, _ in host.requests)
+    assert not list(home.rglob("*.token"))
+    captured = capsys.readouterr()
+    assert host.origin + "/account" in captured.out + captured.err
+    assert "管理员" in captured.out + captured.err
+
+
+def test_legacy_setup_only_activates_existing_grants(home, fake_host, monkeypatch, capsys):
+    fake_host.roles = ["prover"]
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 0
+    assert "/api/github/join" not in [path for _, path, _ in host.requests]
+    assert [d["role"] for _, path, data in host.requests if path.endswith("/activate")
+            for d in data["devices"]] == ["prover"]
+    assert [p.stem for p in home.rglob("*.token")] == ["prover"]
+    output = capsys.readouterr().out
+    assert "已跳过 Planner" in output and "邀请码" not in output and SETUP_TOKEN not in output
+
+
+def test_pending_legacy_account_never_joins_or_activates(home, monkeypatch, capsys):
+    monkeypatch.setattr(device_login, "authorize", lambda *_: {"device_token_version": 1, "setup_token": SETUP_TOKEN})
+    def pending(url, path, token, data):
+        assert path == "/auth/github/account"
+        return {"pending": "m1"}
+    monkeypatch.setattr(device_login, "request", pending)
+    assert cli.main(["login", "--url", "https://example.org", "--install", "1"]) == 1
+    assert "等待管理员核准" in capsys.readouterr().err
     assert not list(home.rglob("*.token"))
 
 
