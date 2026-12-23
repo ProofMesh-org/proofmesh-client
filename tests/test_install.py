@@ -400,7 +400,7 @@ def test_install_verifier_skips_pull_when_cached_and_redacts_failure_logs(home, 
     token = "pmt_" + secrets.token_urlsafe(32)
     device_login.atomic_write(path, token)
     cmds = []
-    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "draft1", "ready": True})
+    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "draft1", "worker_alias": "draft1", "ready": True})
     def fake_run(argv, **kwargs):
         cmds.append(argv)
         if argv[:3] == ["docker", "image", "inspect"]:
@@ -421,7 +421,7 @@ def test_install_verifier_skips_pull_when_cached_and_redacts_failure_logs(home, 
 def test_install_verifier_pull_failure_reports_clear_error(home, monkeypatch):
     path = home / "draft_verifier.token"
     device_login.atomic_write(path, "pmt_" + secrets.token_urlsafe(32))
-    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "draft1", "ready": True})
+    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "draft1", "worker_alias": "draft1", "ready": True})
     def fake_run(argv, **kwargs):
         if argv[:3] == ["docker", "image", "inspect"]:
             return subprocess.CompletedProcess(argv, 1, "", "")
@@ -431,6 +431,23 @@ def test_install_verifier_pull_failure_reports_clear_error(home, monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake_run)
     with pytest.raises(ValueError, match="拉取 Verifier 镜像失败"):
         device_login.install_verifier("https://example.org", path)
+
+
+def test_install_verifier_rejects_legacy_bridge_without_recreating_container(home, monkeypatch):
+    path = home / "draft_verifier.token"
+    compose = home / "participant.yml"
+    overlay = home / "participant.override.yml"
+    device_login.atomic_write(path, "pmt_" + secrets.token_urlsafe(32))
+    device_login.atomic_write(compose, "legacy-compose")
+    device_login.atomic_write(overlay, "legacy-overlay")
+    cmds = []
+    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "a" * 64, "ready": True})
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: cmds.append(argv))
+    with pytest.raises(ValueError, match="升级.*保留"):
+        device_login.install_verifier("https://example.org", path)
+    assert cmds == []
+    assert compose.read_text() == "legacy-compose"
+    assert overlay.read_text() == "legacy-overlay"
 
 
 def test_preflight_verifier_checks_env_and_endpoint(monkeypatch, capsys):

@@ -359,7 +359,9 @@ def install_verifier(url, path):
     enroll = _draft_enroll(url, token)
     if enroll.get("quarantined") is True:
         raise ValueError("该验证节点已被熔断隔离，请联系管理员核查后再试。")
-    worker = enroll.get("worker_alias") or enroll["worker_id"]
+    worker = enroll.get("worker_alias")
+    if not worker:
+        raise ValueError("当前站点尚未升级至统一验证协议，已保留现有 Verifier 容器；请待站点升级后再重装。")
     if not isinstance(worker, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", worker):
         raise ValueError("无效的验证节点编号")
     print(f"已确认验证节点注册（{worker[:18]}），正在准备容器...", flush=True)
