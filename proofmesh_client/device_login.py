@@ -170,8 +170,9 @@ def valid_device(url, path, member, role, expired=None):
             expired[role] = token
         return False
     # Menu 4 keeps its original credential path after an administrator grants Trust.
-    promoted = role == "draft_verifier" and identity.get("role") == "trusted_verifier"
-    if identity.get("ok") is not True or identity.get("member_id") != member or not (identity.get("role") == role or promoted):
+    granted = set(identity.get("roles") or ()) | ({identity["role"]} if identity.get("role") else set())
+    promoted = role == "draft_verifier" and "trusted_verifier" in granted
+    if identity.get("ok") is not True or identity.get("member_id") != member or not (role in granted or promoted):
         raise ValueError(f"{path} 与当前身份不匹配")
     return True
 

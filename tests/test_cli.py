@@ -66,6 +66,19 @@ def test_doctor_checks_promoted_worker(fake_host, capsys, monkeypatch):
         assert cli.main(opts) == 1
         assert "尚未接通" in capsys.readouterr().err
 
+        # Combined PAT (primary role planner + secondary trusted_verifier) also checks enroll.
+        fake_host.device_pats = {
+            "planner": {
+                "member_id": "m1",
+                "role": "planner",
+                "roles": ["planner", "trusted_verifier"],
+                "token": token,
+            }
+        }
+        host.draft_enroll = (200, {"ready": True, "trusted": True})
+        assert cli.main(opts) == 0
+        assert "可接单" in capsys.readouterr().out
+
 
 def test_cli_keyboard_interrupt_exits_130(monkeypatch, capsys):
     from proofmesh_client import device_login

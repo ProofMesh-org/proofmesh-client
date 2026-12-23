@@ -21,13 +21,14 @@ def doctor(url, token, proxy=None):
         if health.get("ok") is not True:
             raise ValueError("/api/health failed")
         print("/api/health OK")
+        roles = set(health.get("roles") or ()) | ({health["role"]} if health.get("role") else set())
         runtime = device_login.request(url, "/api/runtime", None if health.get("role") in device_login.VERIFIER_DEVICES else token)
         if runtime.get("service") != "ProofMesh":
             raise ValueError("/api/runtime failed")
         print("/api/runtime OK")
-        if health.get("role") in device_login.VERIFIER_DEVICES:
+        if roles & device_login.VERIFIER_DEVICES:
             enroll = device_login._draft_enroll(url, token)
-            if health["role"] == "trusted_verifier":
+            if "trusted_verifier" in roles:
                 if enroll.get("trusted") is not True:
                     raise ValueError("站点尚未接通参与者可信验证，请检查 Verifier 接入服务")
                 print("可信 L1 已授权，" + ("可接单" if enroll.get("ready") else "等待自检或冷却结束"))
