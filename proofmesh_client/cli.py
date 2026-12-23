@@ -28,6 +28,8 @@ def doctor(url, token, proxy=None):
         print("/api/runtime OK")
         if roles & device_login.VERIFIER_DEVICES:
             enroll = device_login._draft_enroll(url, token)
+            if enroll.get("quarantined") is True:
+                raise ValueError("该验证节点已被熔断隔离，请联系管理员核查")
             if "trusted_verifier" in roles:
                 if enroll.get("trusted") is not True:
                     raise ValueError("站点尚未接通参与者可信验证，请检查 Verifier 接入服务")

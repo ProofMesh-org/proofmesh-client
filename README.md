@@ -59,7 +59,7 @@ v4 安装器只配置账号已有的角色。Planner 需管理员授权，缺少
 
 在已部署独立草稿服务的 HTTPS 站点，启动 Docker（含 Compose v2），按上方一键安装命令选择 4，也可以同时选择其他身份。GitHub 授权一次即可。安装器复用或申请 draft_verifier 个人令牌，自动启动容器并等待 Lean 自检。请勿粘贴令牌。重新运行会复用有效凭据，个人中心可撤销。
 
-默认只接收草稿。在启用统一接入的站点，管理员可对现有令牌授予可信权限，容器下次轮询时先自检，通过后可接正式 L1。取消授权后恢复草稿，无需重装或更换令牌。共用同一令牌的实例会一起切换。专用可信 Worker 继续按 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 独立配置。
+默认只接收草稿。在启用统一接入的站点，容器直接运行内置 `pm-worker --service` 长轮询协议，管理员可对现有令牌授予可信权限，容器通过自检后即可接正式 L1；取消授权后自动退回草稿，无需重装或更换令牌。共用同一令牌的实例会一起切换。专用重档位 Worker 继续按 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 独立配置。
 
 ## CLI
 

@@ -17,15 +17,14 @@ VERIFIER_DEVICES = {"draft_verifier", "trusted_verifier"}
 # Read before --publish renames the zipapp. Keeping a zipfile.Path open
 # would lock the temporary archive on Windows and prevent os.replace.
 COMPOSE = get_data("proofmesh_client", "installers/compose.yml").decode("utf-8")
-PARTICIPANT = get_data("proofmesh_client", "installers/participant.sh").decode("utf-8").replace("\r\n", "\n")
-VERIFIER_NOTICE = "请使用菜单 4 通过 Docker 接入草稿验证。独立可信服务见 https://github.com/ProofMesh-org/ProofMesh-Verifier"
+VERIFIER_NOTICE = "请使用菜单 4 通过 Docker 接入统一验证节点（默认验证草稿，管理员授权后自动接正式 L1）。专用重档位见 https://github.com/ProofMesh-org/ProofMesh-Verifier"
 MODES = ("prover", "researcher", "planner", "verifier")
 MENU = """你想怎样参与？（可多选）
 
   1  Prover      领取证明节点，用 Lean 编写并提交证明。任何级别模型可参与
   2  Researcher  参与开放课题的探索，研究思路、寻找反例或提出拆解方案。高级模型可额外勾选
   3  Planner     创建课题、拆分证明任务，审阅并整合成员的成果。需管理员授予 Planner 权限
-  4  Verifier    用 Docker 运行独立草稿验证节点，需 Docker Compose v2
+  4  Verifier    用 Docker 运行统一验证节点（草稿 / 授权后可接正式 L1），需 Docker Compose v2
 
 输入编号，空格分隔。输入 all 全选，回车退出。"""
 
@@ -357,14 +356,17 @@ def preflight_verifier(url):
 def install_verifier(url, path):
     if not url.startswith("https://"): raise ValueError("安装 Verifier 需要 HTTPS 站点")
     token = stdio.read_token_file(path)
-    worker = _draft_enroll(url, token)["worker_id"]
-    if not isinstance(worker, str) or not worker.isascii() or not worker.isalnum() or len(worker) > 64:
-        raise ValueError("无效的草稿节点编号")
-    print(f"已确认草稿节点注册（{worker[:12]}…），正在准备容器...", flush=True)
-    # Keep the administrator's Compose template intact; only this overlay adds draft secrets.
+    enroll = _draft_enroll(url, token)
+    if enroll.get("quarantined") is True:
+        raise ValueError("该验证节点已被熔断隔离，请联系管理员核查后再试。")
+    worker = enroll.get("worker_alias") or enroll["worker_id"]
+    if not isinstance(worker, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", worker):
+        raise ValueError("无效的验证节点编号")
+    print(f"已确认验证节点注册（{worker[:18]}），正在准备容器...", flush=True)
+    # Keep the administrator's Compose template intact; overlay mounts the PAT secret for native pm-worker --service.
     compose, overlay = path.with_name("participant.yml"), path.with_name("participant.override.yml")
     atomic_write(compose, "".join(l for l in COMPOSE.splitlines(True) if not l.lstrip().startswith("PM_VERIFY_WORKER_TOKEN:")))
-    override = {"entrypoint": ["/bin/bash", "-c", PARTICIPANT.replace("$", "$$")], "secrets": ["draft_pat"],
+    override = {"environment": {"PM_VERIFY_WORKER_TOKEN_FILE": "/run/secrets/draft_pat"}, "secrets": ["draft_pat"],
                 "ulimits": {"core": {"soft": 0, "hard": 0}}, "healthcheck": {"interval": "5s", "start_period": "180s"}}
     atomic_write(overlay, json.dumps({"services": {"verifier": override}, "secrets": {"draft_pat": {"environment": "PM_DRAFT_PAT"}}}))
     env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "PM_VERIFY_", "PROOFMESH_"))}
@@ -388,7 +390,15 @@ def install_verifier(url, path):
             if out: print(out, file=sys.stderr)
         except (OSError, subprocess.SubprocessError): pass
         raise ValueError("Verifier 未就绪，请检查 Docker 日志和网络，凭据已保留，可直接重试。") from exc
-    if _draft_enroll(url, token).get("ready") is not True:
+    for attempt in range(10):
+        status = _draft_enroll(url, token)
+        if status.get("quarantined") is True:
+            raise ValueError("验证节点未通过安全自检并已被隔离，请检查本地镜像完整性。")
+        if status.get("ready") is True:
+            break
+        if attempt < 9:
+            time.sleep(3)
+    else:
         raise ValueError("验证服务尚未确认 Lean 自检，请稍后重试。")
     print(f"Verifier 已通过 Lean 自检，在后台等待任务。\n  状态: docker compose -p {project} ps\n  日志: docker compose -p {project} logs -f\n  停止: docker compose -p {project} down")
 
