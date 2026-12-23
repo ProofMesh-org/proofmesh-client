@@ -74,8 +74,11 @@ def main(argv=None):
     except HTTPError as exc:
         delay = (exc.headers or {}).get("Retry-After", "").strip()
         with exc:
-            note = " (compression required)" if exc.code == 429 and stdio.error_json(exc).get("error") == "compression required" else ""
-        wait = f"; retry after {delay}s" if exc.code == 429 and delay.isascii() and delay.isdigit() else ""
+            message, details = stdio.http_error_details(exc)
+        if details.get("error") == "compression_required":
+            print(message, file=sys.stderr)
+            return 1
+        wait = f"; retry after {delay}s" if exc.code == 429 and "retry_after_seconds" in details else ""
         extra = ""
         if exc.code == 401:
             extra = " (请核对站点和凭据来源，使用 doctor 检查，必要时重新授权)"
@@ -83,7 +86,7 @@ def main(argv=None):
             extra = " (当前凭据无权访问该接口或角色)"
         elif exc.code == 404:
             extra = " (请核对 --url 与路径)"
-        print(f"Host HTTP {exc.code}{note}{wait}{extra}", file=sys.stderr)
+        print(f"Host HTTP {exc.code}{wait}{extra}", file=sys.stderr)
     except HTTPException as exc:
         if getattr(args, "url", None):
             print(f"{args.command} failed: {network.format_network_error(exc, args.url, active_mode=stdio.active_proxy_mode)}", file=sys.stderr)
