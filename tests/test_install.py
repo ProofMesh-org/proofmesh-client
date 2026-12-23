@@ -185,14 +185,19 @@ def verifier_install(home, monkeypatch):
         if argv[:3] == ["docker", "image", "inspect"]:
             events.append("inspect")
             return subprocess.CompletedProcess(argv, 1, "", "")
+        if argv[:2] == ["docker", "run"]:
+            assert "--network=none" in argv and "--cap-drop=ALL" in argv and token not in str(argv)
+            events.append("probe")
+            return subprocess.CompletedProcess(argv, 0, "", "")
         assert kwargs["check"] and argv[:2] == ["docker", "compose"]
         env = kwargs["env"]
-        assert env["PM_DRAFT_PAT"] == token
-        assert env["PM_VERIFY_WORKER_ID"] == "draft-1234567890ab"
-        assert "PROOFMESH_TOKEN" not in env
+        assert "PM_DRAFT_PAT" not in env and "PM_VERIFY_WORKER_TOKEN" not in env
+        assert "PM_VERIFY_URL" not in env and "PROOFMESH_TOKEN" not in env
+        assert env["COMPOSE_DISABLE_ENV_FILE"] == "1"
         assert all(token not in p.read_text() for p in home.glob("*.yml"))
+        assert all(token not in p.read_text() for p in home.glob("*.json"))
         if "up" in argv:
-            assert "--force-recreate" in argv and "--wait" in argv
+            assert "--force-recreate" in argv and "--remove-orphans" in argv and "--wait" in argv
             events.append("up")
         else:
             assert "pull" in argv
@@ -213,13 +218,14 @@ def verifier_install(home, monkeypatch):
         return events
 
     monkeypatch.setenv("PROOFMESH_TOKEN", secrets.token_urlsafe(32))
+    monkeypatch.setenv("PM_DRAFT_PAT", "ambient-secret-must-be-stripped")
     monkeypatch.setattr(device_login.time, "sleep", sleep)
     monkeypatch.setattr(subprocess, "run", compose)
     return install
 
 
 def test_verifier_probes_after_start_and_stops_when_ready(verifier_install):
-    assert verifier_install() == ["register", "inspect", "pull", "up", "ready"]
+    assert verifier_install() == ["register", "inspect", "pull", "probe", "up", "ready"]
 
 
 def test_verifier_accepts_readiness_at_timeout(verifier_install):
@@ -234,23 +240,42 @@ def test_verifier_rejects_late_readiness(verifier_install):
 def test_verifier_maintenance_commands_do_not_expose_token(verifier_install, home, capsys):
     verifier_install()
     out = capsys.readouterr().out
-    assert "已确认验证节点注册" in out
-    assert "docker compose -p pm-draft-" in out and "logs -f" in out and "down" in out
+    assert "已确认验证节点注册" in out and "13 分钟" in out and "固定版本" in out
+    assert "docker compose -p pm-draft-" in out and "participant.override.yml" in out
+    assert "ps" in out and "logs -f" in out and "up -d --force-recreate" in out and "down" in out
+    assert "Watchtower" not in out
     assert (home / "draft_verifier.token").read_text().strip() not in out
 
 
 def test_verifier_compose_defaults_and_secret_mount(verifier_install, home):
     verifier_install()
-    assert "PM_VERIFY_LEAN_MEMORY_MB:-8192" in (home / "participant.yml").read_text()
+    path = home / "draft_verifier.token"
+    token = path.read_text().strip()
+    base_yml = (home / "participant.yml").read_text()
+    assert "PM_VERIFY_LEAN_MEMORY_MB:-8192" in base_yml and "stop_grace_period: 780s" in base_yml
+    assert "PM_VERIFY_DRAIN_TIMEOUT_SECS:-750" in base_yml
+    assert all(k not in base_yml for k in ("PM_VERIFY_URL:", "PM_VERIFY_WORKER_TOKEN:", "PM_VERIFY_WORKER_ID:"))
+    assert "participant-v3.3.1" in base_yml and not (home / "participant.auto-upgrade.yml").exists()
     overlay = json.loads((home / "participant.override.yml").read_text())
     verifier = overlay["services"]["verifier"]
-    assert "entrypoint" not in verifier
-    assert verifier["environment"] == {"PM_VERIFY_WORKER_TOKEN_FILE": "/run/secrets/draft_pat"}
+    assert "entrypoint" not in verifier and verifier["stop_grace_period"] == "780s"
+    assert verifier["environment"] == {
+        "PM_VERIFY_URL": "https://example.org",
+        "PM_VERIFY_WORKER_ID": "draft-1234567890ab",
+        "PM_VERIFY_WORKER_TOKEN_FILE": "/run/secrets/draft_pat",
+        "PM_VERIFY_HEARTBEAT_FILE": "/tmp/participant-ready",
+    }
     assert verifier["secrets"] == ["draft_pat"]
-    assert overlay["secrets"]["draft_pat"] == {"environment": "PM_DRAFT_PAT"}
+    assert overlay["secrets"] == {"draft_pat": {"file": str(path.resolve())}}
+    assert verifier["labels"]["com.centurylinklabs.watchtower.enable"] == "false"
+    assert verifier["labels"]["com.centurylinklabs.watchtower.scope"].startswith("pm-draft-")
     assert verifier["healthcheck"]["start_period"] == "180s"
     assert verifier["ulimits"]["core"] == {"soft": 0, "hard": 0}
-
+    meta = json.loads((home / "participant.json").read_text())
+    assert meta["auto_upgrade"] is False and meta["secret_mode"] == "file" and token not in json.dumps(meta)
+    assert meta["image"].endswith(":participant-v3.3.1")
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
 
 def test_interactive_prover_skips_verifier_notice(home, fake_host, monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.StringIO("1\n"))
@@ -444,6 +469,8 @@ def test_install_verifier_skips_pull_when_cached_and_redacts_failure_logs(home, 
         cmds.append(argv)
         if argv[:3] == ["docker", "image", "inspect"]:
             return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
         if "up" in argv:
             raise subprocess.CalledProcessError(1, argv)
         if "logs" in argv:
@@ -615,3 +642,192 @@ def test_install_ps1_python_downloader_supports_gzip_and_blocks_redirects(tmp_pa
             assert redir.returncode != 0
         finally:
             srv.shutdown()
+
+
+def test_install_verifier_volume_fallback_and_secret_hygiene(home, monkeypatch, capsys):
+    path = home / "draft_verifier.token"
+    token = "pmt_" + secrets.token_urlsafe(32)
+    device_login.atomic_write(path, token)
+    runs = []
+    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "a" * 64, "worker_alias": "draft-vol1", "ready": True})
+    def fake_run(argv, **kwargs):
+        runs.append((argv, kwargs))
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"] and "-i" not in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "")  # force Mode B
+        if argv[:2] == ["docker", "run"] and "-i" in argv:
+            assert kwargs["input"] == token + "\n" and token not in str(argv)
+            assert "env" not in kwargs or "PM_DRAFT_PAT" not in kwargs["env"]
+            assert "--network=none" in argv and "chown 1000:1000" in argv[-1] and "chmod 0400" in argv[-1]
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        assert token not in str(argv) and "PM_DRAFT_PAT" not in kwargs["env"]
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    device_login.install_verifier("https://example.org", path)
+    out = capsys.readouterr().out
+    assert token not in out
+    overlay = json.loads((home / "participant.override.yml").read_text())
+    meta = json.loads((home / "participant.json").read_text())
+    vol_name = f"{meta['project']}_pm_draft_pat"
+    assert "secrets" not in overlay and "secrets" not in overlay["services"]["verifier"]
+    assert overlay["services"]["verifier"]["volumes"] == [
+        {"type": "volume", "source": "pm_draft_pat", "target": "/run/secrets", "read_only": True}
+    ]
+    assert overlay["volumes"] == {"pm_draft_pat": {"name": vol_name}}
+    assert meta["secret_mode"] == "volume" and token not in json.dumps(meta)
+    assert any(f"{vol_name}:/secret" in argv for argv, _ in runs if argv[:2] == ["docker", "run"] and "-i" in argv)
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_install_verifier_auto_upgrade_enable_and_disable_cleanup(home, monkeypatch, capsys):
+    path = home / "draft_verifier.token"
+    token = "pmt_" + secrets.token_urlsafe(32)
+    device_login.atomic_write(path, token)
+    cmds = []
+    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "a" * 64, "worker_alias": "draft-wt1", "ready": True})
+    def fake_run(argv, **kwargs):
+        cmds.append(argv)
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        assert "PM_DRAFT_PAT" not in kwargs["env"] and token not in str(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # Enable auto-upgrade: must pull even when pinned image is cached, emit socket warning, write scoped Watchtower overlay.
+    device_login.install_verifier("https://example.org", path, auto_upgrade=True)
+    out = capsys.readouterr().out
+    assert "/var/run/docker.sock" in out and "root" in out and "自动升级" in out
+    assert "participant.auto-upgrade.yml" in out
+    assert any("pull" in c for c in cmds)
+    auto_file = home / "participant.auto-upgrade.yml"
+    auto = json.loads(auto_file.read_text())
+    meta = json.loads((home / "participant.json").read_text())
+    project = meta["project"]
+    assert meta["auto_upgrade"] is True and meta["image"] == device_login.AUTO_IMAGE
+    assert str(auto_file) in meta["compose_files"]
+    assert auto["services"]["verifier"] == {
+        "image": "ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3",
+        "labels": {"com.centurylinklabs.watchtower.enable": "true", "com.centurylinklabs.watchtower.scope": project},
+    }
+    wt = auto["services"]["watchtower"]
+    assert wt["image"] == device_login.WATCHTOWER_IMAGE and wt["restart"] == "unless-stopped"
+    assert wt["volumes"] == ["/var/run/docker.sock:/var/run/docker.sock"]
+    assert "ports" not in wt
+    assert wt["environment"] == {
+        "WATCHTOWER_LABEL_ENABLE": "true",
+        "WATCHTOWER_SCOPE": project,
+        "WATCHTOWER_POLL_INTERVAL": "3600",
+        "WATCHTOWER_TIMEOUT": "780s",
+        "WATCHTOWER_CLEANUP": "true",
+    }
+    assert wt["labels"] == {"com.centurylinklabs.watchtower.enable": "false", "com.centurylinklabs.watchtower.scope": project}
+
+    # Disable auto-upgrade: must explicitly rm -sf watchtower, delete auto file, and up --remove-orphans back to pinned image.
+    cmds.clear()
+    device_login.install_verifier("https://example.org", path, auto_upgrade=False)
+    out = capsys.readouterr().out
+    assert "固定版本" in out and "participant.auto-upgrade.yml" not in out
+    assert not auto_file.exists()
+    rm_idx = next(i for i, c in enumerate(cmds) if c[-3:] == ["rm", "-sf", "watchtower"])
+    up_idx = next(i for i, c in enumerate(cmds) if "up" in c)
+    assert rm_idx < up_idx and str(auto_file) in cmds[rm_idx]
+    assert "--remove-orphans" in cmds[up_idx] and str(auto_file) not in cmds[up_idx]
+    meta = json.loads((home / "participant.json").read_text())
+    assert meta["auto_upgrade"] is False and meta["image"].endswith(":participant-v3.3.1")
+    assert str(auto_file) not in meta["compose_files"]
+
+    # Manual deletion of auto_file before disabling still runs --remove-orphans without rm -sf.
+    cmds.clear()
+    device_login.install_verifier("https://example.org", path, auto_upgrade=False)
+    assert not any("rm" in c for c in cmds)
+    assert any("up" in c and "--remove-orphans" in c for c in cmds)
+
+
+def test_auto_upgrade_cli_flags_prompt_and_dev_refusal(home, fake_host, monkeypatch, capsys):
+    fake_host.device_pats = {"draft_verifier": {"role": "draft_verifier", "member_id": "m1", "token": "pmt_" + secrets.token_urlsafe(32)}}
+    monkeypatch.setattr(device_login, "preflight_verifier", lambda url: None)
+    seen = []
+    orig_install = device_login.install_verifier
+    monkeypatch.setattr(device_login, "install_verifier", lambda url, path, **kw: seen.append(kw.get("auto_upgrade")))
+    with fake_host as host:
+        with pytest.raises(SystemExit):
+            cli.main(["login", "--url", host.origin, "--install", "4", "--auto-upgrade", "--no-auto-upgrade"])
+        assert cli.main(["login", "--url", host.origin, "--install", "4", "--auto-upgrade"]) == 0
+        assert cli.main(["login", "--url", host.origin, "--install", "4", "--no-auto-upgrade"]) == 0
+        assert seen == [True, False]
+        # Interactive TTY prompt: 'y' enables, default empty disables without passing keyword arg.
+        seen.clear()
+        class FakeTTY(io.StringIO):
+            def isatty(self): return True
+        monkeypatch.setattr(sys, "stdin", FakeTTY("y\n"))
+        assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 0
+        assert "/var/run/docker.sock" in capsys.readouterr().out
+        monkeypatch.setattr(sys, "stdin", FakeTTY("\n"))
+        assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 0
+        assert seen == [True, None]
+        # DEV build refuses --auto-upgrade before OAuth and skips interactive prompt.
+        seen.clear()
+        host.requests.clear()
+        monkeypatch.setattr(device_login, "__version__", "4.1.0.dev0+g0123456789ab")
+        assert cli.main(["login", "--url", host.origin, "--install", "4", "--auto-upgrade"]) == 1
+        assert "DEV" in capsys.readouterr().err and not host.requests
+        monkeypatch.setattr(sys, "stdin", FakeTTY("y\n"))
+        assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 0
+        assert seen == [None] and "/var/run/docker.sock" not in capsys.readouterr().out
+    # DEV image inside COMPOSE also refuses direct install_verifier(..., auto_upgrade=True).
+    monkeypatch.setattr(device_login, "__version__", "4.1.0")
+    monkeypatch.setattr(device_login, "COMPOSE", device_login.COMPOSE.replace("participant-v3.3.1", "participant-v3-dev-" + "0" * 40))
+    tok_path = home / "draft_verifier.token"
+    device_login.atomic_write(tok_path, "pmt_" + secrets.token_urlsafe(32))
+    with pytest.raises(ValueError, match="DEV"):
+        orig_install("https://example.org", tok_path, auto_upgrade=True)
+
+
+def test_revoked_verifier_pat_rotates_resyncs_volume_and_verifies_new_token(home, fake_host, monkeypatch):
+    old_tok = "pmt_" + secrets.token_urlsafe(32)
+    new_tok = "pmt_" + secrets.token_urlsafe(32)
+    fake_host.device_pats = {"draft_verifier": {"role": "draft_verifier", "member_id": "m1", "token": old_tok}}
+    monkeypatch.setattr(device_login, "preflight_verifier", lambda url: None)
+    synced, verified = [], []
+    orig_req = device_login.request
+    orig_install = device_login.install_verifier
+    monkeypatch.setattr(device_login, "install_verifier", lambda _url, path, **kw: orig_install("https://example.org", path, **kw))
+    def fake_req(url, route, token=None, data=None):
+        if route == "/v1/draft/enroll":
+            verified.append(token)
+            return {"worker_id": "a" * 64, "worker_alias": "draft-rot1", "ready": True}
+        return orig_req(url, route, token, data)
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"] and "-i" not in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        if argv[:2] == ["docker", "run"] and "-i" in argv:
+            synced.append(kwargs["input"].strip())
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    monkeypatch.setattr(device_login, "request", fake_req)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 0
+        tok_file = next(home.rglob("draft_verifier.token"))
+        assert tok_file.read_text().strip() == old_tok and synced == [old_tok]
+        # Revoke PAT on host and issue rotated PAT.
+        fake_host.device_pats["draft_verifier"]["token"] = new_tok
+        host.get_results["/api/health"] = (401, {})
+        verified.clear()
+        assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 0
+        assert tok_file.read_text().strip() == new_tok
+        assert synced == [old_tok, new_tok]
+        assert verified == [new_tok, new_tok]
+
+
+def test_install_ps1_supports_auto_upgrade_switches():
+    ps1 = (Path(__file__).resolve().parents[1] / "proofmesh_client/installers/install.ps1").read_text(encoding="utf-8")
+    assert "[switch]$AutoUpgrade" in ps1 and "[switch]$NoAutoUpgrade" in ps1
+    assert "'--auto-upgrade'" in ps1 and "'--no-auto-upgrade'" in ps1
+    assert "$AutoUpgrade -and $NoAutoUpgrade" in ps1
