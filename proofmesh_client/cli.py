@@ -25,8 +25,12 @@ def doctor(url, token, proxy=None):
         if runtime.get("service") != "ProofMesh":
             raise ValueError("/api/runtime failed")
         print("/api/runtime OK")
-        if health.get("role") == "draft_verifier":
+        if health.get("role") in device_login.VERIFIER_DEVICES:
             enroll = device_login._draft_enroll(url, token)
+            if health["role"] == "trusted_verifier":
+                if enroll.get("trusted") is not True:
+                    raise ValueError("站点尚未接通参与者可信验证，请检查 Verifier 接入服务")
+                print("可信 L1 已授权，" + ("可接单" if enroll.get("ready") else "等待自检或冷却结束"))
             print(f"/v1/draft/enroll OK (ready={enroll.get('ready')})")
 
 

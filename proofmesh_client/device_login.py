@@ -169,7 +169,9 @@ def valid_device(url, path, member, role, expired=None):
         if expired is not None:
             expired[role] = token
         return False
-    if identity.get("ok") is not True or identity.get("member_id") != member or identity.get("role") != role:
+    # Menu 4 keeps its original credential path after an administrator grants Trust.
+    promoted = role == "draft_verifier" and identity.get("role") == "trusted_verifier"
+    if identity.get("ok") is not True or identity.get("member_id") != member or not (identity.get("role") == role or promoted):
         raise ValueError(f"{path} 与当前身份不匹配")
     return True
 
@@ -386,8 +388,8 @@ def install_verifier(url, path):
         except (OSError, subprocess.SubprocessError): pass
         raise ValueError("Verifier 未就绪，请检查 Docker 日志和网络，凭据已保留，可直接重试。") from exc
     if _draft_enroll(url, token).get("ready") is not True:
-        raise ValueError("草稿服务尚未确认 Lean 自检，请稍后重试。")
-    print(f"Verifier 已通过 Lean 草稿自检，在后台等待任务。\n  状态: docker compose -p {project} ps\n  日志: docker compose -p {project} logs -f\n  停止: docker compose -p {project} down")
+        raise ValueError("验证服务尚未确认 Lean 自检，请稍后重试。")
+    print(f"Verifier 已通过 Lean 自检，在后台等待任务。\n  状态: docker compose -p {project} ps\n  日志: docker compose -p {project} logs -f\n  停止: docker compose -p {project} down")
 
 
 def add_login(commands):

@@ -52,6 +52,21 @@ def test_doctor_checks_draft_enroll_for_draft_verifier(fake_host, capsys, monkey
         assert "HTTP 405" in capsys.readouterr().err
 
 
+def test_doctor_checks_promoted_worker(fake_host, capsys, monkeypatch):
+    import secrets
+    token = "pmt_" + secrets.token_urlsafe(32)
+    fake_host.device_pats = {"trusted_verifier": {"member_id": "m1", "role": "trusted_verifier", "token": token}}
+    monkeypatch.setenv("TEST_VERIFIER_TOKEN", token)
+    with fake_host as host:
+        opts = ["doctor", "--url", host.origin, "--token-env", "TEST_VERIFIER_TOKEN"]
+        host.draft_enroll = (200, {"ready": False, "trusted": True})
+        assert cli.main(opts) == 0
+        assert "等待自检" in capsys.readouterr().out
+        host.draft_enroll = (200, {"ready": True, "trusted": False})
+        assert cli.main(opts) == 1
+        assert "尚未接通" in capsys.readouterr().err
+
+
 def test_cli_keyboard_interrupt_exits_130(monkeypatch, capsys):
     from proofmesh_client import device_login
     monkeypatch.setattr(device_login, "login", lambda args: (_ for _ in ()).throw(KeyboardInterrupt()))
