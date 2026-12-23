@@ -11,8 +11,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from proofmesh_client.device_login import enrollment_token
-
 SETUP_TOKEN = "pm_setup_" + "t" * 32
 MEMBER_TOKEN = "member-token"
 
@@ -25,7 +23,8 @@ class FakeHost:
         self.bundle = Path(bundle) if bundle is not None else None
         self.manifest_available = True
         self.mode = "ok"
-        self.device_pats = None
+        self.device_pats = {role: {"member_id": "m1", "role": role, "token_id": "pat_" + role,
+                                   "token": "pmt_" + role} for role in self.roles}
         self.device_roles = None
         self.draft_enroll = None
         self.tools_hash = "hash-1"
@@ -130,19 +129,6 @@ class FakeHost:
                         return self._send(200, {"status": "approved", "member_id": "m1", "issued": issued})
                     return self._send(200, {"status": "approved", "setup_token": SETUP_TOKEN,
                                             "device_token_version": 1})
-                if path == "/auth/github/device/activate":
-                    if self.headers.get("Authorization") != "Bearer " + SETUP_TOKEN:
-                        return self._send(403, {"error": "bad setup token"})
-                    devices = body.get("devices") if isinstance(body, dict) and "devices" in body else [body]
-                    issued = {item["role"]: {"role": item["role"], "member_id": "m1", "token":
-                                             enrollment_token(SETUP_TOKEN, item["role"], item["name"])}
-                              for item in devices}
-                    if isinstance(body, dict) and "devices" not in body:
-                        return self._send(201, issued[body["role"]])
-                    return self._send(201, issued)
-                if path == "/auth/github/account":
-                    return self._send(200, {"member_id": "m1", "roles": owner.roles,
-                                            "verifier_mode": "remote", "login": "demo"})
                 if path == "/api/echo":
                     return self._send(200, body)
                 if path == "/v1/draft/enroll":

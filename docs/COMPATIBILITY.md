@@ -1,4 +1,8 @@
-# Client 3.0 迁移与回滚
+# Client 迁移与回滚
+
+当前客户端要求 Host 在 GitHub 设备授权轮询中直接签发已获准角色的 PAT。仅返回 v1 setup 的站点须升级 Host 后再登录。若需回退，请使用与旧 Host 配套的客户端，并保留已有凭据。
+
+## 历史版本 3.0
 
 Client 版本与 Engine 版本独立。v3 使用契约 1。CI 用固定 Engine ff7e0eb 和 PostgreSQL 验证 MCP。
 目标 Host 须分别实测登录、工具目录和 Verifier 通信，不能从 Engine 主版本号推断就绪。
