@@ -355,6 +355,22 @@ def test_device_pat_add_role_skips_valid_existing_tokens_without_revoke(home, fa
     assert "已跳过 Planner" in capsys.readouterr().out
 
 
+def test_reinstall_after_promotion_keeps_same_verifier_pat(home, fake_host, monkeypatch):
+    device = {"member_id": "m1", "role": "draft_verifier", "token_id": "pat_v",
+              "token": "pmt_" + secrets.token_urlsafe(32)}
+    fake_host.device_pats = {"draft_verifier": device}
+    monkeypatch.setattr(device_login, "preflight_verifier", lambda url: None)
+    monkeypatch.setattr(device_login, "install_verifier", lambda url, path: None)
+    with fake_host as host:
+        args = ["login", "--url", host.origin, "--install", "4"]
+        assert cli.main(args) == 0
+        host.device_pats = {"trusted_verifier": dict(device, role="trusted_verifier")}
+        host.requests.clear()
+        assert cli.main(args) == 0
+        assert not any(path.endswith(("/start", "/revoke")) for _, path, _ in host.requests)
+        assert next(home.rglob("draft_verifier.token")).read_text().strip() == device["token"]
+
+
 def test_device_pat_partial_reuse_rejects_account_mismatch(home, fake_host, monkeypatch, capsys):
     fake_host.device_pats = {
         "prover": {"member_id": "m1", "role": "prover", "token_id": "pat_p",

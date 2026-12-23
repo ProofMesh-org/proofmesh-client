@@ -71,7 +71,10 @@ class FakeHost:
                 if path == "/api/health":
                     for role, device in (owner.device_pats or {}).items():
                         if self.headers.get("Authorization") == "Bearer " + device["token"]:
-                            return self._send(200, {"ok": True, "member_id": device["member_id"], "role": role})
+                            payload = {"ok": True, "member_id": device["member_id"], "role": role}
+                            if "roles" in device:
+                                payload["roles"] = device["roles"]
+                            return self._send(200, payload)
                     if not self._authorized():
                         return self._send(401, {"error": "credential required"})
                     return self._send(200, {"ok": True, "version": "2.15.0", "backend": "mock",
