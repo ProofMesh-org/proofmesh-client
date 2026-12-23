@@ -52,7 +52,7 @@ def test_doctor_checks_draft_enroll_for_draft_verifier(fake_host, capsys, monkey
         assert "HTTP 405" in capsys.readouterr().err
 
 
-def test_doctor_checks_promoted_worker(fake_host, capsys, monkeypatch):
+def test_doctor_checks_promoted_and_quarantined_worker(fake_host, capsys, monkeypatch):
     import secrets
     token = "pmt_" + secrets.token_urlsafe(32)
     fake_host.device_pats = {"trusted_verifier": {"member_id": "m1", "role": "trusted_verifier", "token": token}}
@@ -65,6 +65,9 @@ def test_doctor_checks_promoted_worker(fake_host, capsys, monkeypatch):
         host.draft_enroll = (200, {"ready": True, "trusted": False})
         assert cli.main(opts) == 1
         assert "尚未接通" in capsys.readouterr().err
+        host.draft_enroll = (200, {"ready": False, "trusted": False, "quarantined": True})
+        assert cli.main(opts) == 1
+        assert "熔断隔离" in capsys.readouterr().err
 
         # Combined PAT (primary role planner + secondary trusted_verifier) also checks enroll.
         fake_host.device_pats = {

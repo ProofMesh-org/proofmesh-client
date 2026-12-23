@@ -139,7 +139,7 @@ class FakeHost:
                         return self._send(*owner.draft_enroll)
                     verifier = (owner.device_pats or {}).get("draft_verifier")
                     if verifier and self.headers.get("Authorization") == "Bearer " + verifier["token"]:
-                        return self._send(200, {"worker_id": "draft1", "ready": True})
+                        return self._send(200, {"worker_id": "draft1", "worker_alias": "draft-1234567890ab", "ready": True})
                     return self._send(401, {"error": "credential required"})
                 if path == "/mcp":
                     if not self._authorized():

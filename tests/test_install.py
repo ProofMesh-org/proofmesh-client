@@ -175,7 +175,7 @@ def test_compose_must_receive_verified_probe(home, monkeypatch, capsys, ready):
     def enroll(url, route, bearer, data):
         assert route == "/v1/draft/enroll" and bearer == token
         calls.append(route)
-        return {"worker_id": "draft1", "ready": ready}
+        return {"worker_id": "a" * 64, "worker_alias": "draft-1234567890ab", "ready": ready}
     def compose(argv, **kwargs):
         cmds.append(argv)
         if argv[:3] == ["docker", "image", "inspect"]:
@@ -183,7 +183,7 @@ def test_compose_must_receive_verified_probe(home, monkeypatch, capsys, ready):
         env = kwargs["env"]
         assert kwargs["check"] and argv[:2] == ["docker", "compose"]
         assert token not in str(argv)
-        assert env["PM_DRAFT_PAT"] == token and env["PM_VERIFY_WORKER_ID"] == "draft1"
+        assert env["PM_DRAFT_PAT"] == token and env["PM_VERIFY_WORKER_ID"] == "draft-1234567890ab"
         assert "PROOFMESH_TOKEN" not in env
         assert all(token not in p.read_text() for p in home.glob("*.yml"))
         if "up" in argv:
@@ -195,23 +195,22 @@ def test_compose_must_receive_verified_probe(home, monkeypatch, capsys, ready):
     if ready:
         device_login.install_verifier("https://example.org", path)
         out = capsys.readouterr().out
-        assert "已确认草稿节点注册" in out
+        assert "已确认验证节点注册" in out
         assert "docker compose -p pm-draft-" in out and "logs -f" in out and "down" in out
         assert token not in out
     else:
         with pytest.raises(ValueError, match="自检"):
             device_login.install_verifier("https://example.org", path)
-    assert len(calls) == 2
+    assert len(calls) == (2 if ready else 11)
     assert [c[2] if c[1] == "image" else c[-1] if "pull" in c else "up" for c in cmds] == ["inspect", "pull", "up"]
     assert "PM_VERIFY_LEAN_MEMORY_MB:-8192" in (home / "participant.yml").read_text()
     overlay = json.loads((home / "participant.override.yml").read_text())
-    assert overlay["services"]["verifier"]["healthcheck"]["start_period"] == "180s"
-    assert overlay["services"]["verifier"]["ulimits"]["core"] == {"soft": 0, "hard": 0}
-    script = overlay["services"]["verifier"]["entrypoint"][2]
-    assert "/usr/local/bin/pm-worker-entrypoint --service-once" in script
-    assert "X-PM-Draft-Capabilities: client-memory-mb" in script
-    assert '"memory_mb":8192,' in script
-    assert 'grep -qE' in script
+    verifier = overlay["services"]["verifier"]
+    assert "entrypoint" not in verifier
+    assert verifier["environment"] == {"PM_VERIFY_WORKER_TOKEN_FILE": "/run/secrets/draft_pat"}
+    assert verifier["secrets"] == ["draft_pat"]
+    assert verifier["healthcheck"]["start_period"] == "180s"
+    assert verifier["ulimits"]["core"] == {"soft": 0, "hard": 0}
 
 
 def test_interactive_prover_skips_verifier_notice(home, fake_host, monkeypatch, capsys):
@@ -401,7 +400,7 @@ def test_install_verifier_skips_pull_when_cached_and_redacts_failure_logs(home, 
     token = "pmt_" + secrets.token_urlsafe(32)
     device_login.atomic_write(path, token)
     cmds = []
-    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "draft1", "ready": True})
+    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "draft1", "worker_alias": "draft1", "ready": True})
     def fake_run(argv, **kwargs):
         cmds.append(argv)
         if argv[:3] == ["docker", "image", "inspect"]:
@@ -422,7 +421,7 @@ def test_install_verifier_skips_pull_when_cached_and_redacts_failure_logs(home, 
 def test_install_verifier_pull_failure_reports_clear_error(home, monkeypatch):
     path = home / "draft_verifier.token"
     device_login.atomic_write(path, "pmt_" + secrets.token_urlsafe(32))
-    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "draft1", "ready": True})
+    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "draft1", "worker_alias": "draft1", "ready": True})
     def fake_run(argv, **kwargs):
         if argv[:3] == ["docker", "image", "inspect"]:
             return subprocess.CompletedProcess(argv, 1, "", "")
@@ -432,6 +431,23 @@ def test_install_verifier_pull_failure_reports_clear_error(home, monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake_run)
     with pytest.raises(ValueError, match="拉取 Verifier 镜像失败"):
         device_login.install_verifier("https://example.org", path)
+
+
+def test_install_verifier_rejects_legacy_bridge_without_recreating_container(home, monkeypatch):
+    path = home / "draft_verifier.token"
+    compose = home / "participant.yml"
+    overlay = home / "participant.override.yml"
+    device_login.atomic_write(path, "pmt_" + secrets.token_urlsafe(32))
+    device_login.atomic_write(compose, "legacy-compose")
+    device_login.atomic_write(overlay, "legacy-overlay")
+    cmds = []
+    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "a" * 64, "ready": True})
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: cmds.append(argv))
+    with pytest.raises(ValueError, match="升级.*保留"):
+        device_login.install_verifier("https://example.org", path)
+    assert cmds == []
+    assert compose.read_text() == "legacy-compose"
+    assert overlay.read_text() == "legacy-overlay"
 
 
 def test_preflight_verifier_checks_env_and_endpoint(monkeypatch, capsys):
