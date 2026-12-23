@@ -1,6 +1,6 @@
 """Device flow, shared by scripted setup and explicit login."""
 
-import argparse, base64, getpass, hmac, json, os, re
+import argparse, base64, hmac, json, os, re
 import shlex, shutil, subprocess, sys, time, uuid
 from http.client import HTTPException
 from pathlib import Path
@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
-from . import __version__, stdio
+from . import __version__, network, stdio
 from .util import atomic_write
 from .validation import validate_host_url
 
@@ -17,15 +17,14 @@ VERIFIER_DEVICES = {"draft_verifier", "trusted_verifier"}
 # Read before --publish renames the zipapp. Keeping a zipfile.Path open
 # would lock the temporary archive on Windows and prevent os.replace.
 COMPOSE = get_data("proofmesh_client", "installers/compose.yml").decode("utf-8")
-PARTICIPANT = get_data("proofmesh_client", "installers/participant.sh").decode("utf-8").replace("\r\n", "\n")
-VERIFIER_NOTICE = "请使用菜单 4 通过 Docker 接入草稿验证。独立可信服务见 https://github.com/ProofMesh-org/ProofMesh-Verifier"
+VERIFIER_NOTICE = "请使用菜单 4 通过 Docker 接入统一验证节点（默认验证草稿，管理员授权后自动接正式 L1）。专用重档位见 https://github.com/ProofMesh-org/ProofMesh-Verifier"
 MODES = ("prover", "researcher", "planner", "verifier")
 MENU = """你想怎样参与？（可多选）
 
   1  Prover      领取证明节点，用 Lean 编写并提交证明。任何级别模型可参与
   2  Researcher  参与开放课题的探索，研究思路、寻找反例或提出拆解方案。高级模型可额外勾选
-  3  Planner     创建课题、拆分证明任务，审阅并整合成员的成果。仅限受邀的数学组成员
-  4  Verifier    用 Docker 运行独立草稿验证节点，需 Docker Compose v2
+  3  Planner     创建课题、拆分证明任务，审阅并整合成员的成果。需管理员授予 Planner 权限
+  4  Verifier    用 Docker 运行统一验证节点（草稿 / 授权后可接正式 L1），需 Docker Compose v2
 
 输入编号，空格分隔。输入 all 全选，回车退出。"""
 
@@ -103,36 +102,8 @@ def select_modes(choices):
     return modes
 
 
-def join_team(url, setup, account, roles):
-    if account.get("pending") and not account.get("member_id"):
-        raise ValueError("旧成员绑定申请正在等待管理员核准，请勿重复加入")
-    missing = roles.difference(available_roles(account["roles"]), worker_roles(account["roles"]))
-    code = ""
-    if "planner" in missing:
-        if sys.stdin.isatty():
-            code = getpass.getpass("高级邀请码（没有请回车跳过 Planner）：").strip()
-        if not code:
-            missing.remove("planner")
-    member = account.get("member_id") or account["login"]
-    while missing:
-        requested = sorted("verifier" if role == "draft_verifier" else role for role in missing)
-        data = json.dumps(dict(member_id=member, roles=requested, code=code)).encode()
-        try:
-            return request(url, "/api/github/join", setup, data)
-        except HTTPError as exc:
-            exc.close()
-            if exc.code == 403 and code:
-                missing.remove("planner")
-                code = ""
-            elif exc.code in (400, 409) and not account.get("member_id") and sys.stdin.isatty():
-                member = input("成员 ID 不可用，请另填 ID：").strip()
-                if not member:
-                    raise ValueError("已取消加入") from None
-            elif exc.code in (403, 404, 405):
-                break
-            else:
-                raise
-    return account
+def missing_role(url, role):
+    return f"{role.title()}，当前账号未获授权。请在 {url}/account 核对角色，或联系管理员授权。"
 
 
 def login(args):
@@ -159,9 +130,17 @@ def login(args):
     if install:
         print("已选  " + "、".join(mode.title() for mode in MODES if mode in modes), flush=True)
         print(f"\n[1/3] 检查环境\n  Python {sys.version.split()[0]} 可用", flush=True)
+        net = stdio.configure_network(
+            url,
+            getattr(args, "proxy", None),
+            quiet=False,
+            always_probe=not network.is_loopback(url),
+        )
         if "verifier" in modes:
             preflight_verifier(url)
         print("[2/3] 检查设备授权", flush=True)
+    else:
+        net = stdio.configure_network(url, getattr(args, "proxy", None), quiet=True)
     paths = device_paths(args, url, install, roles)
     if not install:
         for path in paths.values():
@@ -173,7 +152,7 @@ def login(args):
         if not source.name.startswith(".client-"): raise ValueError("无法识别安装脚本下载的临时文件")
         os.replace(source, target := source.with_name("client.pyz"))
         sys.argv[0] = str(target)
-    return finish_install(url, paths, modes)
+    return finish_install(url, paths, modes, proxy=net.pinned_arg)
 
 
 def valid_device(url, path, member, role, expired=None):
@@ -189,7 +168,10 @@ def valid_device(url, path, member, role, expired=None):
         if expired is not None:
             expired[role] = token
         return False
-    if identity.get("ok") is not True or identity.get("member_id") != member or identity.get("role") != role:
+    # Menu 4 keeps its original credential path after an administrator grants Trust.
+    granted = set(identity.get("roles") or ()) | ({identity["role"]} if identity.get("role") else set())
+    promoted = role == "draft_verifier" and "trusted_verifier" in granted
+    if identity.get("ok") is not True or identity.get("member_id") != member or not (role in granted or promoted):
         raise ValueError(f"{path} 与当前身份不匹配")
     return True
 
@@ -219,23 +201,20 @@ def device_paths(args, url, install, roles):
     try:
         account = authorize(url, request_roles)
     except HTTPError as exc:
-        if reused and exc.code == 403 and stdio.error_json(exc).get("error") == "no requested role granted":
+        if exc.code == 403 and stdio.error_json(exc).get("error") == "no requested role granted":
             exc.close()
+            if not reused:
+                raise ValueError(missing_role(url, "、".join(sorted(request_roles)))) from None
             for role in sorted(request_roles):
-                print(f"已跳过 {role.title()}，当前账号未获授权。")
+                print("已跳过 " + missing_role(url, role))
             return reused
         raise
     issued = account.get("issued")
-    if issued is None and account.get("device_token_version") == 1:
-        setup = account["setup_token"]
-        account = request(url, "/auth/github/account", setup, b"{}")
-        if install:
-            account = join_team(url, setup, account, request_roles)
-        allowed = set(available_roles(account["roles"]) + worker_roles(account["roles"]))
-    elif isinstance(issued, dict) and issued.keys() <= request_roles:
-        allowed = set(issued)
-    else:
+    if account.get("device_token_version") == 1:
+        raise ValueError("已停止支持 v1 设备激活，请联系管理员升级 Host 以签发设备 PAT 后重新登录")
+    if not isinstance(issued, dict) or not issued.keys() <= request_roles:
         raise ValueError("Host 返回的设备授权结果不匹配")
+    allowed = set(issued)
     member = account.get("member_id")
     if not member:
         raise ValueError(f"请在 {url}/account 核对成员身份")
@@ -243,8 +222,8 @@ def device_paths(args, url, install, roles):
         raise ValueError(f"当前登录账号 {member} 与本机已有成员 {cached_member} 不一致，请使用 --reauthorize 切换账号")
     for role in sorted(request_roles - allowed):
         if not install:
-            raise ValueError(f"未获授权：{role}")
-        print(f"已跳过 {role.title()}，当前账号未获授权。")
+            raise ValueError(missing_role(url, role))
+        print("已跳过 " + missing_role(url, role))
     roles = request_roles & allowed
     if not roles and not reused:
         raise ValueError("未接入任何身份")
@@ -261,32 +240,24 @@ def device_paths(args, url, install, roles):
         if path.is_symlink() or (path.exists() and not install):
             raise ValueError(f"{path} 已存在，请另选路径")
         if path.exists() and valid_device(url, path, member, role, expired):
-            if issued is not None:
-                extra = issued[role]
-                request(url, "/api/me/tokens/" + quote(extra["token_id"], safe="") + "/revoke", extra["token"], b"{}")
+            extra = issued[role]
+            request(url, "/api/me/tokens/" + quote(extra["token_id"], safe="") + "/revoke", extra["token"], b"{}")
             continue
-        pending.append({"role": role, "name": args.name})
+        pending.append(role)
     if pending:
-        legacy = issued is None
-        if legacy:
-            payload = json.dumps({"devices": pending}).encode()
-            issued = request(url, "/auth/github/device/activate", setup, payload)
-        for spec in pending:
-            role = spec["role"]
+        for role in pending:
             device = issued[role]
             if (device["role"] != role or device.get("member_id") != member
-                    or (legacy and device["token"] != enrollment_token(setup, role, args.name))
-                    or (not legacy and not device["token"].startswith("pmt_"))):
+                    or not device["token"].startswith("pmt_")):
                 raise ValueError("Host 返回的设备凭据不匹配")
-        for spec in pending:
-            role = spec["role"]
+        for role in pending:
             try:
                 if role in expired and stdio.read_token_file(paths[role]) != expired[role]:
                     raise ValueError("凭据文件已变化，请重新运行安装脚本")
                 atomic_write(paths[role], issued[role]["token"] + "\n", replace=role in expired)
             except OSError as exc:
                 raise ValueError(f"设备已授权但无法写入 {paths[role]}，请核对设备并重新授权") from exc
-        if install: print(f"已通过 GitHub 授权并签发凭据（成员 {member}：{', '.join(s['role'] for s in pending)}）。", flush=True)
+        if install: print(f"已通过 GitHub 授权并签发凭据（成员 {member}：{', '.join(pending)}）。", flush=True)
     return paths
 
 
@@ -295,12 +266,15 @@ def client_command():
     return [sys.executable, "-I", str(client)] if client.suffix == ".pyz" else ["proofmesh-client"]
 
 
-def show_config(url, role, path):
+def show_config(url, role, path, proxy=None):
     name = "proofmesh-planner" if role == "planner" else "proofmesh"
     if ".dev" in __version__:
         name += "-dev"
     command, *argv = client_command()
-    argv += ["mcp", "--url", url + "/mcp", "--token-file", str(path)]
+    argv += ["mcp", "--url", url + "/mcp"]
+    if proxy:
+        argv += ["--proxy", proxy]
+    argv += ["--token-file", str(path)]
     join = subprocess.list2cmdline if os.name == "nt" else shlex.join
     print(f"""
 方式一：手动配置 MCP
@@ -321,7 +295,7 @@ args：{json.dumps(argv, ensure_ascii=False)}
 ---------------- 复制结束 ----------------""")
 
 
-def finish_install(url, paths, modes):
+def finish_install(url, paths, modes, proxy=None):
     failed = False
     agents = {role: path for role, path in paths.items() if role not in VERIFIER_DEVICES}
     for role, path in agents.items():
@@ -335,13 +309,17 @@ def finish_install(url, paths, modes):
             print(f"{role} 的 MCP 代理已连通 Host。")
             if role == "prover" and "researcher" in modes:
                 print("Researcher 与 Prover 共用此连接，研究项目请访问 /api/v4/projects。")
+        except HTTPError as exc:
+            exc.close()
+            print(f"{role} 的 MCP 检查失败（HTTP {exc.code}），请检查网络和设备授权。", file=sys.stderr)
+            failed = True
         except (HTTPException, OSError, ValueError, KeyError, TypeError):
             print(f"{role} 的 MCP 检查失败，请检查网络和设备授权。", file=sys.stderr)
             failed = True
     if agents:
         print("客户端安装完成。请选择一种方式接入你的 Agent。")
     for role, path in agents.items():
-        show_config(url, role, path)
+        show_config(url, role, path, proxy=proxy)
     if "draft_verifier" in paths:
         install_verifier(url, paths["draft_verifier"])
     return int(failed)
@@ -378,14 +356,19 @@ def preflight_verifier(url):
 def install_verifier(url, path):
     if not url.startswith("https://"): raise ValueError("安装 Verifier 需要 HTTPS 站点")
     token = stdio.read_token_file(path)
-    worker = _draft_enroll(url, token)["worker_id"]
-    if not isinstance(worker, str) or not worker.isascii() or not worker.isalnum() or len(worker) > 64:
-        raise ValueError("无效的草稿节点编号")
-    print(f"已确认草稿节点注册（{worker[:12]}…），正在准备容器...", flush=True)
-    # Keep the administrator's Compose template intact; only this overlay adds draft secrets.
+    enroll = _draft_enroll(url, token)
+    if enroll.get("quarantined") is True:
+        raise ValueError("该验证节点已被熔断隔离，请联系管理员核查后再试。")
+    worker = enroll.get("worker_alias")
+    if not worker:
+        raise ValueError("当前站点尚未升级至统一验证协议，已保留现有 Verifier 容器；请待站点升级后再重装。")
+    if not isinstance(worker, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", worker):
+        raise ValueError("无效的验证节点编号")
+    print(f"已确认验证节点注册（{worker[:18]}），正在准备容器...", flush=True)
+    # Keep the administrator's Compose template intact; overlay mounts the PAT secret for native pm-worker --service.
     compose, overlay = path.with_name("participant.yml"), path.with_name("participant.override.yml")
     atomic_write(compose, "".join(l for l in COMPOSE.splitlines(True) if not l.lstrip().startswith("PM_VERIFY_WORKER_TOKEN:")))
-    override = {"entrypoint": ["/bin/bash", "-c", PARTICIPANT.replace("$", "$$")], "secrets": ["draft_pat"],
+    override = {"environment": {"PM_VERIFY_WORKER_TOKEN_FILE": "/run/secrets/draft_pat"}, "secrets": ["draft_pat"],
                 "ulimits": {"core": {"soft": 0, "hard": 0}}, "healthcheck": {"interval": "5s", "start_period": "180s"}}
     atomic_write(overlay, json.dumps({"services": {"verifier": override}, "secrets": {"draft_pat": {"environment": "PM_DRAFT_PAT"}}}))
     env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "PM_VERIFY_", "PROOFMESH_"))}
@@ -409,9 +392,17 @@ def install_verifier(url, path):
             if out: print(out, file=sys.stderr)
         except (OSError, subprocess.SubprocessError): pass
         raise ValueError("Verifier 未就绪，请检查 Docker 日志和网络，凭据已保留，可直接重试。") from exc
-    if _draft_enroll(url, token).get("ready") is not True:
-        raise ValueError("草稿服务尚未确认 Lean 自检，请稍后重试。")
-    print(f"Verifier 已通过 Lean 草稿自检，在后台等待任务。\n  状态: docker compose -p {project} ps\n  日志: docker compose -p {project} logs -f\n  停止: docker compose -p {project} down")
+    for attempt in range(10):
+        status = _draft_enroll(url, token)
+        if status.get("quarantined") is True:
+            raise ValueError("验证节点未通过安全自检并已被隔离，请检查本地镜像完整性。")
+        if status.get("ready") is True:
+            break
+        if attempt < 9:
+            time.sleep(3)
+    else:
+        raise ValueError("验证服务尚未确认 Lean 自检，请稍后重试。")
+    print(f"Verifier 已通过 Lean 自检，在后台等待任务。\n  状态: docker compose -p {project} ps\n  日志: docker compose -p {project} logs -f\n  停止: docker compose -p {project} down")
 
 
 def add_login(commands):
@@ -420,6 +411,7 @@ def add_login(commands):
     parser.add_argument("--name", default="v3-" + uuid.uuid4().hex[:12])
     parser.add_argument("--token-out", type=Path)
     parser.add_argument("--reauthorize", action="store_true", help="sign in again to switch GitHub accounts")
+    parser.add_argument("--proxy", default=None, help="network proxy mode: auto, direct, system, or http(s)://host:port")
     parser.add_argument("--direct", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--publish", action="store_true", help=argparse.SUPPRESS)
     roles = parser.add_mutually_exclusive_group()

@@ -85,7 +85,7 @@ def test_decodes_gzip_compressed_429_error_body(server):
     reply, meta = stdio.remote(url + "/gzip-429", None, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert reply["error"]["code"] == -32013
     assert reply["error"]["data"]["error"] == "compression_required"
-    assert reply["error"]["data"]["retry_after_seconds"] == 60
+    assert "retry_after_seconds" not in reply["error"]["data"]
     assert meta["refused"]
     assert "gzip" in (calls[-1][1] or "")
 

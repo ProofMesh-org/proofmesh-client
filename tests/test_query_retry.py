@@ -114,15 +114,16 @@ def test_non_whitelisted_rest_paths_do_not_retry(monkeypatch, path):
     assert opener.open.call_count == 1
 
 
-def test_compression_required_429_is_structured_and_not_replayed(monkeypatch, capsys):
+@pytest.mark.parametrize("delay", ["1", "60"])
+def test_compression_required_429_is_structured_and_not_replayed(monkeypatch, capsys, delay):
     def comp_err():
         body = io.BytesIO(b'{"error":"compression required","hint":"Send Accept-Encoding: gzip"}')
-        return HTTPError("https://example.test", 429, "Too Many Requests", {"Retry-After": "60"}, body)
+        return HTTPError("https://example.test", 429, "Too Many Requests", {"Retry-After": delay}, body)
 
     monkeypatch.setattr(stdio.time, "sleep", Mock())
     opener = Mock()
     monkeypatch.setattr(stdio, "opener", opener)
-    opener.open.side_effect = [comp_err(), comp_err(), denied("30")]
+    opener.open.side_effect = [comp_err(), comp_err(), comp_err(), denied("30")]
 
     reply, meta = stdio.remote("https://example.test", None, tool("claim_exploration"))
     assert opener.open.call_count == 1
@@ -130,12 +131,17 @@ def test_compression_required_429_is_structured_and_not_replayed(monkeypatch, ca
     assert reply["error"]["data"] == {
         "http_status": 429,
         "error": "compression_required",
-        "retry_after_seconds": 60,
     }
     assert meta["refused"]
 
     assert cli.main(["api", "/api/research/projects", "--url", "https://example.test"]) == 1
-    assert "Host HTTP 429 (compression required); retry after 60s" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "Host HTTP 429 (compression required)" in err and "Accept-Encoding: gzip" in err
+    assert "retry after" not in err
+    poll, _ = stdio.remote("https://example.test", None, tool("list_tasks"))
+    assert poll["error"]["data"] == reply["error"]["data"]
+    assert opener.open.call_count == 3
+    stdio.time.sleep.assert_not_called()
 
     assert cli.main(["api", "/api/research/projects", "--url", "https://example.test"]) == 1
     err = capsys.readouterr().err
@@ -220,3 +226,24 @@ def test_v4_projects_non_read_paths_do_not_retry(monkeypatch, path):
     opener.open.side_effect = [denied("1")]
     assert cli.main(["api", path, "--url", "https://example.test"]) == 1
     assert opener.open.call_count == 1
+
+
+def test_401_explains_auth_without_echoing_the_credential_or_response(monkeypatch, capsys):
+    monkeypatch.setattr(stdio, "configure_network", Mock())
+    def reject(*args, **kwargs):
+        raise HTTPError("https://example.test", 401, "secret-marker", {"Retry-After": "1"},
+                         io.BytesIO(b'{"error":"secret-marker"}'))
+    opener = Mock()
+    opener.open.side_effect = reject
+    monkeypatch.setattr(stdio, "opener", opener)
+    reply, meta = stdio.remote("https://example.test", "secret-marker", tool("submit_proof"))
+    assert reply["error"]["data"] == {"http_status": 401, "error": "unauthorized"}
+    assert "doctor" in reply["error"]["message"] and "secret-marker" not in str(reply)
+    assert meta["refused"]
+    notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    assert stdio.remote("https://example.test", None, notification)[0] is None
+    assert cli.main(["doctor", "--url", "https://example.test"]) == 1
+    err = capsys.readouterr().err
+    assert "Host HTTP 401" in err and "doctor" in err
+    assert "secret-marker" not in err and "retry after" not in err
+    assert opener.open.call_count == 3

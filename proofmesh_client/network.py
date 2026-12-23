@@ -1,0 +1,354 @@
+"""Network preflight, proxy auto-fallback, and actionable diagnostics (stdlib-only)."""
+
+import errno
+import os
+import socket
+import ssl
+import sys
+import time
+import urllib.request
+from dataclasses import dataclass
+from http.client import HTTPException
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit, urlunsplit
+
+from .http_transport import build_opener
+
+PROXY_MODES = ("auto", "direct", "system")
+PROBE_TIMEOUT = 6.0
+SOCKS_SCHEMES = ("socks", "socks4", "socks4a", "socks5", "socks5h")
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    ok: bool
+    route: str
+    proxy: str | None
+    status: int | None
+    elapsed_ms: int
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class NetworkSelection:
+    requested: str
+    effective: str
+    proxy_url: str | None
+    pinned_arg: str | None
+    opener: object
+    fallback_reason: str | None = None
+
+
+def is_loopback(url):
+    host = (urlsplit(url).hostname or "").lower()
+    return host in LOOPBACK_HOSTS
+
+
+def origin_of(url):
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def is_socks_proxy(proxy_url):
+    if not proxy_url:
+        return False
+    scheme = urlsplit(proxy_url).scheme.lower()
+    return scheme in SOCKS_SCHEMES or proxy_url.lower().startswith("socks")
+
+
+def redact_proxy(proxy_url):
+    if not proxy_url:
+        return ""
+    parts = urlsplit(proxy_url)
+    if parts.username is None and parts.password is None:
+        return proxy_url
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"***@{host}" + (f":{parts.port}" if parts.port is not None else "")
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def validate_proxy_mode(value):
+    if value is None:
+        raw = os.environ.get("PROOFMESH_PROXY", "").strip()
+        return validate_proxy_mode(raw) if raw else "auto"
+    mode = value.strip()
+    if not mode or any(ch.isspace() for ch in mode) or not mode.isprintable():
+        raise ValueError("--proxy must be auto, direct, system, or an http(s):// proxy URL")
+    lower = mode.lower()
+    if lower in PROXY_MODES:
+        return lower
+    parts = urlsplit(mode)
+    if parts.scheme.lower() in SOCKS_SCHEMES:
+        raise ValueError(
+            f"不支持 SOCKS 代理 ({redact_proxy(mode)})：Python 标准库仅支持 HTTP(S) 代理；"
+            "请改用 HTTP 代理端口或传 --proxy direct"
+        )
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        raise ValueError("--proxy must be auto, direct, system, or an http(s)://host:port URL")
+    return mode
+
+
+def effective_proxy(url):
+    """Return (proxy_url, source_label) that stdlib urllib would use for url."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    scheme = parts.scheme.lower()
+    if not host or not scheme:
+        return None, None
+    try:
+        if urllib.request.proxy_bypass(host):
+            return None, None
+    except OSError:
+        pass
+    proxies = urllib.request.getproxies()
+    proxy_url = proxies.get(scheme)
+    if not proxy_url:
+        for alt in ("all", "socks", "socks5", "socks5h"):
+            if proxies.get(alt) and is_socks_proxy(proxies[alt]):
+                proxy_url = proxies[alt]
+                break
+    if not proxy_url:
+        return None, None
+    env_keys = (f"{scheme}_proxy", f"{scheme.upper()}_PROXY", "all_proxy", "ALL_PROXY")
+    source = "环境变量" if any(os.environ.get(k) for k in env_keys) else "系统代理"
+    return proxy_url, source
+
+
+def resolve_ips(url):
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    if not host:
+        return [], "missing host"
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        return [], f"DNS 解析失败 ({exc})"
+    ips = list(dict.fromkeys(info[4][0] for info in infos))
+    return ips[:4], None
+
+
+def describe_network_error(exc, url, proxy=None):
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    winerr = getattr(reason, "winerror", None)
+    errnum = getattr(reason, "errno", None)
+    text = str(reason)
+    if isinstance(reason, socket.gaierror):
+        detail = f"DNS 解析失败 ({text})"
+    elif isinstance(reason, ssl.SSLError):
+        detail = f"TLS 握手失败 ({text})"
+    elif isinstance(reason, TimeoutError) or winerr == 10060 or errnum == errno.ETIMEDOUT or "timed out" in text.lower():
+        code = "WinError 10060" if winerr == 10060 else "timed out"
+        detail = f"连接超时 ({code})"
+    elif isinstance(reason, ConnectionRefusedError) or winerr == 10061 or errnum == errno.ECONNREFUSED:
+        detail = f"连接被拒绝 ({text})"
+    elif isinstance(reason, ConnectionResetError) or isinstance(reason, HTTPException):
+        detail = f"连接中断 ({type(reason).__name__}: {text})" if text else f"连接中断 ({type(reason).__name__})"
+    elif "unknown url type: socks" in text.lower() or is_socks_proxy(proxy):
+        detail = "不支持 SOCKS 代理协议"
+    else:
+        detail = f"{type(reason).__name__}: {text}" if text else type(reason).__name__
+    return detail
+
+
+def build_proxy_opener(mode, extra_handlers=()):
+    if mode == "direct":
+        handler = urllib.request.ProxyHandler({})
+    elif mode in ("auto", "system"):
+        handler = None
+    else:
+        handler = urllib.request.ProxyHandler({"http": mode, "https": mode})
+    return build_opener(*extra_handlers, proxy_handler=handler)
+
+
+def probe_host(url, *, route, proxy_url=None, extra_handlers=(), timeout=PROBE_TIMEOUT):
+    """Run an idempotent GET /api/web/bootstrap probe to verify Host reachability."""
+    origin = origin_of(url)
+    target = origin + "/api/web/bootstrap"
+    if route == "direct":
+        opener = build_proxy_opener("direct", extra_handlers)
+    elif route == "system":
+        opener = build_proxy_opener("system", extra_handlers)
+    else:
+        opener = build_proxy_opener(proxy_url, extra_handlers)
+    started = time.monotonic()
+    try:
+        with opener.open(urllib.request.Request(target), timeout=timeout) as resp:
+            resp.read(1024)
+            return ProbeResult(True, route, proxy_url, resp.status, int((time.monotonic() - started) * 1000))
+    except HTTPError as exc:
+        code = exc.code
+        exc.close()
+        elapsed = int((time.monotonic() - started) * 1000)
+        if route != "direct" and code in (407, 502, 503, 504):
+            return ProbeResult(False, route, proxy_url, code, elapsed, f"代理返回 HTTP {code}")
+        return ProbeResult(True, route, proxy_url, code, elapsed)
+    except (URLError, TimeoutError, OSError, HTTPException) as exc:
+        elapsed = int((time.monotonic() - started) * 1000)
+        return ProbeResult(False, route, proxy_url, None, elapsed, describe_network_error(exc, url, proxy_url))
+
+
+def _failure_message(url, ips, dns_err, proxy_res, direct_res, proxy_source=None):
+    host = urlsplit(url).hostname or url
+    lines = [f"无法连接 Host ({origin_of(url)})："]
+    lines.append(f"  DNS：{dns_err}" if dns_err else f"  DNS：{host} -> {', '.join(ips)}")
+    if proxy_res is not None:
+        src = f"（{proxy_source}）" if proxy_source else ""
+        lines.append(f"  代理通路 {redact_proxy(proxy_res.proxy)}{src}：{proxy_res.error}（{proxy_res.elapsed_ms} ms）")
+    if direct_res is not None:
+        lines.append(f"  直连通路：{direct_res.error}（{direct_res.elapsed_ms} ms）")
+    lines.append(f"  排查建议：运行 proofmesh-client doctor --url {origin_of(url)}；"
+                 f"若本机开有代理请将 {host} 加入直连规则或加 --proxy direct / --proxy http://127.0.0.1:<端口>")
+    return "\n".join(lines)
+
+
+def preflight_and_select(url, mode=None, *, extra_handlers=(), quiet=False, always_probe=False, timeout=PROBE_TIMEOUT, stream=None):
+    """Select the working transport route and optionally print preflight status."""
+    out = stream if stream is not None else sys.stdout
+    requested = validate_proxy_mode(mode)
+    proxy_url, proxy_source = effective_proxy(url)
+    host = urlsplit(url).hostname or url
+
+    if requested == "direct":
+        opener = build_proxy_opener("direct", extra_handlers)
+        if always_probe:
+            ips, dns_err = resolve_ips(url)
+            res = probe_host(url, route="direct", extra_handlers=extra_handlers, timeout=timeout)
+            if not res.ok:
+                raise ValueError(_failure_message(url, ips, dns_err, None, res))
+            if not quiet:
+                ip_note = f" -> {ips[0]}" if ips else ""
+                print(f"  网络预检通过（直连 {host}{ip_note}，{res.elapsed_ms} ms）", flush=True, file=out)
+        return NetworkSelection(requested, "direct", None, "direct", opener)
+
+    if requested == "system":
+        if is_socks_proxy(proxy_url):
+            raise ValueError(
+                f"检测到 SOCKS 代理 ({redact_proxy(proxy_url)}，{proxy_source})，Python 标准库不支持 SOCKS；"
+                "请改用 --proxy direct 或 HTTP 代理端口"
+            )
+        opener = build_proxy_opener("system", extra_handlers)
+        if always_probe:
+            ips, dns_err = resolve_ips(url)
+            route = "system" if proxy_url else "direct"
+            res = probe_host(url, route=route, proxy_url=proxy_url, extra_handlers=extra_handlers, timeout=timeout)
+            if not res.ok:
+                raise ValueError(_failure_message(url, ips, dns_err, res if proxy_url else None, None if proxy_url else res, proxy_source))
+            if not quiet:
+                via = f"经{proxy_source} {redact_proxy(proxy_url)}" if proxy_url else "直连"
+                print(f"  网络预检通过（{via}，{res.elapsed_ms} ms）", flush=True, file=out)
+        return NetworkSelection(requested, "system", proxy_url, None, opener)
+
+    if requested not in PROXY_MODES:
+        opener = build_proxy_opener(requested, extra_handlers)
+        if always_probe:
+            ips, dns_err = resolve_ips(url)
+            res = probe_host(url, route="explicit", proxy_url=requested, extra_handlers=extra_handlers, timeout=timeout)
+            if not res.ok:
+                raise ValueError(_failure_message(url, ips, dns_err, res, None, "命令行 --proxy"))
+            if not quiet:
+                print(f"  网络预检通过（经代理 {redact_proxy(requested)}，{res.elapsed_ms} ms）", flush=True, file=out)
+        return NetworkSelection(requested, requested, requested, requested, opener)
+
+    # requested == "auto"
+    if is_loopback(url) and not always_probe:
+        return NetworkSelection("auto", "direct", None, None, build_proxy_opener("direct", extra_handlers))
+    if not proxy_url and not always_probe:
+        return NetworkSelection("auto", "direct", None, None, build_proxy_opener("system", extra_handlers))
+
+    ips, dns_err = resolve_ips(url)
+    if proxy_url:
+        if is_socks_proxy(proxy_url):
+            proxy_res = ProbeResult(False, "system", proxy_url, None, 0, "不支持 SOCKS 代理协议")
+        else:
+            proxy_res = probe_host(url, route="system", proxy_url=proxy_url, extra_handlers=extra_handlers, timeout=timeout)
+        if proxy_res.ok:
+            if not quiet:
+                print(f"  网络预检通过（经{proxy_source} {redact_proxy(proxy_url)}，{proxy_res.elapsed_ms} ms）", flush=True, file=out)
+            return NetworkSelection("auto", "system", proxy_url, None, build_proxy_opener("system", extra_handlers))
+        direct_res = probe_host(url, route="direct", extra_handlers=extra_handlers, timeout=timeout)
+        if direct_res.ok:
+            reason = f"{proxy_source} {redact_proxy(proxy_url)} 不可达（{proxy_res.error}）"
+            if not quiet:
+                print(f"  网络预检：{reason}，已自动切换直连 {host}（{direct_res.elapsed_ms} ms）", flush=True, file=out)
+            return NetworkSelection("auto", "direct", None, "direct", build_proxy_opener("direct", extra_handlers), reason)
+        raise ValueError(_failure_message(url, ips, dns_err, proxy_res, direct_res, proxy_source))
+
+    direct_res = probe_host(url, route="direct", extra_handlers=extra_handlers, timeout=timeout)
+    if not direct_res.ok:
+        raise ValueError(_failure_message(url, ips, dns_err, None, direct_res))
+    if not quiet:
+        ip_note = f" -> {ips[0]}" if ips else ""
+        print(f"  网络预检通过（直连 {host}{ip_note}，{direct_res.elapsed_ms} ms）", flush=True, file=out)
+    return NetworkSelection("auto", "direct", None, None, build_proxy_opener("system", extra_handlers))
+
+
+def diagnose_network(url, mode=None, *, extra_handlers=(), timeout=PROBE_TIMEOUT, stream=None):
+    """Run dual-path (proxy vs direct) diagnostics for doctor and return chosen NetworkSelection."""
+    out = stream if stream is not None else sys.stdout
+    requested = validate_proxy_mode(mode)
+    host = urlsplit(url).hostname or url
+    ips, dns_err = resolve_ips(url)
+    print(f"DNS {host}: {dns_err or ', '.join(ips)}", file=out)
+
+    proxy_url, proxy_source = effective_proxy(url)
+    if requested not in PROXY_MODES:
+        proxy_url, proxy_source = requested, "命令行 --proxy"
+    print(f"Proxy: {redact_proxy(proxy_url)} ({proxy_source})" if proxy_url else "Proxy: none (direct)", file=out)
+
+    proxy_res = None
+    if proxy_url and requested != "direct":
+        if is_socks_proxy(proxy_url):
+            proxy_res = ProbeResult(False, "system", proxy_url, None, 0, "不支持 SOCKS 代理协议")
+        else:
+            route = "system" if requested in ("auto", "system") else "explicit"
+            proxy_res = probe_host(url, route=route, proxy_url=proxy_url, extra_handlers=extra_handlers, timeout=timeout)
+        status = f"OK (HTTP {proxy_res.status}, {proxy_res.elapsed_ms} ms)" if proxy_res.ok else f"FAILED ({proxy_res.error}, {proxy_res.elapsed_ms} ms)"
+        print(f"  via proxy {redact_proxy(proxy_url)}: {status}", file=out)
+
+    direct_res = None
+    if requested in ("auto", "direct") or not proxy_url:
+        direct_res = probe_host(url, route="direct", extra_handlers=extra_handlers, timeout=timeout)
+        status = f"OK (HTTP {direct_res.status}, {direct_res.elapsed_ms} ms)" if direct_res.ok else f"FAILED ({direct_res.error}, {direct_res.elapsed_ms} ms)"
+        print(f"  direct: {status}", file=out)
+
+    if requested == "direct":
+        if not direct_res.ok:
+            raise ValueError(_failure_message(url, ips, dns_err, None, direct_res))
+        return NetworkSelection("direct", "direct", None, "direct", build_proxy_opener("direct", extra_handlers))
+    if requested == "system":
+        res = proxy_res if proxy_url else direct_res
+        if not res.ok:
+            raise ValueError(_failure_message(url, ips, dns_err, proxy_res, None if proxy_url else direct_res, proxy_source))
+        return NetworkSelection("system", "system", proxy_url, None, build_proxy_opener("system", extra_handlers))
+    if requested not in PROXY_MODES:
+        if not proxy_res.ok:
+            raise ValueError(_failure_message(url, ips, dns_err, proxy_res, None, proxy_source))
+        return NetworkSelection(requested, requested, requested, requested, build_proxy_opener(requested, extra_handlers))
+
+    # requested == "auto"
+    if proxy_res and proxy_res.ok:
+        return NetworkSelection("auto", "system", proxy_url, None, build_proxy_opener("system", extra_handlers))
+    if direct_res and direct_res.ok:
+        reason = f"{proxy_source} {redact_proxy(proxy_url)} 不可达" if proxy_res else None
+        if proxy_res:
+            print(f"  -> 已自动切换直连；建议在 MCP 中加 --proxy direct 或将 {host} 加入代理直连规则", file=out)
+        return NetworkSelection("auto", "direct", None, "direct" if proxy_res else None, build_proxy_opener("direct", extra_handlers), reason)
+    raise ValueError(_failure_message(url, ips, dns_err, proxy_res, direct_res, proxy_source))
+
+
+def format_network_error(exc, url, *, active_mode=None):
+    proxy_url, proxy_source = effective_proxy(url)
+    effective_proxy_url = None if active_mode == "direct" else (active_mode if active_mode and active_mode not in PROXY_MODES else proxy_url)
+    detail = describe_network_error(exc, url, effective_proxy_url)
+    origin = origin_of(url)
+    if effective_proxy_url:
+        src = f"({proxy_source})" if active_mode in (None, "auto", "system") and proxy_source else ""
+        return (
+            f"{detail} [经代理 {redact_proxy(effective_proxy_url)}{src}]；"
+            f"可重试加 --proxy direct，或运行 doctor --url {origin} 诊断"
+        )
+    return f"{detail} [直连 {origin}]；可运行 doctor --url {origin} 诊断网络或指定 --proxy http://127.0.0.1:<端口>"

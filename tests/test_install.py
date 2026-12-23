@@ -60,12 +60,26 @@ def test_verifier_uses_one_grant_and_only_prover_calls_mcp(home, fake_host, monk
         assert "当前未开放探索工单认领" not in output
 
 
-def test_no_planner_grant_no_activation(home, fake_host):
-    fake_host.roles = ["prover"]
+def test_no_planner_grant_no_activation(home, fake_host, capsys):
+    fake_host.device_pats = {}
     with fake_host as host:
         assert cli.main(["login", "--url", host.origin, "--install", "3"]) == 1
-    assert not any(path.endswith("/activate") for _, path, _ in host.requests)
+    assert not any(path in ("/api/github/join", "/auth/github/device/activate") for _, path, _ in host.requests)
     assert not list(home.rglob("*.token"))
+    captured = capsys.readouterr()
+    assert host.origin + "/account" in captured.out + captured.err
+    assert "管理员" in captured.out + captured.err
+
+
+@pytest.mark.parametrize("args", [["--install", "1", "3"], ["--role", "prover"]])
+def test_legacy_setup_rejected_without_followup_requests(home, fake_host, capsys, args):
+    fake_host.device_pats = None
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, *args]) == 1
+    assert [path for _, path, _ in host.requests] == ["/auth/github/device/start", "/auth/github/device/poll"]
+    assert not list(home.rglob("*.token"))
+    output = capsys.readouterr()
+    assert "升级 Host" in output.err and SETUP_TOKEN not in output.out + output.err
 
 
 @pytest.mark.parametrize("extra", [["--install", "verifier", "--direct"], ["--role", "trusted_verifier"]])
@@ -77,12 +91,7 @@ def test_verifier_shows_independent_service_migration_guide(home, fake_host, cap
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX installer")
-@pytest.mark.parametrize("pat", [True, False])
-def test_real_installer_and_generated_command(home, fake_host, tmp_path, pat):
-    if pat:
-        import secrets
-        fake_host.device_pats = {"prover": {"role": "prover", "member_id": "m1",
-                                             "token": "pmt_" + secrets.token_urlsafe(32)}}
+def test_real_installer_and_generated_command(home, fake_host, tmp_path):
     fake_host.bundle = tmp_path / "dist"
     bundle.build(fake_host.bundle)
     with fake_host as host:
@@ -107,14 +116,15 @@ def test_real_installer_and_generated_command(home, fake_host, tmp_path, pat):
 
 def test_login_never_clobbers_existing_token(home, fake_host):
     token = home / "prover.token"
-    fake_host.roles = ["prover"]
+    original = fake_host.device_pats["prover"]["token"]
     with fake_host as host:
         argv = ["login", "--role", "prover", "--name", "laptop-1", "--url", host.origin,
                 "--token-out", str(token)]
         assert cli.main(argv) == 0
+        fake_host.device_pats["prover"]["token"] = "pmt_new"
         assert cli.main(argv) == 1
-    assert token.read_text().strip() == device_login.enrollment_token(SETUP_TOKEN, "prover", "laptop-1")
-    assert sum(path.endswith("/activate") for _, path, _ in host.requests) == 1
+    assert token.read_text().strip() == original
+    assert not any(path.endswith("/activate") for _, path, _ in host.requests)
 
 
 def test_granted_planner_separate_mcp_and_no_private_values(home, fake_host, capsys):
@@ -134,21 +144,12 @@ def test_reinstall_reuses_prover_without_rotation(home, fake_host, capsys):
         first = next(home.rglob("prover.token"))
         initial = first.read_bytes()
         assert cli.main(args + ["1", "3"]) == 0
-    activations = [data["devices"] for _, path, data in host.requests if path.endswith("/activate")]
-    assert [[entry["role"] for entry in devices] for devices in activations] == [["prover"], ["planner"]]
+    assert [data["roles"] for _, path, data in host.requests if path.endswith("/start")] == [["prover"], ["planner"]]
     assert first.read_bytes() == initial
 
 
-def test_wrong_activation_never_publishes_partial_batch(home, fake_host, monkeypatch):
-    real = device_login.request
-
-    def mismatch(url, path, *args, **kwargs):
-        response = real(url, path, *args, **kwargs)
-        if path.endswith("/activate"):
-            response["prover"]["token"] = "wrong"
-        return response
-
-    monkeypatch.setattr(device_login, "request", mismatch)
+def test_wrong_pat_never_publishes_partial_batch(home, fake_host):
+    fake_host.device_pats["prover"]["token"] = "wrong"
     with fake_host as host:
         assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 1
     assert not list(home.rglob("*.token"))
@@ -174,7 +175,7 @@ def test_compose_must_receive_verified_probe(home, monkeypatch, capsys, ready):
     def enroll(url, route, bearer, data):
         assert route == "/v1/draft/enroll" and bearer == token
         calls.append(route)
-        return {"worker_id": "draft1", "ready": ready}
+        return {"worker_id": "a" * 64, "worker_alias": "draft-1234567890ab", "ready": ready}
     def compose(argv, **kwargs):
         cmds.append(argv)
         if argv[:3] == ["docker", "image", "inspect"]:
@@ -182,7 +183,7 @@ def test_compose_must_receive_verified_probe(home, monkeypatch, capsys, ready):
         env = kwargs["env"]
         assert kwargs["check"] and argv[:2] == ["docker", "compose"]
         assert token not in str(argv)
-        assert env["PM_DRAFT_PAT"] == token and env["PM_VERIFY_WORKER_ID"] == "draft1"
+        assert env["PM_DRAFT_PAT"] == token and env["PM_VERIFY_WORKER_ID"] == "draft-1234567890ab"
         assert "PROOFMESH_TOKEN" not in env
         assert all(token not in p.read_text() for p in home.glob("*.yml"))
         if "up" in argv:
@@ -194,23 +195,22 @@ def test_compose_must_receive_verified_probe(home, monkeypatch, capsys, ready):
     if ready:
         device_login.install_verifier("https://example.org", path)
         out = capsys.readouterr().out
-        assert "已确认草稿节点注册" in out
+        assert "已确认验证节点注册" in out
         assert "docker compose -p pm-draft-" in out and "logs -f" in out and "down" in out
         assert token not in out
     else:
         with pytest.raises(ValueError, match="自检"):
             device_login.install_verifier("https://example.org", path)
-    assert len(calls) == 2
+    assert len(calls) == (2 if ready else 11)
     assert [c[2] if c[1] == "image" else c[-1] if "pull" in c else "up" for c in cmds] == ["inspect", "pull", "up"]
     assert "PM_VERIFY_LEAN_MEMORY_MB:-8192" in (home / "participant.yml").read_text()
     overlay = json.loads((home / "participant.override.yml").read_text())
-    assert overlay["services"]["verifier"]["healthcheck"]["start_period"] == "180s"
-    assert overlay["services"]["verifier"]["ulimits"]["core"] == {"soft": 0, "hard": 0}
-    script = overlay["services"]["verifier"]["entrypoint"][2]
-    assert "/usr/local/bin/pm-worker-entrypoint --service-once" in script
-    assert "X-PM-Draft-Capabilities: client-memory-mb" in script
-    assert '"memory_mb":8192,' in script
-    assert 'grep -qE' in script
+    verifier = overlay["services"]["verifier"]
+    assert "entrypoint" not in verifier
+    assert verifier["environment"] == {"PM_VERIFY_WORKER_TOKEN_FILE": "/run/secrets/draft_pat"}
+    assert verifier["secrets"] == ["draft_pat"]
+    assert verifier["healthcheck"]["start_period"] == "180s"
+    assert verifier["ulimits"]["core"] == {"soft": 0, "hard": 0}
 
 
 def test_interactive_prover_skips_verifier_notice(home, fake_host, monkeypatch, capsys):
@@ -247,7 +247,7 @@ def test_powershell_install_and_reinstall(home, fake_host):
             subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
                             "-File", str(installer), "1", "2"], timeout=40, check=True)
             assert (home / "ProofMesh/v3/client.pyz").read_bytes() == (host.bundle / "client.pyz").read_bytes()
-    assert sum(path.endswith("/activate") for _, path, _ in host.requests) == 1
+    assert sum(path.endswith("/start") for _, path, _ in host.requests) == 1
 
 
 def test_reinstall_checks_saved_device_before_signin(home, fake_host):
@@ -276,10 +276,11 @@ def test_reinstall_preserves_credentials_on_host_error_and_refreshes_revoked(hom
         assert cli.main(args) == 1
         assert token.read_bytes() == original
         assert not any(path.startswith("/auth/") for _, path, _ in host.requests)
+        fake_host.device_pats["prover"]["token"] = "pmt_rotated"
         host.get_results["/api/health"] = (401, {})
         assert cli.main(args) == 0
         assert token.read_bytes() != original
-        assert any(path.endswith("/activate") for _, path, _ in host.requests)
+        assert any(path.endswith("/poll") for _, path, _ in host.requests)
 
 
 def test_reinstall_never_guesses_between_accounts(home, fake_host):
@@ -353,6 +354,22 @@ def test_device_pat_add_role_skips_valid_existing_tokens_without_revoke(home, fa
     assert "已跳过 Planner" in capsys.readouterr().out
 
 
+def test_reinstall_after_promotion_keeps_same_verifier_pat(home, fake_host, monkeypatch):
+    device = {"member_id": "m1", "role": "draft_verifier", "token_id": "pat_v",
+              "token": "pmt_" + secrets.token_urlsafe(32)}
+    fake_host.device_pats = {"draft_verifier": device}
+    monkeypatch.setattr(device_login, "preflight_verifier", lambda url: None)
+    monkeypatch.setattr(device_login, "install_verifier", lambda url, path: None)
+    with fake_host as host:
+        args = ["login", "--url", host.origin, "--install", "4"]
+        assert cli.main(args) == 0
+        host.device_pats = {"trusted_verifier": dict(device, role="trusted_verifier")}
+        host.requests.clear()
+        assert cli.main(args) == 0
+        assert not any(path.endswith(("/start", "/revoke")) for _, path, _ in host.requests)
+        assert next(home.rglob("draft_verifier.token")).read_text().strip() == device["token"]
+
+
 def test_device_pat_partial_reuse_rejects_account_mismatch(home, fake_host, monkeypatch, capsys):
     fake_host.device_pats = {
         "prover": {"member_id": "m1", "role": "prover", "token_id": "pat_p",
@@ -383,7 +400,7 @@ def test_install_verifier_skips_pull_when_cached_and_redacts_failure_logs(home, 
     token = "pmt_" + secrets.token_urlsafe(32)
     device_login.atomic_write(path, token)
     cmds = []
-    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "draft1", "ready": True})
+    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "draft1", "worker_alias": "draft1", "ready": True})
     def fake_run(argv, **kwargs):
         cmds.append(argv)
         if argv[:3] == ["docker", "image", "inspect"]:
@@ -404,7 +421,7 @@ def test_install_verifier_skips_pull_when_cached_and_redacts_failure_logs(home, 
 def test_install_verifier_pull_failure_reports_clear_error(home, monkeypatch):
     path = home / "draft_verifier.token"
     device_login.atomic_write(path, "pmt_" + secrets.token_urlsafe(32))
-    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "draft1", "ready": True})
+    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "draft1", "worker_alias": "draft1", "ready": True})
     def fake_run(argv, **kwargs):
         if argv[:3] == ["docker", "image", "inspect"]:
             return subprocess.CompletedProcess(argv, 1, "", "")
@@ -414,6 +431,23 @@ def test_install_verifier_pull_failure_reports_clear_error(home, monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake_run)
     with pytest.raises(ValueError, match="拉取 Verifier 镜像失败"):
         device_login.install_verifier("https://example.org", path)
+
+
+def test_install_verifier_rejects_legacy_bridge_without_recreating_container(home, monkeypatch):
+    path = home / "draft_verifier.token"
+    compose = home / "participant.yml"
+    overlay = home / "participant.override.yml"
+    device_login.atomic_write(path, "pmt_" + secrets.token_urlsafe(32))
+    device_login.atomic_write(compose, "legacy-compose")
+    device_login.atomic_write(overlay, "legacy-overlay")
+    cmds = []
+    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "a" * 64, "ready": True})
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: cmds.append(argv))
+    with pytest.raises(ValueError, match="升级.*保留"):
+        device_login.install_verifier("https://example.org", path)
+    assert cmds == []
+    assert compose.read_text() == "legacy-compose"
+    assert overlay.read_text() == "legacy-overlay"
 
 
 def test_preflight_verifier_checks_env_and_endpoint(monkeypatch, capsys):
