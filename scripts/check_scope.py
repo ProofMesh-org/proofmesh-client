@@ -42,7 +42,7 @@ def main() -> int:
     print(f"{files} files, {lines} lines, delta {delta:+d} "
           f"from {BASELINE_LINES} lines (2849eef)")
     if lines > WARNING_LINES:
-        print(f"Warning: package exceeds {WARNING_LINES} lines", file=sys.stderr)
+        print(f"Warning: package exceeds {WARNING_LINES} lines")
     return 0
 
 

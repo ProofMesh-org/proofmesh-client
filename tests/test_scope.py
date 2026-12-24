@@ -54,8 +54,10 @@ def test_counts_all_head_blobs_including_assets(repo):
     assert not result.stderr
 
 
-@pytest.mark.parametrize("lines, delta", [(1801, "-4455"), (6257, "+1")])
-def test_warning_is_informational_and_delta_is_signed(repo, lines, delta):
+@pytest.mark.parametrize(
+    "lines, delta, warning", [(1800, "-4456", False), (1801, "-4455", True), (6257, "+1", True)]
+)
+def test_warning_is_informational_and_delta_is_signed(repo, lines, delta, warning):
     package = repo / "proofmesh_client"
     package.mkdir()
     (package / "a.py").write_bytes(b"# comment\n" * lines)
@@ -63,7 +65,8 @@ def test_warning_is_informational_and_delta_is_signed(repo, lines, delta):
     result = run_scope(repo)
     assert result.returncode == 0
     assert f"delta {delta} " in result.stdout
-    assert "Warning" in result.stderr
+    assert ("Warning" in result.stdout) == warning
+    assert not result.stderr
 
 
 @pytest.mark.parametrize("empty_blob", [False, True])
