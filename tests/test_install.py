@@ -43,7 +43,7 @@ def test_verifier_uses_one_grant_and_only_prover_calls_mcp(home, fake_host, monk
     launched, preflights = [], []
     monkeypatch.setattr(sys, "stdin", io.StringIO(selection + "\n"))
     monkeypatch.setattr(device_login, "preflight_verifier", preflights.append)
-    monkeypatch.setattr(device_login, "install_verifier", lambda url, path: launched.append(path.name))
+    monkeypatch.setattr(device_login, "install_verifier", lambda url, path, auto_upgrade=None: launched.append(path.name))
     with fake_host as host:
         assert cli.main(["login", "--url", host.origin, "--install"]) == 0
     output = capsys.readouterr().out
@@ -189,7 +189,9 @@ def verifier_install(home, monkeypatch):
             assert "--network=none" in argv and "--cap-drop=ALL" in argv and token not in str(argv)
             events.append("probe")
             return subprocess.CompletedProcess(argv, 0, "", "")
-        assert kwargs["check"] and argv[:2] == ["docker", "compose"]
+        assert argv[:2] == ["docker", "compose"]
+        if "down" not in argv:
+            assert kwargs["check"]
         env = kwargs["env"]
         assert "PM_DRAFT_PAT" not in env and "PM_VERIFY_WORKER_TOKEN" not in env
         assert "PM_VERIFY_URL" not in env and "PROOFMESH_TOKEN" not in env
@@ -199,6 +201,8 @@ def verifier_install(home, monkeypatch):
         if "up" in argv:
             assert "--force-recreate" in argv and "--remove-orphans" in argv and "--wait" in argv
             events.append("up")
+        elif "down" in argv:
+            events.append("down")
         else:
             assert "pull" in argv
             events.append("pull")
@@ -217,6 +221,7 @@ def verifier_install(home, monkeypatch):
         device_login.install_verifier("https://example.org", path)
         return events
 
+    install.events = events
     monkeypatch.setenv("PROOFMESH_TOKEN", secrets.token_urlsafe(32))
     monkeypatch.setenv("PM_DRAFT_PAT", "ambient-secret-must-be-stripped")
     monkeypatch.setattr(device_login.time, "sleep", sleep)
@@ -224,17 +229,26 @@ def verifier_install(home, monkeypatch):
     return install
 
 
-def test_verifier_probes_after_start_and_stops_when_ready(verifier_install):
+def test_verifier_probes_after_start_and_stops_when_ready(verifier_install, home):
     assert verifier_install() == ["register", "inspect", "pull", "probe", "up", "ready"]
+    assert not list(home.glob("*.next.yml"))
 
 
 def test_verifier_accepts_readiness_at_timeout(verifier_install):
     verifier_install(ready_after=27)
 
 
-def test_verifier_rejects_late_readiness(verifier_install):
+def test_verifier_rejects_late_readiness(verifier_install, home):
     with pytest.raises(ValueError, match="尚未确认"):
         verifier_install(ready_after=28)
+    events = verifier_install.events
+    assert events[:5] == ["register", "inspect", "pull", "probe", "up"]
+    assert events[-1] == "down" and events.count("pending") == 10
+    assert not list(home.glob("*.next.yml"))
+    assert not (home / "participant.yml").exists()
+    assert not (home / "participant.override.yml").exists()
+    assert not (home / "participant.json").exists()
+    assert (home / "draft_verifier.token").exists()
 
 
 def test_verifier_maintenance_commands_do_not_expose_token(verifier_install, home, capsys):
@@ -398,7 +412,7 @@ def test_device_pat_add_role_skips_valid_existing_tokens_without_revoke(home, fa
         for role in ("draft_verifier", "prover")
     }
     monkeypatch.setattr(device_login, "preflight_verifier", lambda url: None)
-    monkeypatch.setattr(device_login, "install_verifier", lambda url, path: None)
+    monkeypatch.setattr(device_login, "install_verifier", lambda url, path, auto_upgrade=None: None)
     with fake_host as host:
         assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 0
         initial_verifier = next(home.rglob("draft_verifier.token")).read_bytes()
@@ -423,7 +437,7 @@ def test_reinstall_after_promotion_keeps_same_verifier_pat(home, fake_host, monk
               "token": "pmt_" + secrets.token_urlsafe(32)}
     fake_host.device_pats = {"draft_verifier": device}
     monkeypatch.setattr(device_login, "preflight_verifier", lambda url: None)
-    monkeypatch.setattr(device_login, "install_verifier", lambda url, path: None)
+    monkeypatch.setattr(device_login, "install_verifier", lambda url, path, auto_upgrade=None: None)
     with fake_host as host:
         args = ["login", "--url", host.origin, "--install", "4"]
         assert cli.main(args) == 0
@@ -474,14 +488,20 @@ def test_install_verifier_skips_pull_when_cached_and_redacts_failure_logs(home, 
         if "up" in argv:
             raise subprocess.CalledProcessError(1, argv)
         if "logs" in argv:
-            return subprocess.CompletedProcess(argv, 0, f"Draft service HTTP 502 {token}\n", "")
+            other_pat = "pmt_otherLeakedToken_987654"
+            return subprocess.CompletedProcess(argv, 0, f"Draft service HTTP 502 {token} {other_pat}\n", "")
+        if "down" in argv:
+            return subprocess.CompletedProcess(argv, 0, "", "")
         raise AssertionError(f"unexpected command: {argv}")
     monkeypatch.setattr(subprocess, "run", fake_run)
     with pytest.raises(ValueError, match="Docker 日志"):
         device_login.install_verifier("https://example.org", path)
     assert not any("pull" in c for c in cmds)
+    assert any("down" in c for c in cmds)
+    assert not (home / "participant.yml").exists() and not list(home.glob("*.next.yml"))
     err = capsys.readouterr().err
-    assert "Draft service HTTP 502" in err and "[REDACTED]" in err and token not in err
+    assert "Draft service HTTP 502" in err and "[REDACTED]" in err
+    assert token not in err and "pmt_otherLeakedToken_987654" not in err
 
 
 def test_install_verifier_pull_failure_reports_clear_error(home, monkeypatch):
@@ -657,10 +677,10 @@ def test_install_verifier_volume_fallback_and_secret_hygiene(home, monkeypatch, 
         if argv[:2] == ["docker", "run"] and "-i" not in argv:
             return subprocess.CompletedProcess(argv, 1, "", "")  # force Mode B
         if argv[:2] == ["docker", "run"] and "-i" in argv:
-            assert kwargs["input"] == token + "\n" and token not in str(argv)
+            assert kwargs["input"] == (token + "\n").encode("utf-8") and token not in str(argv)
             assert "env" not in kwargs or "PM_DRAFT_PAT" not in kwargs["env"]
             assert "--network=none" in argv and "chown 1000:1000" in argv[-1] and "chmod 0400" in argv[-1]
-            return subprocess.CompletedProcess(argv, 0, "", "")
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
         assert token not in str(argv) and "PM_DRAFT_PAT" not in kwargs["env"]
         return subprocess.CompletedProcess(argv, 0, "", "")
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -807,8 +827,8 @@ def test_revoked_verifier_pat_rotates_resyncs_volume_and_verifies_new_token(home
         if argv[:2] == ["docker", "run"] and "-i" not in argv:
             return subprocess.CompletedProcess(argv, 1, "", "")
         if argv[:2] == ["docker", "run"] and "-i" in argv:
-            synced.append(kwargs["input"].strip())
-            return subprocess.CompletedProcess(argv, 0, "", "")
+            synced.append(kwargs["input"].decode("utf-8").strip())
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
         return subprocess.CompletedProcess(argv, 0, "", "")
     monkeypatch.setattr(device_login, "request", fake_req)
     monkeypatch.setattr(subprocess, "run", fake_run)

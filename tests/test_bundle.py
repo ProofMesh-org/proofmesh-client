@@ -48,6 +48,7 @@ def test_zipapp_contains_only_the_client_package(tmp_path):
         names = archive.namelist()
     assert "__main__.py" in names
     assert "proofmesh_client/stdio.py" in names
+    assert "proofmesh_client/verifier_installer.py" in names
     assert "proofmesh_client/local_config.py" not in names
     assert not any(name in ("proofmesh/server.py", "proofmesh/service.py") for name in names)
     assert not any(name.startswith("proofmesh/") and not name.startswith("proofmesh_client/")
