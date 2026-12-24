@@ -3,7 +3,6 @@ import hashlib
 import io
 import json
 import os
-import re
 import socket
 import ssl
 import subprocess
@@ -227,9 +226,7 @@ def test_mcp_stdio_proxy_flag_and_broken_proxy_direct_bypass(fake_host, bad_prox
             assert proc.wait(timeout=10) == 0
 
 
-def test_install_ps1_downloader_falls_back_to_direct_when_proxy_broken(tmp_path):
-    ps1 = (Path(__file__).resolve().parents[1] / "proofmesh_client/installers/install.ps1").read_text(encoding="utf-8")
-    snippet = re.search(r"'([^']+urllib\.request[^']+)'\s*\|\s*& \$python", ps1).group(1)
+def test_install_ps1_python_downloader_falls_back_to_direct_when_proxy_broken(tmp_path, ps1_downloader):
     payload = b"PK\x03\x04proxy-fallback-client"
     digest = hashlib.sha256(payload).hexdigest().encode()
 
@@ -255,10 +252,10 @@ def test_install_ps1_downloader_falls_back_to_direct_when_proxy_broken(tmp_path)
         try:
             res = subprocess.run(
                 [sys.executable, "-I", "-", f"http://127.0.0.1:{srv.server_port}", str(out_file)],
-                input=snippet, env=env, text=True, capture_output=True, check=True, timeout=15,
+                input=ps1_downloader.encode(), env=env, capture_output=True, check=True, timeout=15,
             )
             assert out_file.read_bytes() == payload
-            assert "retrying direct" in res.stderr
+            assert b"retrying direct" in res.stderr
         finally:
             srv.shutdown()
             srv.server_close()
