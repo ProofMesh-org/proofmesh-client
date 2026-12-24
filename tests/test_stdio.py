@@ -2,10 +2,14 @@ import json
 import os
 import subprocess
 import sys
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pytest
 
+from proofmesh_client import stdio
 from proofmesh_client.stdio import LeaseTracker, claim_window, mcp_url, read_token_file
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -350,3 +354,74 @@ def test_claim_without_agent_id_tracks_claimed_by_across_explicit_and_implicit_c
             assert proc.wait(timeout=10) == 0
         releases = [m for m in host.mcp_calls if (m.get("params") or {}).get("name") == "save_checkpoint"]
         assert len(releases) == 1
+
+
+def _session(*, max_calls=None, auto_release=False):
+    args = SimpleNamespace(
+        url="https://example/mcp", token=None, max_calls=max_calls,
+        max_minutes=None, auto_release=auto_release,
+    )
+    return stdio.ProxySession(args)
+
+
+def test_session_refunds_refusals_and_notifies_only_after_hash_change(monkeypatch):
+    session = _session(max_calls=1)
+    replies = iter([
+        ({"result": {}}, {"tools_hash": "a"}),
+        ({"error": {"code": -32013}}, {"tools_hash": None, "refused": True}),
+        ({"result": {}}, {"tools_hash": "b"}),
+    ])
+    monkeypatch.setattr(stdio, "remote", lambda *args: next(replies))
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "claim_node", "arguments": {}}}
+    assert session.process_line(b"invalid")[0]["error"]["code"] == -32700
+    assert session.process_message({"method": "tools/list"})[1] is False
+    assert session.process_message(request)[0]["error"]["code"] == -32013
+    assert session.calls == 0
+    reply, notify = session.process_message(request)
+    assert "result" in reply and notify
+    assert session.calls == 1
+    assert session.process_message(request)[0]["error"]["code"] == -32010
+
+
+def test_session_preserves_http_error_and_observes_failed_tools(monkeypatch):
+    session = _session()
+    observed = []
+    body = BytesIO(b"private")
+
+    def fail(*args):
+        raise HTTPError("https://example/mcp", 403, "forbidden", {}, body)
+
+    monkeypatch.setattr(stdio, "remote", fail)
+    monkeypatch.setattr(session.leases, "observe", lambda *args: observed.append(args))
+    request = {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+               "params": {"name": "verify_draft", "arguments": {}}}
+    reply, notify = session.process_message(request)
+    assert not notify
+    assert reply["id"] == 9
+    assert reply["error"]["data"] == {"http_status": 403, "error": "forbidden"}
+    assert body.closed
+    assert observed == [("verify_draft", {}, reply)]
+
+
+def test_session_close_skips_only_the_pending_submission_epoch(monkeypatch):
+    session = _session(auto_release=True)
+    session.leases.claims = {
+        ("a", "n1"): {"agent_id": "a", "node_id": "n1", "lease_epoch": 3},
+        ("a", "n2"): {"agent_id": "a", "node_id": "n2", "lease_epoch": 5},
+    }
+    session.leases.pending = {
+        "job1": ("submit_proof", {"agent_id": "a", "node_id": "n1", "lease_epoch": 3}),
+        "job2": ("submit_proof", {"agent_id": "a", "node_id": "n2", "lease_epoch": 4}),
+    }
+    requests = []
+
+    def release(url, token, message, timeout):
+        requests.append(message["params"]["arguments"])
+        return {"result": {}}, {}
+
+    monkeypatch.setattr(stdio, "remote", release)
+    session.close()
+    assert len(requests) == 1
+    assert requests[0]["node_id"] == "n2"
+    assert requests[0]["lease_epoch"] == 5 and requests[0]["release"] is True
