@@ -76,6 +76,33 @@ def forwarding_proxy_server():
         yield origin, hits
 
 
+@pytest.fixture
+def http_proxy_status_server():
+    """Local HTTP proxy returning a configurable status, recording requests."""
+    state = {"status": 407, "seen": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            state["seen"].append((self.path, self.headers.get("Proxy-Authorization")))
+            self.send_response(state["status"])
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as srv:
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            yield state, f"127.0.0.1:{srv.server_port}"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=5)
+
+
 def test_validate_proxy_mode_and_redaction(monkeypatch):
     monkeypatch.delenv("PROOFMESH_PROXY", raising=False)
     assert network.validate_proxy_mode(None) == "auto"
@@ -190,55 +217,42 @@ def test_both_proxy_and_direct_failing_reports_dual_path_diagnostics(bad_proxy_s
 
 
 @pytest.mark.parametrize("status", [407, 502, 503, 504])
-def test_proxy_http_failures_are_reported_as_failed_probes(monkeypatch, status):
-    class FailingOpener:
-        def open(self, *_args, **_kwargs):
-            raise HTTPError(
-                "http://proxy.invalid/https://host.invalid/api/web/bootstrap",
-                status,
-                "proxy failure",
-                {},
-                io.BytesIO(),
-            )
-
-    monkeypatch.setattr(network, "build_proxy_opener", lambda *_args, **_kwargs: FailingOpener())
+def test_proxy_http_failures_are_reported_as_failed_probes(http_proxy_status_server, status):
+    state, hostport = http_proxy_status_server
+    state["status"] = status
     result = network.probe_host(
-        "https://host.invalid",
+        "http://host.invalid",
         route="explicit",
-        proxy_url="http://proxy.invalid:8080",
-        timeout=1,
+        proxy_url=f"http://user:proxy-secret@{hostport}",
+        timeout=2,
     )
     assert not result.ok
     assert result.route == "explicit"
     assert result.status == status
     assert f"HTTP {status}" in result.error
+    assert state["seen"] and state["seen"][0][0] == "http://host.invalid/api/web/bootstrap"
+    assert state["seen"][0][1]
 
 
-def test_explicit_proxy_failure_preserves_actionable_redacted_diagnostic(monkeypatch):
-    monkeypatch.setattr(network, "resolve_ips", lambda _url: (["192.0.2.10"], None))
-    monkeypatch.setattr(
-        network,
-        "probe_host",
-        lambda *_args, **_kwargs: network.ProbeResult(
-            False,
-            "explicit",
-            "http://user:proxy-secret@proxy.invalid:8080",
-            407,
-            4,
-            "代理返回 HTTP 407",
-        ),
-    )
+def test_explicit_proxy_failure_preserves_actionable_redacted_diagnostic(http_proxy_status_server):
+    state, hostport = http_proxy_status_server
+    state["status"] = 407
+    proxy_url = f"http://user:proxy-secret@{hostport}"
     with pytest.raises(ValueError) as exc_info:
         network.preflight_and_select(
-            "https://host.invalid",
-            "http://user:proxy-secret@proxy.invalid:8080",
+            "http://host.invalid",
+            proxy_url,
             always_probe=True,
+            timeout=2,
         )
     message = str(exc_info.value)
+    assert state["seen"], "preflight must reach the real proxy"
+    assert state["seen"][0][0] == "http://host.invalid/api/web/bootstrap"
+    assert state["seen"][0][1]
     assert "HTTP 407" in message
     assert "proxy-secret" not in message
     assert "user:" not in message
-    assert "doctor --url https://host.invalid" in message
+    assert "doctor --url http://host.invalid" in message
 
 
 def test_login_install_persists_direct_proxy_into_mcp_config_after_fallback(tmp_path, fake_host, bad_proxy_server, monkeypatch, capsys):
