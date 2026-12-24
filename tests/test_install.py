@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
 
@@ -164,6 +165,59 @@ def test_auth_poll_backoff(monkeypatch):
     monkeypatch.setattr(device_login, "request", lambda *a, **kw: next(replies))
     assert device_login.authorize("https://example.org", {"prover"})["setup_token"] == SETUP_TOKEN
     assert slept == [2, 2, 7]
+
+
+def test_auth_poll_rate_limit_increases_interval(monkeypatch):
+    clock = [0.0]
+    slept = []
+    monkeypatch.setattr(device_login.time, "monotonic", lambda: clock[0])
+
+    def sleep(seconds):
+        slept.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(device_login.time, "sleep", sleep)
+    rate_limited = HTTPError(
+        "https://example.org/auth/github/device/poll",
+        429,
+        "rate limited",
+        {},
+        io.BytesIO(),
+    )
+    replies = iter([
+        {"interval": 2, "device_code": "d", "expires_in": 120, "user_code": "user"},
+        rate_limited,
+        {"status": "approved", "device_token_version": 2, "issued": {}},
+    ])
+
+    def request(*_args, **_kwargs):
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(device_login, "request", request)
+    result = device_login.authorize("https://example.org", {"prover"})
+    assert result["status"] == "approved"
+    assert slept == [2, 7]
+
+
+def test_auth_poll_rejected_status_stops_without_followup(monkeypatch):
+    monkeypatch.setattr(device_login.time, "sleep", lambda _: None)
+    replies = iter([
+        {"interval": 1, "device_code": "d", "expires_in": 120, "user_code": "user"},
+        {"status": "denied"},
+    ])
+    calls = []
+
+    def request(*args, **kwargs):
+        calls.append((args, kwargs))
+        return next(replies)
+
+    monkeypatch.setattr(device_login, "request", request)
+    with pytest.raises(ValueError, match="授权被拒绝或已过期"):
+        device_login.authorize("https://example.org", {"prover"})
+    assert len(calls) == 2
 
 
 @pytest.fixture
@@ -344,7 +398,8 @@ def test_reinstall_checks_saved_device_before_signin(home, fake_host):
         assert next(home.rglob("prover.token")).read_bytes() == saved
 
 
-def test_reinstall_preserves_credentials_on_host_error_and_refreshes_revoked(home, fake_host):
+@pytest.mark.parametrize("status", [401, 403])
+def test_reinstall_preserves_credentials_on_host_error_and_refreshes_revoked(home, fake_host, status):
     with fake_host as host:
         args = ["login", "--url", host.origin, "--install", "prover"]
         assert cli.main(args) == 0
@@ -356,10 +411,60 @@ def test_reinstall_preserves_credentials_on_host_error_and_refreshes_revoked(hom
         assert token.read_bytes() == original
         assert not any(path.startswith("/auth/") for _, path, _ in host.requests)
         fake_host.device_pats["prover"]["token"] = "pmt_rotated"
-        host.get_results["/api/health"] = (401, {})
+        host.get_results["/api/health"] = (status, {})
         assert cli.main(args) == 0
         assert token.read_bytes() != original
         assert any(path.endswith("/poll") for _, path, _ in host.requests)
+
+
+def test_expired_credential_changed_during_reauth_is_not_overwritten(home, fake_host, monkeypatch):
+    with fake_host as host:
+        args = ["login", "--url", host.origin, "--install", "prover"]
+        assert cli.main(args) == 0
+        token_path = next(home.rglob("prover.token"))
+        new_token = "pmt_reissued_test_token"
+        fake_host.device_pats["prover"]["token"] = new_token
+        host.get_results["/api/health"] = (401, {})
+
+        original_valid_device = device_login.valid_device
+        changed = False
+
+        def valid_device_with_external_change(url, path, member, role, expired=None):
+            nonlocal changed
+            result = original_valid_device(url, path, member, role, expired)
+            if expired is not None and not result and not changed:
+                token_path.write_text("pmt_external_change", encoding="utf-8")
+                changed = True
+            return result
+
+        monkeypatch.setattr(device_login, "valid_device", valid_device_with_external_change)
+        assert cli.main(args) == 1
+
+    assert token_path.read_text(encoding="utf-8").strip() == "pmt_external_change"
+    assert new_token not in token_path.read_text(encoding="utf-8")
+
+
+def test_install_mcp_failure_returns_nonzero_without_exposing_token(home, monkeypatch, capsys):
+    token = "pmt_install_failure_test_token"
+    token_path = home / "prover.token"
+    device_login.atomic_write(token_path, token)
+
+    def fail_remote(_url, received_token, _message, timeout=1100):
+        assert received_token == token and timeout == 30
+        raise HTTPError(
+            "https://example.org/mcp",
+            503,
+            "temporary failure",
+            {},
+            io.BytesIO(b"{}"),
+        )
+
+    monkeypatch.setattr(device_login.stdio, "remote", fail_remote)
+    assert device_login.finish_install("https://example.org", {"prover": token_path}, {"prover"}) == 1
+    captured = capsys.readouterr()
+    assert "HTTP 503" in captured.err
+    assert token not in captured.out + captured.err
+    assert token_path.read_text(encoding="utf-8").strip() == token
 
 
 def test_reinstall_never_guesses_between_accounts(home, fake_host):

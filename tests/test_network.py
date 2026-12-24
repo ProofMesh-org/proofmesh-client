@@ -12,7 +12,7 @@ import urllib.request
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -187,6 +187,58 @@ def test_both_proxy_and_direct_failing_reports_dual_path_diagnostics(bad_proxy_s
     msg = str(exc_info.value)
     assert "DNS：127.0.0.1 -> 127.0.0.1" in msg
     assert "代理通路" in msg and "直连通路" in msg and "doctor --url" in msg
+
+
+@pytest.mark.parametrize("status", [407, 502, 503, 504])
+def test_proxy_http_failures_are_reported_as_failed_probes(monkeypatch, status):
+    class FailingOpener:
+        def open(self, *_args, **_kwargs):
+            raise HTTPError(
+                "http://proxy.invalid/https://host.invalid/api/web/bootstrap",
+                status,
+                "proxy failure",
+                {},
+                io.BytesIO(),
+            )
+
+    monkeypatch.setattr(network, "build_proxy_opener", lambda *_args, **_kwargs: FailingOpener())
+    result = network.probe_host(
+        "https://host.invalid",
+        route="explicit",
+        proxy_url="http://proxy.invalid:8080",
+        timeout=1,
+    )
+    assert not result.ok
+    assert result.route == "explicit"
+    assert result.status == status
+    assert f"HTTP {status}" in result.error
+
+
+def test_explicit_proxy_failure_preserves_actionable_redacted_diagnostic(monkeypatch):
+    monkeypatch.setattr(network, "resolve_ips", lambda _url: (["192.0.2.10"], None))
+    monkeypatch.setattr(
+        network,
+        "probe_host",
+        lambda *_args, **_kwargs: network.ProbeResult(
+            False,
+            "explicit",
+            "http://user:proxy-secret@proxy.invalid:8080",
+            407,
+            4,
+            "代理返回 HTTP 407",
+        ),
+    )
+    with pytest.raises(ValueError) as exc_info:
+        network.preflight_and_select(
+            "https://host.invalid",
+            "http://user:proxy-secret@proxy.invalid:8080",
+            always_probe=True,
+        )
+    message = str(exc_info.value)
+    assert "HTTP 407" in message
+    assert "proxy-secret" not in message
+    assert "user:" not in message
+    assert "doctor --url https://host.invalid" in message
 
 
 def test_login_install_persists_direct_proxy_into_mcp_config_after_fallback(tmp_path, fake_host, bad_proxy_server, monkeypatch, capsys):
