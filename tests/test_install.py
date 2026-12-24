@@ -269,7 +269,7 @@ def test_verifier_compose_defaults_and_secret_mount(verifier_install, home):
     assert "PM_VERIFY_LEAN_MEMORY_MB:-8192" in base_yml and "stop_grace_period: 780s" in base_yml
     assert "PM_VERIFY_DRAIN_TIMEOUT_SECS:-750" in base_yml
     assert all(k not in base_yml for k in ("PM_VERIFY_URL:", "PM_VERIFY_WORKER_TOKEN:", "PM_VERIFY_WORKER_ID:"))
-    assert "participant-v3.3.1" in base_yml and not (home / "participant.auto-upgrade.yml").exists()
+    assert "participant-v3.4.0" in base_yml and not (home / "participant.auto-upgrade.yml").exists()
     overlay = json.loads((home / "participant.override.yml").read_text())
     verifier = overlay["services"]["verifier"]
     assert "entrypoint" not in verifier and verifier["stop_grace_period"] == "780s"
@@ -287,7 +287,7 @@ def test_verifier_compose_defaults_and_secret_mount(verifier_install, home):
     assert verifier["ulimits"]["core"] == {"soft": 0, "hard": 0}
     meta = json.loads((home / "participant.json").read_text())
     assert meta["auto_upgrade"] is False and meta["secret_mode"] == "file" and token not in json.dumps(meta)
-    assert meta["image"].endswith(":participant-v3.3.1")
+    assert meta["image"].endswith(":participant-v3.4.0")
     if os.name != "nt":
         assert path.stat().st_mode & 0o777 == 0o600
 
@@ -758,7 +758,7 @@ def test_install_verifier_auto_upgrade_enable_and_disable_cleanup(home, monkeypa
     assert rm_idx < up_idx and str(auto_file) in cmds[rm_idx]
     assert "--remove-orphans" in cmds[up_idx] and str(auto_file) not in cmds[up_idx]
     meta = json.loads((home / "participant.json").read_text())
-    assert meta["auto_upgrade"] is False and meta["image"].endswith(":participant-v3.3.1")
+    assert meta["auto_upgrade"] is False and meta["image"].endswith(":participant-v3.4.0")
     assert str(auto_file) not in meta["compose_files"]
 
     # Manual deletion of auto_file before disabling still runs --remove-orphans without rm -sf.
@@ -800,7 +800,7 @@ def test_auto_upgrade_cli_flags_prompt_and_dev_refusal(home, fake_host, monkeypa
         assert seen == [None] and "/var/run/docker.sock" not in capsys.readouterr().out
     # DEV image inside COMPOSE also refuses direct install_verifier(..., auto_upgrade=True).
     monkeypatch.setattr(device_login, "__version__", "4.1.0")
-    monkeypatch.setattr(device_login, "COMPOSE", device_login.COMPOSE.replace("participant-v3.3.1", "participant-v3-dev-" + "0" * 40))
+    monkeypatch.setattr(device_login, "COMPOSE", device_login.COMPOSE.replace("participant-v3.4.0", "participant-v3-dev-" + "0" * 40))
     tok_path = home / "draft_verifier.token"
     device_login.atomic_write(tok_path, "pmt_" + secrets.token_urlsafe(32))
     with pytest.raises(ValueError, match="DEV"):
@@ -873,7 +873,7 @@ def test_install_verifier_preserves_auto_upgrade_on_rerun(home, monkeypatch, cap
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
     device_login.install_verifier("https://example.org", path, auto_upgrade=None)
     assert not auto_file.exists() and json.loads(meta_file.read_text())["auto_upgrade"] is False
-    assert json.loads(meta_file.read_text())["image"].endswith(":participant-v3.3.1")
+    assert json.loads(meta_file.read_text())["image"].endswith(":participant-v3.4.0")
     capsys.readouterr()
 
     # Fresh install, interactive TTY with empty input -> defaults to False with [y/N] notice.
@@ -916,7 +916,7 @@ def test_install_verifier_preserves_auto_upgrade_on_rerun(home, monkeypatch, cap
     assert any(c[-3:] == ["rm", "-sf", "watchtower"] for c in cmds)
     assert not auto_file.exists()
     meta = json.loads(meta_file.read_text())
-    assert meta["auto_upgrade"] is False and meta["image"].endswith(":participant-v3.3.1")
+    assert meta["auto_upgrade"] is False and meta["image"].endswith(":participant-v3.4.0")
     capsys.readouterr()
 
     # Explicit auto_upgrade=False (--no-auto-upgrade) disables even when auto_file exists.
@@ -927,7 +927,7 @@ def test_install_verifier_preserves_auto_upgrade_on_rerun(home, monkeypatch, cap
     assert any(c[-3:] == ["rm", "-sf", "watchtower"] for c in cmds)
     assert not auto_file.exists()
     meta = json.loads(meta_file.read_text())
-    assert meta["auto_upgrade"] is False and meta["image"].endswith(":participant-v3.3.1")
+    assert meta["auto_upgrade"] is False and meta["image"].endswith(":participant-v3.4.0")
 
     # DEV build never preserves existing auto_file and never prompts.
     device_login.install_verifier("https://example.org", path, auto_upgrade=True)
