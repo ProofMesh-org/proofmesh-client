@@ -113,9 +113,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sha=$(cat tests/participant-engine.sha)
+          [[ $(wc -c < tests/participant-engine.sha) -eq 41 ]]
+          IFS= read -r sha < tests/participant-engine.sha
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          [[ $(wc -l < tests/participant-engine.sha) -eq 1 ]]
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
