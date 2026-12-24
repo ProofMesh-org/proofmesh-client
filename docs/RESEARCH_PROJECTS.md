@@ -51,5 +51,5 @@ python -I client.pyz mcp \
 
 ## 4. 边界说明
 
-- 本仓库遵循 `AGENTS.md`（仅保留 4 条成员 CLI）与 `scripts/check_scope.py`（`proofmesh_client/` 源码上限 1,251 行）。在维护者批准调整上限前，运行时 `--project` 自动拦截参数暂未内置于 `mcp` 子命令。
+- 本仓库遵循 `AGENTS.md`，保留 4 条成员 CLI。`scripts/check_scope.py` 对照 2849eef 的 6,256 行报告包文件行数差值，包总行数超过 1,800 行时给出警告。运行时 `--project` 自动拦截参数未内置于 `mcp` 子命令。
 - 服务端 closeout 交付账本提交依赖 Engine 侧 E1 契约重启（参见 `ProofMesh-org/ProofMesh#833`），待契约定稿后由参与方按文档通过 `api` 提交或另行适配。

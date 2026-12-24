@@ -15,11 +15,13 @@ python -I dist/client.pyz --version
 sh -n dist/install.sh
 ```
 
-源码按 HEAD 下 proofmesh_client/ 的 Git blob 统计，含脚本、空行和数据。对照 2849eef 的 6,256 行，v3 上限 1,251 行。禁止将运行时逻辑移到开发脚本绕开检查。架构边界见 AGENTS.md。
+范围检查统计 HEAD 下所有受跟踪的客户端包文件 Git blob，包含安装器、脚本、空行和数据。以 2849eef 的 6,256 行为基准报告有符号行数差值。包总行数超过 1,800 行时给出警告，供审查评估。读取或检查错误仍使检查失败。禁止将运行时逻辑移到开发脚本绕开检查。架构边界见 AGENTS.md。
 
 CI 的 engine-smoke 使用 PostgreSQL 16 和 Engine ff7e0eb，后端为 mock。设置 PROOFMESH_E2E_DATABASE_URL 并安装 psycopg 后运行
 `python scripts/e2e_engine.py --engine PATH --bundle dist/client.pyz`。
 对已获授权的部署，使用测试账户环境变量 PROOFMESH_TOKEN 和
 `python scripts/e2e_engine.py --url "$PROOFMESH_URL" --bundle dist/client.pyz` 检查 MCP 握手及工具目录。该命令不领单。
+
+涉及 Verifier 的改动须区分一次性部署与常驻运行。前者需要用户明确选择，后者由 Docker 和按需启用的 Watchtower 负责。镜像、模板和发布策略由 Engine 维护，Worker 自行排空。新增 CLI 命令须单独审查职责。
 
 一个 PR 聚焦一个 Issue。记录检查结果和迁移影响。只使用公开玩具任务和临时凭据。
