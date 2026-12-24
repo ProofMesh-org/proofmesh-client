@@ -143,10 +143,6 @@ def login(args):
         auto = args.auto_upgrade
         if "verifier" in modes:
             if auto is True and _is_dev(): raise ValueError(DEV_AUTO_ERR)
-            if auto is None and not _is_dev() and sys.stdin.isatty():
-                print(AUTO_NOTICE)
-                try: auto = True if input("是否启用自动升级？[y/N] ").strip().lower() in ("y", "yes") else None
-                except EOFError: auto = None
             preflight_verifier(url)
         print("[2/3] 检查设备授权", flush=True)
     else:
@@ -395,8 +391,8 @@ def _write_secret_volume(image, vol, token):
 
 def install_verifier(url, path, *, auto_upgrade=None):
     if not url.startswith("https://"): raise ValueError("安装 Verifier 需要 HTTPS 站点")
-    auto, pinned = bool(auto_upgrade), _base_image()
-    if auto and _is_dev(pinned): raise ValueError(DEV_AUTO_ERR)
+    pinned = _base_image()
+    if auto_upgrade is True and _is_dev(pinned): raise ValueError(DEV_AUTO_ERR)
     token = stdio.read_token_file(path)
     enroll = _draft_enroll(url, token)
     if enroll.get("quarantined") is True: raise ValueError("该验证节点已被熔断隔离，请联系管理员核查后再试。")
@@ -404,9 +400,18 @@ def install_verifier(url, path, *, auto_upgrade=None):
     if not worker: raise ValueError("当前站点尚未升级至统一验证协议，已保留现有 Verifier 容器；请待站点升级后再重装。")
     if not isinstance(worker, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", worker): raise ValueError("无效的验证节点编号")
     print(f"已确认验证节点注册（{worker[:18]}），正在准备容器...", flush=True)
-    if auto: print(AUTO_NOTICE, flush=True)
     project = "pm-draft-" + uuid.uuid5(uuid.NAMESPACE_URL, str(path.absolute())).hex
     compose, overlay, auto_file, meta_file = (path.with_name(n) for n in ("participant.yml", "participant.override.yml", "participant.auto-upgrade.yml", "participant.json"))
+    existing = (not _is_dev(pinned)) and auto_file.exists()
+    if auto_upgrade is None and not _is_dev(pinned) and sys.stdin.isatty():
+        if not existing: print(AUTO_NOTICE, flush=True)
+        q = "当前已启用自动升级（Watchtower 挂载 /var/run/docker.sock）。继续保持自动升级？[Y/n]: " if existing else "是否启用自动升级？[y/N] "
+        try: ans = input(q).strip().lower()
+        except EOFError: ans = ""
+        auto = (ans not in ("n", "no")) if existing else (ans in ("y", "yes"))
+    else:
+        auto = existing if auto_upgrade is None else bool(auto_upgrade)
+        if auto: print(AUTO_NOTICE, flush=True)
     drop = ("PM_VERIFY_URL:", "PM_VERIFY_WORKER_TOKEN:", "PM_VERIFY_WORKER_ID:")
     atomic_write(compose, "".join(l for l in COMPOSE.splitlines(True) if not l.lstrip().startswith(drop)))
     env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "PM_VERIFY_", "PROOFMESH_", "PM_DRAFT_"))}
@@ -445,7 +450,7 @@ def install_verifier(url, path, *, auto_upgrade=None):
         ov = {"services": {"verifier": verifier}, "secrets": {"draft_pat": {"file": str(token_file)}}}
     else:
         verifier["volumes"] = [{"type": "volume", "source": "pm_draft_pat", "target": "/run/secrets", "read_only": True}]
-        ov = {"services": {"verifier": verifier}, "volumes": {"pm_draft_pat": {"name": f"{project}_pm_draft_pat"}}}
+        ov = {"services": {"verifier": verifier}, "volumes": {"pm_draft_pat": {"name": f"{project}_pm_draft_pat", "external": True}}}
     atomic_write(overlay, json.dumps(ov))
     files = [str(compose), str(overlay)] + ([str(auto_file)] if auto else [])
     atomic_write(meta_file, json.dumps({"schema": 1, "url": url, "worker_id": worker, "project": project,

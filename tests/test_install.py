@@ -674,7 +674,8 @@ def test_install_verifier_volume_fallback_and_secret_hygiene(home, monkeypatch, 
     assert overlay["services"]["verifier"]["volumes"] == [
         {"type": "volume", "source": "pm_draft_pat", "target": "/run/secrets", "read_only": True}
     ]
-    assert overlay["volumes"] == {"pm_draft_pat": {"name": vol_name}}
+    assert overlay["volumes"] == {"pm_draft_pat": {"name": vol_name, "external": True}}
+    assert overlay["volumes"]["pm_draft_pat"]["external"] is True
     assert meta["secret_mode"] == "volume" and token not in json.dumps(meta)
     assert any(f"{vol_name}:/secret" in argv for argv, _ in runs if argv[:2] == ["docker", "run"] and "-i" in argv)
     if os.name != "nt":
@@ -759,16 +760,15 @@ def test_auto_upgrade_cli_flags_prompt_and_dev_refusal(home, fake_host, monkeypa
         assert cli.main(["login", "--url", host.origin, "--install", "4", "--auto-upgrade"]) == 0
         assert cli.main(["login", "--url", host.origin, "--install", "4", "--no-auto-upgrade"]) == 0
         assert seen == [True, False]
-        # Interactive TTY prompt: 'y' enables, default empty disables without passing keyword arg.
+        # Without explicit flags, login defers interactive prompt & existing-state check to install_verifier.
         seen.clear()
         class FakeTTY(io.StringIO):
             def isatty(self): return True
         monkeypatch.setattr(sys, "stdin", FakeTTY("y\n"))
         assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 0
-        assert "/var/run/docker.sock" in capsys.readouterr().out
         monkeypatch.setattr(sys, "stdin", FakeTTY("\n"))
         assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 0
-        assert seen == [True, None]
+        assert seen == [None, None]
         # DEV build refuses --auto-upgrade before OAuth and skips interactive prompt.
         seen.clear()
         host.requests.clear()
@@ -831,3 +831,93 @@ def test_install_ps1_supports_auto_upgrade_switches():
     assert "[switch]$AutoUpgrade" in ps1 and "[switch]$NoAutoUpgrade" in ps1
     assert "'--auto-upgrade'" in ps1 and "'--no-auto-upgrade'" in ps1
     assert "$AutoUpgrade -and $NoAutoUpgrade" in ps1
+
+
+def test_install_verifier_preserves_auto_upgrade_on_rerun(home, monkeypatch, capsys):
+    path = home / "draft_verifier.token"
+    device_login.atomic_write(path, "pmt_" + secrets.token_urlsafe(32))
+    cmds = []
+    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "a" * 64, "worker_alias": "draft-keep1", "ready": True})
+    def fake_run(argv, **kwargs):
+        cmds.append(argv)
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    class FakeTTY(io.StringIO):
+        def isatty(self): return True
+    auto_file = home / "participant.auto-upgrade.yml"
+    meta_file = home / "participant.json"
+
+    # Fresh install, non-interactive, auto_upgrade=None -> defaults to False.
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    device_login.install_verifier("https://example.org", path, auto_upgrade=None)
+    assert not auto_file.exists() and json.loads(meta_file.read_text())["auto_upgrade"] is False
+    assert json.loads(meta_file.read_text())["image"].endswith(":participant-v3.3.1")
+    capsys.readouterr()
+
+    # Fresh install, interactive TTY with empty input -> defaults to False with [y/N] notice.
+    monkeypatch.setattr(sys, "stdin", FakeTTY("\n"))
+    device_login.install_verifier("https://example.org", path, auto_upgrade=None)
+    out = capsys.readouterr().out
+    assert "/var/run/docker.sock" in out and "[y/N]" in out
+    assert not auto_file.exists() and json.loads(meta_file.read_text())["auto_upgrade"] is False
+
+    # Fresh install, interactive TTY with 'y' -> enables auto-upgrade.
+    monkeypatch.setattr(sys, "stdin", FakeTTY("y\n"))
+    device_login.install_verifier("https://example.org", path, auto_upgrade=None)
+    out = capsys.readouterr().out
+    assert "/var/run/docker.sock" in out and "[y/N]" in out
+    assert auto_file.exists() and json.loads(meta_file.read_text())["auto_upgrade"] is True
+
+    # Non-interactive re-run (e.g. PAT rotation) with auto_upgrade=None preserves auto-upgrade.
+    cmds.clear()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    device_login.install_verifier("https://example.org", path, auto_upgrade=None)
+    assert not any("rm" in c for c in cmds)
+    assert auto_file.exists()
+    meta = json.loads(meta_file.read_text())
+    assert meta["auto_upgrade"] is True and meta["image"] == device_login.AUTO_IMAGE
+    capsys.readouterr()
+
+    # Interactive re-run with empty input preserves auto-upgrade and shows [Y/n] prompt.
+    cmds.clear()
+    monkeypatch.setattr(sys, "stdin", FakeTTY("\n"))
+    device_login.install_verifier("https://example.org", path, auto_upgrade=None)
+    out = capsys.readouterr().out
+    assert "/var/run/docker.sock" in out and "[Y/n]" in out
+    assert not any("rm" in c for c in cmds)
+    assert auto_file.exists() and json.loads(meta_file.read_text())["auto_upgrade"] is True
+
+    # Interactive re-run with 'n' explicitly disables auto-upgrade and removes Watchtower.
+    cmds.clear()
+    monkeypatch.setattr(sys, "stdin", FakeTTY("n\n"))
+    device_login.install_verifier("https://example.org", path, auto_upgrade=None)
+    assert any(c[-3:] == ["rm", "-sf", "watchtower"] for c in cmds)
+    assert not auto_file.exists()
+    meta = json.loads(meta_file.read_text())
+    assert meta["auto_upgrade"] is False and meta["image"].endswith(":participant-v3.3.1")
+    capsys.readouterr()
+
+    # Explicit auto_upgrade=False (--no-auto-upgrade) disables even when auto_file exists.
+    device_login.install_verifier("https://example.org", path, auto_upgrade=True)
+    assert auto_file.exists()
+    cmds.clear()
+    device_login.install_verifier("https://example.org", path, auto_upgrade=False)
+    assert any(c[-3:] == ["rm", "-sf", "watchtower"] for c in cmds)
+    assert not auto_file.exists()
+    meta = json.loads(meta_file.read_text())
+    assert meta["auto_upgrade"] is False and meta["image"].endswith(":participant-v3.3.1")
+
+    # DEV build never preserves existing auto_file and never prompts.
+    device_login.install_verifier("https://example.org", path, auto_upgrade=True)
+    assert auto_file.exists()
+    cmds.clear()
+    capsys.readouterr()
+    monkeypatch.setattr(device_login, "__version__", "4.1.0.dev0+g0123456789ab")
+    monkeypatch.setattr(sys, "stdin", FakeTTY("y\n"))
+    device_login.install_verifier("https://example.org", path, auto_upgrade=None)
+    out = capsys.readouterr().out
+    assert "/var/run/docker.sock" not in out and "[Y/n]" not in out and "[y/N]" not in out
+    assert any(c[-3:] == ["rm", "-sf", "watchtower"] for c in cmds)
+    assert not auto_file.exists() and json.loads(meta_file.read_text())["auto_upgrade"] is False
