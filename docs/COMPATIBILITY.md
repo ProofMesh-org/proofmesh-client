@@ -27,7 +27,7 @@ Client 版本与 Engine 版本独立。v3 使用契约 1。CI 用固定 Engine f
 ## 分发与回滚
 
 保留 v2 的独立地址和完整制品。旧升级器可能直接用 v3 覆盖现有 profile，先在隔离地址试装。
-v3 同域提供 client.pyz、client.pyz.sha256、install.sh、install.ps1、client-bundle.json。
+v3 渠道同域提供 client.pyz、client.pyz.sha256、install.sh、install.ps1、client-bundle.json（主站路径为 `/client/v3/`；`v3-dist` 分支保留同一套制品）。
 manifest 采用 schema 1，不再提供 client-catalog.json。团队 Host 渲染真实地址。主站也可以直接使用 Engine 联合发布的 v3-dist 渠道。
 Compose 固定在 client.pyz 内，不需要额外静态路由。主站邀请页直接使用 v3-dist，其他团队的 Web 读取同域 Client manifest 选择接入说明。
 

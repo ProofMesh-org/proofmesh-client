@@ -7,7 +7,7 @@ python -m venv .venv
 . .venv/bin/activate
 python -m pip install -e '.[dev]'
 pytest -q
-python scripts/check_version.py v3.0.0
+python scripts/check_version.py "v$(python -c 'import proofmesh_client; print(proofmesh_client.__version__)')"
 python scripts/check_scope.py
 python -m proofmesh_client.bundle dist
 python scripts/check_bundle.py dist
