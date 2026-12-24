@@ -441,7 +441,6 @@ def test_expired_credential_changed_during_reauth_is_not_overwritten(home, fake_
         assert cli.main(args) == 1
 
     assert token_path.read_text(encoding="utf-8").strip() == "pmt_external_change"
-    assert new_token not in token_path.read_text(encoding="utf-8")
 
 
 def test_install_mcp_failure_returns_nonzero_without_exposing_token(home, monkeypatch, capsys):
