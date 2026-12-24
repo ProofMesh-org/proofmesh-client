@@ -194,6 +194,9 @@ def test_explicit_proxy_success_preflight_output_is_redacted(clean_proxy_env, mo
 # ---------------------------------------------------------------------------
 
 def test_login_install_creates_leaf_dir_0700_and_token_0600_under_umask_022(home, monkeypatch, capsys):
+    # POSIX mode bits are only meaningful on POSIX (Windows st_mode is always 0o40777).
+    if os.name != "posix":
+        pytest.skip("POSIX umask and mode-bit semantics")
     old_umask = os.umask(0o022)
     try:
         with FakeHost() as host:
