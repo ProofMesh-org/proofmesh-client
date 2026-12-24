@@ -36,7 +36,7 @@ def installer_files(revision=None):
         data = assets[name]
         for old, new in (
             (directory, directory + b"-dev"),
-            (b"proofmesh.goldbach.tech", b"proofmesh.dwknowledge.cloud"),
+            (b"proofmesh.goldbach.tech", b"proofmesh.atan2.cc"),
             (b"proofmesh-client/v3-dist", b"ProofMesh/v3-dev-dist"),
         ):
             if data.count(old) != 1:

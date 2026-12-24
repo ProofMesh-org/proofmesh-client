@@ -82,7 +82,7 @@ def test_dev_channel_is_isolated_and_cannot_pass_stable_checks(tmp_path):
     for name, directory in (("install.sh", "ProofMesh/v3-dev"), ("install.ps1", r"ProofMesh\v3-dev")):
         script = (tmp_path / name).read_text()
         assert directory in script
-    check_installer_urls(tmp_path, "https://proofmesh.dwknowledge.cloud",
+    check_installer_urls(tmp_path, "https://proofmesh.atan2.cc",
                          "https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist")
     with ZipFile(tmp_path / "client.pyz") as archive:
         assert b"participant-v3-dev-" + revision.encode() in archive.read("proofmesh_client/installers/compose.yml")
@@ -95,7 +95,7 @@ def test_dev_channel_is_isolated_and_cannot_pass_stable_checks(tmp_path):
 
 def test_hosted_mirrors_pin_scripts_and_archive_to_same_site(tmp_path):
     from scripts.build_hosted import build_hosted
-    for revision, host in [(None, "goldbach.tech"), ("a" * 40, "dwknowledge.cloud")]:
+    for revision, host in [(None, "goldbach.tech"), ("a" * 40, "atan2.cc")]:
         directory = tmp_path / host
         build_hosted(directory, revision)
         for name in ("install.sh", "install.ps1"):

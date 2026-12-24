@@ -9,7 +9,7 @@ from proofmesh_client import bundle
 
 def build_hosted(directory, dev_revision=None):
     document = bundle.build(directory, dev_revision=dev_revision)
-    origin = "https://proofmesh.dwknowledge.cloud" if dev_revision else "https://proofmesh.goldbach.tech"
+    origin = "https://proofmesh.atan2.cc" if dev_revision else "https://proofmesh.goldbach.tech"
     for name, start, end, assignment in (
         ("install.sh", "    artifacts=$origin", "    dir=", '    artifacts="$origin/client/v3"'),
         ("install.ps1", "$artifacts = $origin", "$python =", '$artifacts = "$origin/client/v3"'),

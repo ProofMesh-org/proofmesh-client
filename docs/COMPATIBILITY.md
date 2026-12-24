@@ -39,7 +39,7 @@ Client 日常 PR 以 dev 为目标。PR、dev 和 main 均用固定的 Engine �
 
 ### DEV 预发测试
 
-Engine 的 dev 流水线按 Engine 提交构建独立的 Client 测试包，使用预发站 https://proofmesh.dwknowledge.cloud 和绑定该提交的 Verifier 镜像。测试包带有 `.dev0+g` 版本标记，安装目录为 `v3-dev`，MCP 服务名带 `-dev`，凭据及 Compose 项目按 Host 和成员隔离。正式渠道继续使用 `v3-dist`。预发站身份与主站独立。自助加入需同时部署新版 Host 和 DEV 安装包。
+Engine 的 dev 流水线按 Engine 提交构建独立的 Client 测试包，使用预发站 https://proofmesh.atan2.cc 和绑定该提交的 Verifier 镜像。测试包带有 `.dev0+g` 版本标记，安装目录为 `v3-dev`，MCP 服务名带 `-dev`，凭据及 Compose 项目按 Host 和成员隔离。正式渠道继续使用 `v3-dist`。预发站身份与主站独立。自助加入需同时部署新版 Host 和 DEV 安装包。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist/install.sh | sh -s -- verifier
