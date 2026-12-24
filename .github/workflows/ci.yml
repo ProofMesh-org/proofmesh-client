@@ -107,7 +107,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: ProofMesh-org/ProofMesh
-          ref: 108e2b90e7c81739fd24cf88ed130c916f66589e  # Engine dev + compose 8192MB default + verifier live pool
+          ref: e4be0d9063aacf71144592d7cc860ceb60664651  # Engine #1140: participant-v3.3.1
           path: engine
           persist-credentials: false
       - uses: actions/checkout@v7
