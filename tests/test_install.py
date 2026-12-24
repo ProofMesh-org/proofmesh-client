@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from proofmesh_client import bundle, cli, device_login
+from proofmesh_client import bundle, cli, device_login, verifier_installer
 from fake_host import SETUP_TOKEN
 
 
@@ -504,19 +504,48 @@ def test_install_verifier_skips_pull_when_cached_and_redacts_failure_logs(home, 
     assert token not in err and "pmt_otherLeakedToken_987654" not in err
 
 
-def test_install_verifier_pull_failure_reports_clear_error(home, monkeypatch):
-    path = home / "draft_verifier.token"
-    device_login.atomic_write(path, "pmt_" + secrets.token_urlsafe(32))
-    monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "draft1", "worker_alias": "draft1", "ready": True})
-    def fake_run(argv, **kwargs):
+def test_verifier_pull_failure_retries_with_saved_pat(home, fake_host, monkeypatch, capsys):
+    token = "pmt_" + secrets.token_urlsafe(32)
+    fake_host.device_pats = {
+        "draft_verifier": {"role": "draft_verifier", "member_id": "m1", "token": token}
+    }
+    request = device_login.request
+    pulls = []
+
+    def fake_request(url, route, token=None, data=None):
+        # Keep the CLI's HTTPS check and route HTTP traffic to the loopback fixture.
+        return request(fake_host.origin, route, token, data)
+
+    def docker(argv, **kwargs):
+        assert token not in str(argv)
         if argv[:3] == ["docker", "image", "inspect"]:
-            return subprocess.CompletedProcess(argv, 1, "", "")
+            return subprocess.CompletedProcess(argv, 1)
         if "pull" in argv:
-            raise subprocess.CalledProcessError(1, argv)
-        raise AssertionError(f"unexpected command: {argv}")
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    with pytest.raises(ValueError, match="拉取 Verifier 镜像失败"):
-        device_login.install_verifier("https://example.org", path)
+            pulls.append(argv)
+            if len(pulls) == 1:
+                raise subprocess.CalledProcessError(1, argv)
+        elif "version" not in argv and "info" not in argv:
+            assert len(pulls) == 2 and ("run" in argv or "up" in argv)
+        return subprocess.CompletedProcess(argv, 0, "v2.17.0", "")
+
+    monkeypatch.setattr(device_login, "request", fake_request)
+    monkeypatch.setattr(verifier_installer.shutil, "which", lambda name: "docker")
+    monkeypatch.setattr(subprocess, "run", docker)
+    with fake_host as host:
+        args = ["login", "--url", host.origin.replace("http:", "https:"), "--install", "4"]
+        assert cli.main(args) == 1
+        failed = capsys.readouterr()
+        assert "拉取 Verifier 镜像失败" in failed.err
+        assert token not in failed.out + failed.err
+        path = next(home.rglob("draft_verifier.token"))
+        assert path.read_text().strip() == token
+        assert not list(path.parent.glob("participant*"))
+        host.requests.clear()
+        assert cli.main(args) == 0
+        assert not any(route.endswith("/start") for _, route, _ in host.requests)
+    assert len(pulls) == 2
+    assert path.read_text().strip() == token
+    assert json.loads(path.with_name("participant.json").read_text())["auto_upgrade"] is False
 
 
 def test_install_verifier_rejects_legacy_bridge_without_recreating_container(home, monkeypatch):
@@ -540,10 +569,10 @@ def test_preflight_verifier_checks_env_and_endpoint(monkeypatch, capsys):
     from urllib.error import HTTPError
     with pytest.raises(ValueError, match="HTTPS"):
         device_login.preflight_verifier("http://127.0.0.1:8080")
-    monkeypatch.setattr(device_login.shutil, "which", lambda name: None)
+    monkeypatch.setattr(verifier_installer.shutil, "which", lambda name: None)
     with pytest.raises(ValueError, match="未找到 docker"):
         device_login.preflight_verifier("https://example.org")
-    monkeypatch.setattr(device_login.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(verifier_installer.shutil, "which", lambda name: "/usr/bin/docker")
     monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "2.16.9\n", ""))
     with pytest.raises(ValueError, match="2.17"):
         device_login.preflight_verifier("https://example.org")
@@ -728,14 +757,14 @@ def test_install_verifier_auto_upgrade_enable_and_disable_cleanup(home, monkeypa
     auto = json.loads(auto_file.read_text())
     meta = json.loads((home / "participant.json").read_text())
     project = meta["project"]
-    assert meta["auto_upgrade"] is True and meta["image"] == device_login.AUTO_IMAGE
+    assert meta["auto_upgrade"] is True and meta["image"] == verifier_installer.AUTO_IMAGE
     assert str(auto_file) in meta["compose_files"]
     assert auto["services"]["verifier"] == {
         "image": "ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3",
         "labels": {"com.centurylinklabs.watchtower.enable": "true", "com.centurylinklabs.watchtower.scope": project},
     }
     wt = auto["services"]["watchtower"]
-    assert wt["image"] == device_login.WATCHTOWER_IMAGE and wt["restart"] == "unless-stopped"
+    assert wt["image"] == verifier_installer.WATCHTOWER_IMAGE and wt["restart"] == "unless-stopped"
     assert wt["volumes"] == ["/var/run/docker.sock:/var/run/docker.sock"]
     assert "ports" not in wt
     assert wt["environment"] == {
@@ -800,7 +829,7 @@ def test_auto_upgrade_cli_flags_prompt_and_dev_refusal(home, fake_host, monkeypa
         assert seen == [None] and "/var/run/docker.sock" not in capsys.readouterr().out
     # DEV image inside COMPOSE also refuses direct install_verifier(..., auto_upgrade=True).
     monkeypatch.setattr(device_login, "__version__", "4.1.0")
-    monkeypatch.setattr(device_login, "COMPOSE", device_login.COMPOSE.replace("participant-v3.4.0", "participant-v3-dev-" + "0" * 40))
+    monkeypatch.setattr(verifier_installer, "COMPOSE", "image: example:participant-v3-dev-test")
     tok_path = home / "draft_verifier.token"
     device_login.atomic_write(tok_path, "pmt_" + secrets.token_urlsafe(32))
     with pytest.raises(ValueError, match="DEV"):
@@ -897,7 +926,7 @@ def test_install_verifier_preserves_auto_upgrade_on_rerun(home, monkeypatch, cap
     assert not any("rm" in c for c in cmds)
     assert auto_file.exists()
     meta = json.loads(meta_file.read_text())
-    assert meta["auto_upgrade"] is True and meta["image"] == device_login.AUTO_IMAGE
+    assert meta["auto_upgrade"] is True and meta["image"] == verifier_installer.AUTO_IMAGE
     capsys.readouterr()
 
     # Interactive re-run with empty input preserves auto-upgrade and shows [Y/n] prompt.

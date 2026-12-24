@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -72,9 +73,9 @@ def base_image(compose_text=COMPOSE):
     return ""
 
 
-def is_dev_build(version=__version__, image=None, *, compose_text=COMPOSE):
+def is_dev_build(version=__version__, image=None, *, compose_text=None):
     """Return True for dev client versions or dev-tagged Verifier images."""
-    target_image = image or base_image(compose_text)
+    target_image = image or base_image(COMPOSE if compose_text is None else compose_text)
     return ".dev" in (version or "") or "participant-v3-dev-" in target_image
 
 
@@ -397,6 +398,31 @@ def _restore_secret_volume(image, vol_name, snap):
 # ---------------------------------------------------------------------------
 
 
+def check_docker():
+    """Verify Compose and daemon access before device authorization."""
+    if not shutil.which("docker"):
+        raise ValueError("未找到 docker，请先安装 Docker 和 Docker Compose v2（>= 2.17）")
+    try:
+        ver = subprocess.run(
+            ["docker", "compose", "version", "--short"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        output = (ver.stdout or ver.stderr) if ver.returncode == 0 else ""
+        match = re.search(r"(\d+)\.(\d+)(?:\.\d+)?", output)
+        if not match or (int(match.group(1)), int(match.group(2))) < (2, 17):
+            raise ValueError("需要 Docker Compose v2（>= 2.17），请安装或升级 docker-compose-plugin")
+        info = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("Docker 环境检查失败，请确认 Docker 已启动并可访问") from exc
+    if info.returncode != 0:
+        if "permission denied" in (info.stderr + info.stdout).lower():
+            raise ValueError("当前用户无权访问 Docker，请执行 sudo usermod -aG docker $USER 后重新登录")
+        raise ValueError("Docker 守护进程未启动，请先启动 Docker Desktop 或 dockerd")
+    return match.group(0)
+
+
 def _compose_cmd(project, files):
     cmd = ["docker", "compose", "-p", project]
     for path in files:
@@ -525,6 +551,50 @@ def _stop_watchtower_safely(project, rm_files, env):
             "未能确认停用旧 Watchtower 更新器，已保留自动升级配置以便重试，"
             "请检查 Docker 状态后重新执行 --no-auto-upgrade。"
         )
+
+
+def _compose_up(dc, env, **kwargs):
+    """Use the same recreation and readiness limits for install and rollback."""
+    return subprocess.run(
+        dc
+        + [
+            "up",
+            "-d",
+            "--force-recreate",
+            "--remove-orphans",
+            "--wait",
+            "--wait-timeout",
+            str(WAIT_READY_SECS),
+        ],
+        env=env,
+        timeout=UP_TIMEOUT_SECS,
+        **kwargs,
+    )
+
+
+def _ensure_image(project, pull_files, env, *, pinned, auto):
+    """Pull the selected Verifier image unless the pinned image is cached."""
+    if not auto and pinned:
+        try:
+            result = subprocess.run(
+                ["docker", "image", "inspect", pinned],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+            if result.returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass  # A failed cache probe still allows a pull.
+
+    print("正在拉取 Verifier 镜像（首次含 Lean + Mathlib 约数 GB）...", flush=True)
+    pull_cmd = _compose_cmd(project, pull_files) + ["pull"]
+    try:
+        subprocess.run(pull_cmd, env=env, check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError(
+            "拉取 Verifier 镜像失败，请检查网络或镜像源，凭据已保留，可直接重试。"
+        ) from exc
 
 
 def _legacy_rollback_env(env, snaps, compose, overlay, url, worker, token):
@@ -698,21 +768,8 @@ def _rollback_verifier(
 
     try:
         try:
-            rb = subprocess.run(
-                rb_dc
-                + [
-                    "up",
-                    "-d",
-                    "--force-recreate",
-                    "--remove-orphans",
-                    "--wait",
-                    "--wait-timeout",
-                    str(WAIT_READY_SECS),
-                ],
-                env=rb_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=UP_TIMEOUT_SECS,
+            rb = _compose_up(
+                rb_dc, rb_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
             rb_ok = rb.returncode == 0
         except (OSError, subprocess.SubprocessError):
@@ -845,31 +902,8 @@ def install_verifier(
                 atomic_write, cand_auto, json.dumps(build_auto_upgrade_config(project))
             )
 
-        cached = False
-        if not auto and pinned:
-            try:
-                cached = (
-                    subprocess.run(
-                        ["docker", "image", "inspect", pinned],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=15,
-                    ).returncode
-                    == 0
-                )
-            except (OSError, subprocess.SubprocessError):
-                cached = False
-
-        if not cached:
-            print("正在拉取 Verifier 镜像（首次含 Lean + Mathlib 约数 GB）...", flush=True)
-            pull_files = [cand_compose] + ([cand_auto] if auto else [])
-            pull_cmd = _compose_cmd(project, pull_files) + ["pull"]
-            try:
-                subprocess.run(pull_cmd, env=env, check=True)
-            except (OSError, subprocess.CalledProcessError) as exc:
-                raise ValueError(
-                    "拉取 Verifier 镜像失败，请检查网络或镜像源，凭据已保留，可直接重试。"
-                ) from exc
+        pull_files = [cand_compose] + ([cand_auto] if auto else [])
+        _ensure_image(project, pull_files, env, pinned=pinned, auto=auto)
 
         # Phase 2: probe Mode A bind secret or atomically snapshot & write Mode B volume.
         token_file = path.resolve()
@@ -900,29 +934,13 @@ def install_verifier(
                 auto_file
             ]
             _stop_watchtower_safely(project, rm_files, env)
-            container_touched = True
-
         container_touched = True
         print(
             "正在启动/重建容器（如已有运行中任务将优雅等待完成，最长约 13 分钟）并执行 Lean 自检...",
             flush=True,
         )
         try:
-            subprocess.run(
-                cand_dc
-                + [
-                    "up",
-                    "-d",
-                    "--force-recreate",
-                    "--remove-orphans",
-                    "--wait",
-                    "--wait-timeout",
-                    str(WAIT_READY_SECS),
-                ],
-                env=env,
-                check=True,
-                timeout=UP_TIMEOUT_SECS,
-            )
+            _compose_up(cand_dc, env, check=True)
         except subprocess.TimeoutExpired as exc:
             redacted = _redact_logs(cand_dc, env, token)
             if redacted:

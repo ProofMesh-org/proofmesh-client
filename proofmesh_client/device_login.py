@@ -5,9 +5,7 @@ import base64
 import hmac
 import json
 import os
-import re
 import shlex
-import shutil
 import subprocess
 import sys
 import time
@@ -21,13 +19,6 @@ from urllib.request import Request
 from . import __version__, network, stdio, verifier_installer
 from .util import atomic_write
 from .validation import validate_host_url
-from .verifier_installer import (
-    AUTO_IMAGE,
-    AUTO_NOTICE,
-    COMPOSE,
-    DEV_AUTO_ERR,
-    WATCHTOWER_IMAGE,
-)
 
 VERIFIER_DEVICES = {"draft_verifier", "trusted_verifier"}
 VERIFIER_NOTICE = (
@@ -199,8 +190,8 @@ def login(args):
             always_probe=not network.is_loopback(url),
         )
         if "verifier" in modes:
-            if auto_upgrade is True and _is_dev():
-                raise ValueError(DEV_AUTO_ERR)
+            if auto_upgrade is True and verifier_installer.is_dev_build(__version__):
+                raise ValueError(verifier_installer.DEV_AUTO_ERR)
             preflight_verifier(url)
         print("[2/3] 检查设备授权", flush=True)
     else:
@@ -431,31 +422,9 @@ def _draft_enroll(url, token=None):
 def preflight_verifier(url):
     if not url.startswith("https://"):
         raise ValueError("安装 Verifier 需要 HTTPS 站点")
-    if not shutil.which("docker"):
-        raise ValueError("未找到 docker，请先安装 Docker 和 Docker Compose v2（>= 2.17）")
-    try:
-        ver = subprocess.run(
-            ["docker", "compose", "version", "--short"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        m = re.search(r"(\d+)\.(\d+)(?:\.\d+)?", ver.stdout or ver.stderr) if ver.returncode == 0 else None
-        if not m or (int(m.group(1)), int(m.group(2))) < (2, 17):
-            raise ValueError("需要 Docker Compose v2（>= 2.17），请安装或升级 docker-compose-plugin")
-        info = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise ValueError("Docker 环境检查失败，请确认 Docker 已启动并可访问") from exc
-    if info.returncode != 0:
-        if "permission denied" in (info.stderr + info.stdout).lower():
-            raise ValueError("当前用户无权访问 Docker，请执行 sudo usermod -aG docker $USER 后重新登录")
-        raise ValueError("Docker 守护进程未启动，请先启动 Docker Desktop 或 dockerd")
+    version = verifier_installer.check_docker()
     _draft_enroll(url)
-    print(f"  Docker Compose v{m.group(0)} 可用")
-
-
-def _is_dev(image=None):
-    return verifier_installer.is_dev_build(__version__, image, compose_text=COMPOSE)
+    print(f"  Docker Compose v{version} 可用")
 
 
 def install_verifier(url, path, *, auto_upgrade=None):
@@ -464,7 +433,6 @@ def install_verifier(url, path, *, auto_upgrade=None):
         path,
         auto_upgrade=auto_upgrade,
         enroll_fn=_draft_enroll,
-        compose_text=COMPOSE,
         version=__version__,
         sleep_fn=time.sleep,
     )
