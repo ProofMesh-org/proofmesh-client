@@ -1,6 +1,7 @@
 import io
 from unittest.mock import Mock
 from urllib.error import HTTPError
+from urllib.request import Request
 
 import pytest
 
@@ -26,6 +27,32 @@ def test_retry_is_bounded_and_exposes_cooldown(monkeypatch):
     assert opener.open.call_count == 2
     assert reply["error"]["data"] == {"http_status": 429, "retry_after_seconds": 60}
     assert meta["refused"]
+
+
+@pytest.mark.parametrize("delay", ["3", "60", "not-a-number"])
+def test_retry_rejects_retry_after_outside_short_backoff_window(monkeypatch, delay):
+    opener = Mock()
+    opener.open.side_effect = denied(delay)
+    sleep = Mock()
+    monkeypatch.setattr(stdio, "opener", opener)
+    monkeypatch.setattr(stdio.time, "sleep", sleep)
+    with pytest.raises(HTTPError):
+        stdio.open_query(Request("https://example.test/api/tasks"), 10, retryable=True)
+    assert opener.open.call_count == 1
+    sleep.assert_not_called()
+
+
+def test_retry_after_equal_to_timeout_is_not_replayed(monkeypatch):
+    opener = Mock()
+    opener.open.side_effect = denied("1")
+    sleep = Mock()
+    monkeypatch.setattr(stdio, "opener", opener)
+    monkeypatch.setattr(stdio.time, "sleep", sleep)
+    monkeypatch.setattr(stdio.time, "monotonic", lambda: 0.0)
+    with pytest.raises(HTTPError):
+        stdio.open_query(Request("https://example.test/api/tasks"), 1, retryable=True)
+    assert opener.open.call_count == 1
+    sleep.assert_not_called()
 
 
 @pytest.mark.parametrize("request_message", [
