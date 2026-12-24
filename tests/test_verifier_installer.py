@@ -5,6 +5,7 @@ import secrets
 import subprocess
 import sys
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -172,6 +173,7 @@ def test_build_auto_upgrade_config_and_metadata():
         "com.centurylinklabs.watchtower.scope": "pm-draft-xyz",
     }
 
+    compose_path = Path("/a/participant.yml")
     meta = vi.build_metadata(
         "https://example.org",
         "draft-w1",
@@ -179,7 +181,7 @@ def test_build_auto_upgrade_config_and_metadata():
         auto_upgrade=True,
         image=vi.AUTO_IMAGE,
         use_file=False,
-        compose_files=[Path("/a/participant.yml")],
+        compose_files=[compose_path],
     )
     assert meta == {
         "schema": 1,
@@ -189,7 +191,7 @@ def test_build_auto_upgrade_config_and_metadata():
         "auto_upgrade": True,
         "image": vi.AUTO_IMAGE,
         "secret_mode": "volume",
-        "compose_files": ["/a/participant.yml"],
+        "compose_files": [str(compose_path)],
     }
 
 
@@ -885,10 +887,14 @@ def test_13_commit_oserror_restores_mode_and_gates_if_restore_fails(tmp_path, mo
 
     monkeypatch.setattr(os, "replace", fail_replace)
     monkeypatch.setattr(subprocess, "run", fake_run)
-    with pytest.raises(ValueError, match="写入 Verifier 配置文件失败"):
+    with pytest.raises(ValueError) as exc_info:
         vi.install_verifier(
             "https://example.org", s["token_path"], enroll_fn=_enroll_ok(), sleep_fn=lambda _: None
         )
+    msg = str(exc_info.value)
+    assert "写入 Verifier 配置文件失败" in msg
+    assert "rename failed" in msg
+    assert "已恢复旧配置并重新启动旧 Verifier 服务" in msg
     assert s["compose"].read_bytes() == before
     if os.name != "nt":
         assert s["compose"].stat().st_mode & 0o777 == 0o640
@@ -898,10 +904,14 @@ def test_13_commit_oserror_restores_mode_and_gates_if_restore_fails(tmp_path, mo
     # When restore_file fails during commit rollback, hard gate must block rebuild up.
     up_cmds.clear()
     monkeypatch.setattr(vi, "restore_file", lambda _p, _s: False)
-    with pytest.raises(ValueError, match="停止自动重建"):
+    with pytest.raises(ValueError) as exc_info2:
         vi.install_verifier(
             "https://example.org", s["token_path"], enroll_fn=_enroll_ok(), sleep_fn=lambda _: None
         )
+    msg2 = str(exc_info2.value)
+    assert "写入 Verifier 配置文件失败" in msg2
+    assert "rename failed" in msg2
+    assert "停止自动重建" in msg2
     assert len(up_cmds) == 1
 
 
@@ -928,3 +938,174 @@ def test_14_rollback_failure_reports_manual_command_without_secrets(tmp_path, mo
     msg = str(exc_info.value)
     assert "自动重启旧服务失败" in msg and "docker compose -p" in msg and "up -d" in msg
     assert tok not in msg and "pmt_" not in msg
+
+
+@pytest.mark.parametrize("kind", ["url_error", "http_error"])
+def test_15_enroll_network_and_http_errors_rollback_and_reraise_unchanged(
+    tmp_path, monkeypatch, capsys, kind
+):
+    tok = _make_token()
+    s = _seed_prev(tmp_path, tok, auto=False)
+    up_cmds = []
+    calls = {"n": 0}
+    if kind == "url_error":
+        boom = URLError("dns lookup failed")
+    else:
+        boom = HTTPError(
+            "https://example.org/api/v1/verifier/enroll",
+            503,
+            "Service Unavailable",
+            {},
+            io.BytesIO(b"unavailable"),
+        )
+
+    def enroll(_url, _token):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"worker_id": "a" * 64, "worker_alias": "draft-new", "ready": True}
+        raise boom
+
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "up" in argv:
+            up_cmds.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    try:
+        with pytest.raises(type(boom)) as exc_info:
+            vi.install_verifier(
+                "https://example.org", s["token_path"], enroll_fn=enroll, sleep_fn=lambda _: None
+            )
+        assert exc_info.value is boom
+        assert "写入 Verifier 配置文件失败" not in str(exc_info.value)
+        err = capsys.readouterr().err
+        assert "已恢复旧配置并重新启动旧 Verifier 服务" in err
+        assert len(up_cmds) == 2
+        _assert_no_next_files(tmp_path)
+    finally:
+        if isinstance(boom, HTTPError):
+            boom.close()
+
+
+def test_16_mode_b_rollback_prefers_target_image_then_falls_back_to_prev(tmp_path, monkeypatch):
+    old_tok = _make_token()
+    new_tok = _make_token()
+    s = _seed_prev(tmp_path, new_tok, auto=False, secret_mode="volume")
+    meta = json.loads(s["meta_file"].read_text(encoding="utf-8"))
+    meta["image"] = "example/old-missing:v0"
+    util.atomic_write(s["meta_file"], json.dumps(meta))
+    target = vi.base_image(vi.COMPOSE)
+    vol_state = {"bytes": (old_tok + "\n").encode("utf-8")}
+    restore_images = []
+
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"] and "-i" not in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        if argv[:2] == ["docker", "run"] and "-i" in argv:
+            img = argv[-3]
+            if "stat -c" in argv[-1]:
+                prev = vol_state["bytes"]
+                vol_state["bytes"] = kwargs["input"]
+                return subprocess.CompletedProcess(argv, 0, b"400:1000:1000\n" + prev, b"")
+            restore_images.append(img)
+            if img == "example/old-missing:v0":
+                raise subprocess.CalledProcessError(125, argv)
+            vol_state["bytes"] = kwargs["input"]
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        if "up" in argv:
+            if kwargs.get("check"):
+                raise subprocess.CalledProcessError(1, argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(ValueError, match="已恢复旧配置并重新启动旧 Verifier 服务"):
+        vi.install_verifier(
+            "https://example.org", s["token_path"], enroll_fn=_enroll_ok(), sleep_fn=lambda _: None
+        )
+    assert restore_images == [target]
+    assert vol_state["bytes"] == (old_tok + "\n").encode("utf-8")
+
+    # If restoring with target fails, fall back to prev_image when it differs.
+    restore_images.clear()
+    vol_state["bytes"] = (old_tok + "\n").encode("utf-8")
+
+    def fake_run_fallback(argv, **kwargs):
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"] and "-i" not in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        if argv[:2] == ["docker", "run"] and "-i" in argv:
+            img = argv[-3]
+            if "stat -c" in argv[-1]:
+                prev = vol_state["bytes"]
+                vol_state["bytes"] = kwargs["input"]
+                return subprocess.CompletedProcess(argv, 0, b"400:1000:1000\n" + prev, b"")
+            restore_images.append(img)
+            if img == target:
+                raise subprocess.CalledProcessError(1, argv)
+            vol_state["bytes"] = kwargs["input"]
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        if "up" in argv:
+            if kwargs.get("check"):
+                raise subprocess.CalledProcessError(1, argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run_fallback)
+    with pytest.raises(ValueError, match="已恢复旧配置并重新启动旧 Verifier 服务"):
+        vi.install_verifier(
+            "https://example.org", s["token_path"], enroll_fn=_enroll_ok(), sleep_fn=lambda _: None
+        )
+    assert restore_images == [target, "example/old-missing:v0"]
+    assert vol_state["bytes"] == (old_tok + "\n").encode("utf-8")
+
+
+def test_17_subprocess_encoding_and_inspect_timeout(tmp_path, monkeypatch):
+    seen_kwargs = []
+
+    def fake_helper_run(argv, **kwargs):
+        seen_kwargs.append((argv, kwargs))
+        if "rm" in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_helper_run)
+    vi._redact_logs(["docker", "compose"], {}, "pmt_secret")
+    vi._stop_watchtower_safely("pm-draft-x", [tmp_path / "a.yml"], {})
+    logs_kw = [kw for argv, kw in seen_kwargs if "logs" in argv][0]
+    ps_kw = [kw for argv, kw in seen_kwargs if "ps" in argv][0]
+    for kw in (logs_kw, ps_kw):
+        assert kw["text"] is True
+        assert kw["encoding"] == "utf-8"
+        assert kw["errors"] == "replace"
+
+    tok = _make_token()
+    tok_path = tmp_path / "draft_verifier.token"
+    util.atomic_write(tok_path, tok + "\n")
+    inspect_calls = []
+    pulled = {"yes": False}
+
+    def fake_inspect_timeout(argv, **kwargs):
+        if argv[:3] == ["docker", "image", "inspect"]:
+            inspect_calls.append(kwargs)
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if "pull" in argv:
+            pulled["yes"] = True
+            raise subprocess.CalledProcessError(1, argv)
+        raise AssertionError(f"unexpected: {argv}")
+
+    monkeypatch.setattr(subprocess, "run", fake_inspect_timeout)
+    with pytest.raises(ValueError, match="拉取 Verifier 镜像失败"):
+        vi.install_verifier(
+            "https://example.org", tok_path, enroll_fn=_enroll_ok(), sleep_fn=lambda _: None
+        )
+    assert len(inspect_calls) == 1
+    assert inspect_calls[0]["timeout"] == 15
+    assert pulled["yes"] is True

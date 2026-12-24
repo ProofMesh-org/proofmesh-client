@@ -418,6 +418,14 @@ def _parse_meta(snap):
         return {}
 
 
+def _config_write(fn, *args, **kwargs):
+    """Execute a local config write and wrap OSError as a descriptive ValueError."""
+    try:
+        return fn(*args, **kwargs)
+    except OSError as exc:
+        raise ValueError(f"写入 Verifier 配置文件失败：{exc}") from exc
+
+
 def _redact_logs(dc, env, token):
     """Fetch recent container logs with current and pattern-matched PATs redacted."""
     try:
@@ -426,6 +434,8 @@ def _redact_logs(dc, env, token):
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
@@ -460,6 +470,8 @@ def _stop_watchtower_safely(project, rm_files, env):
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
         )
         confirmed_absent = ps.returncode == 0 and not (ps.stdout or "").strip()
@@ -524,7 +536,9 @@ def _rollback_verifier(
         return ("cleaned", "")
 
     if vol_mutated and prev_used_vol and vol_snap is not None:
-        cred_ok = _restore_secret_volume(prev_image or target, vol_name, vol_snap)
+        cred_ok = _restore_secret_volume(target, vol_name, vol_snap)
+        if not cred_ok and prev_image and prev_image != target:
+            cred_ok = _restore_secret_volume(prev_image, vol_name, vol_snap)
     else:
         cred_ok = True
 
@@ -651,9 +665,11 @@ def install_verifier(
 
     try:
         # Phase 1: stage candidate compose files and pull images if needed.
-        atomic_write(cand_compose, render_base_compose(compose_src))
+        _config_write(atomic_write, cand_compose, render_base_compose(compose_src))
         if auto:
-            atomic_write(cand_auto, json.dumps(build_auto_upgrade_config(project)))
+            _config_write(
+                atomic_write, cand_auto, json.dumps(build_auto_upgrade_config(project))
+            )
 
         cached = False
         if not auto and pinned:
@@ -663,10 +679,11 @@ def install_verifier(
                         ["docker", "image", "inspect", pinned],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
+                        timeout=15,
                     ).returncode
                     == 0
                 )
-            except OSError:
+            except (OSError, subprocess.SubprocessError):
                 cached = False
 
         if not cached:
@@ -701,7 +718,7 @@ def install_verifier(
             token_file=token_file,
             use_file=use_file,
         )
-        atomic_write(cand_overlay, json.dumps(override_cfg))
+        _config_write(atomic_write, cand_overlay, json.dumps(override_cfg))
 
         # Phase 3: stop Watchtower (when disabling), start candidate stack, verify health.
         if snaps[auto_file] is not None and not auto:
@@ -752,12 +769,12 @@ def install_verifier(
 
         # Phase 4: atomically commit staged configs only after double readiness passes.
         commit_started = True
-        os.replace(cand_compose, compose)
-        os.replace(cand_overlay, overlay)
+        _config_write(os.replace, cand_compose, compose)
+        _config_write(os.replace, cand_overlay, overlay)
         if auto:
-            os.replace(cand_auto, auto_file)
+            _config_write(os.replace, cand_auto, auto_file)
         else:
-            auto_file.unlink(missing_ok=True)
+            _config_write(auto_file.unlink, missing_ok=True)
         meta = build_metadata(
             url,
             worker,
@@ -767,7 +784,7 @@ def install_verifier(
             use_file=use_file,
             compose_files=final_files,
         )
-        atomic_write(meta_file, json.dumps(meta))
+        _config_write(atomic_write, meta_file, json.dumps(meta))
     except BaseException as exc:
         _rb_state, rb_msg = _rollback_verifier(
             has_prev=has_prev,
@@ -792,11 +809,11 @@ def install_verifier(
         )
         if isinstance(exc, ValueError):
             if rb_msg:
-                raise ValueError(f"{exc} {rb_msg}") from exc
+                sep = " " if str(exc).endswith("。") else "；"
+                raise ValueError(f"{exc}{sep}{rb_msg}") from exc
             raise
-        if isinstance(exc, OSError):
-            detail = rb_msg or str(exc)
-            raise ValueError(f"写入 Verifier 配置文件失败：{detail}") from exc
+        if rb_msg:
+            print(rb_msg, file=sys.stderr)
         raise
     finally:
         for candidate in (cand_compose, cand_overlay, cand_auto):
