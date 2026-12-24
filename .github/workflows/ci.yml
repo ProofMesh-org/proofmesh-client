@@ -108,12 +108,23 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Validate participant Engine candidate lock
+        id: engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=$(cat tests/participant-engine.sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          [[ $(wc -l < tests/participant-engine.sha) -eq 1 ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
           repository: ProofMesh-org/ProofMesh
-          ref: 595b83ec8a60ea915d27e42c3e66e82e1c77215b  # Engine #1145: participant-v3.3.1 + 780s drain compose
+          ref: ${{ steps.engine.outputs.sha }}
           path: engine
           persist-credentials: false
+      - name: Confirm Client template matches the candidate
+        run: cmp engine/deploy/verifier/compose.yml proofmesh_client/installers/compose.yml
       - uses: actions/checkout@v7
         with:
           repository: ProofMesh-org/ProofMesh
@@ -123,7 +134,8 @@ jobs:
       - name: Resolve pinned independent ProofMesh-Verifier revision
         id: verifier
         run: |
-          sha=$(jq -er '.verifier.commit | select(test("^[0-9a-f]{40}$"))' engine/tests/cross_repo/workbenches-v1.json)
+          set -euo pipefail
+          sha=$(jq -er '.verifier | select(.repo == "ProofMesh-org/ProofMesh-Verifier") | .commit | select(test("^[0-9a-f]{40}$"))' engine/tests/cross_repo/workbenches-v1.json)
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
@@ -162,7 +174,6 @@ jobs:
       - name: Exercise the packaged client with real v4 Host, Lean and Mathlib
         run: |
           set -euo pipefail
-          cmp engine/deploy/verifier/compose.yml proofmesh_client/installers/compose.yml
           python -m pip install 'psycopg[binary]>=3.2'
           python -m proofmesh_client.bundle dist
           python scripts/check_bundle.py dist
