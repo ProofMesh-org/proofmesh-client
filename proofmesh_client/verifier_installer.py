@@ -36,6 +36,10 @@ AUTO_NOTICE = (
 DEV_AUTO_ERR = "DEV 测试版仅支持固定镜像，不支持启用自动升级"
 WATCHTOWER_ENABLE_LABEL = "com.centurylinklabs.watchtower.enable"
 WATCHTOWER_SCOPE_LABEL = "com.centurylinklabs.watchtower.scope"
+DRAIN_GRACE_SECS = 780
+WAIT_READY_SECS = 360
+UP_TIMEOUT_SECS = DRAIN_GRACE_SECS + WAIT_READY_SECS + 60
+DOWN_TIMEOUT_SECS = DRAIN_GRACE_SECS + 60
 
 _DROPPED_BASE_ENV_PREFIXES = (
     "PM_VERIFY_URL:",
@@ -47,6 +51,8 @@ _OWNER_RE = re.compile(r"^\d+:\d+$")
 _SNAP_HEADER_RE = re.compile(r"^([0-7]{3,4}):(\d+):(\d+)$")
 _WORKER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _PAT_RE = re.compile(r"pmt_[A-Za-z0-9_-]+")
+_IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_CONTAINER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _STRIPPED_ENV_PREFIXES = ("COMPOSE_", "PM_VERIFY_", "PROOFMESH_", "PM_DRAFT_")
 
 
@@ -138,7 +144,7 @@ def build_override_config(url, worker_id, project, *, token_file, use_file):
             "PM_VERIFY_WORKER_TOKEN_FILE": "/run/secrets/draft_pat",
             "PM_VERIFY_HEARTBEAT_FILE": "/tmp/participant-ready",
         },
-        "stop_grace_period": "780s",
+        "stop_grace_period": f"{DRAIN_GRACE_SECS}s",
         "ulimits": {"core": {"soft": 0, "hard": 0}},
         "healthcheck": {"interval": "5s", "start_period": "180s"},
         "labels": labels,
@@ -195,7 +201,7 @@ def build_auto_upgrade_config(
                     "WATCHTOWER_LABEL_ENABLE": "true",
                     "WATCHTOWER_SCOPE": project,
                     "WATCHTOWER_POLL_INTERVAL": "3600",
-                    "WATCHTOWER_TIMEOUT": "780s",
+                    "WATCHTOWER_TIMEOUT": f"{DRAIN_GRACE_SECS}s",
                     "WATCHTOWER_CLEANUP": "true",
                 },
                 "labels": base_labels,
@@ -446,6 +452,43 @@ def _redact_logs(dc, env, token):
     return _PAT_RE.sub("[REDACTED]", output).strip()
 
 
+def _inspect_running_image_id(dc, env):
+    """Return the immutable sha256 image ID of the existing verifier container, or None."""
+    try:
+        ps = subprocess.run(
+            dc + ["ps", "-a", "-q", "verifier"],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if ps.returncode != 0:
+        return None
+    cids = [line.strip() for line in (ps.stdout or "").splitlines() if line.strip()]
+    if not cids or not _CONTAINER_ID_RE.fullmatch(cids[0]):
+        return None
+    try:
+        insp = subprocess.run(
+            ["docker", "inspect", "--format", "{{.Image}}", cids[0]],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if insp.returncode != 0:
+        return None
+    image_id = (insp.stdout or "").strip()
+    return image_id if _IMAGE_ID_RE.fullmatch(image_id) else None
+
+
 def _stop_watchtower_safely(project, rm_files, env):
     """Stop and remove Watchtower, failing closed if absence cannot be verified."""
     rm_dc = _compose_cmd(project, rm_files)
@@ -503,12 +546,14 @@ def _rollback_verifier(
     has_prev,
     project,
     prev_files,
-    cand_dc,
+    cand_pairs,
+    rb_override,
     snaps,
     compose,
     overlay,
     prev_used_vol,
     prev_image,
+    prev_running_image_id,
     target,
     vol_name,
     vol_mutated,
@@ -523,27 +568,100 @@ def _rollback_verifier(
     """Clean up a failed first install or safely roll back a failed reinstall."""
     if not has_prev:
         if container_touched:
+            cleanup_files = []
+            for cand, final in cand_pairs:
+                if cand.exists():
+                    cleanup_files.append(cand)
+                elif commit_started and final.exists():
+                    cleanup_files.append(final)
+            if len(cleanup_files) == len(cand_pairs):
+                down_cmd = _compose_cmd(project, cleanup_files) + [
+                    "down",
+                    "--remove-orphans",
+                ]
+            else:
+                down_cmd = [
+                    "docker",
+                    "compose",
+                    "-p",
+                    project,
+                    "down",
+                    "--remove-orphans",
+                ]
             try:
-                subprocess.run(
-                    cand_dc + ["down"],
+                down_res = subprocess.run(
+                    down_cmd,
                     env=env,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=60,
+                    timeout=DOWN_TIMEOUT_SECS,
                 )
+                down_ok = down_res.returncode == 0
             except (OSError, subprocess.SubprocessError):
-                pass
-        return ("cleaned", "")
+                down_ok = False
+        else:
+            down_ok = True
+
+        if commit_started:
+            failed_files = [p for p, s in snaps.items() if not restore_file(p, s)]
+            files_ok = not failed_files
+        else:
+            failed_files = []
+            files_ok = True
+
+        if down_ok and files_ok:
+            return ("cleaned", "")
+
+        manual_down = _format_cmd(
+            ["docker", "compose", "-p", project, "down", "--remove-orphans"]
+        )
+        fallback_ps = _format_cmd(
+            [
+                "docker",
+                "ps",
+                "-a",
+                "--filter",
+                f"label=com.docker.compose.project={project}",
+                "-q",
+            ]
+        )
+        failed_list = "、".join(str(p) for p in failed_files)
+        if not down_ok and files_ok:
+            return (
+                "cleanup_failed",
+                f"已清理本地配置文件，但未能自动停止/清理已启动的容器，请手动执行：{manual_down}"
+                f"（如仍残留容器，可通过 {fallback_ps} 查出后执行 docker rm -f）",
+            )
+        if down_ok and not files_ok:
+            return (
+                "cleanup_failed",
+                f"已停止并清理容器，但未能恢复或清理部分配置文件（{failed_list}），"
+                "请手动删除残留配置文件后重试。",
+            )
+        return (
+            "cleanup_failed",
+            f"且未能自动清理已启动的容器与部分配置文件（{failed_list}），"
+            f"请先手动执行：{manual_down}"
+            f"（如仍残留容器，可通过 {fallback_ps} 查出后执行 docker rm -f），"
+            "再手动清理残留配置文件后重试。",
+        )
 
     if vol_mutated and prev_used_vol and vol_snap is not None:
-        cred_ok = _restore_secret_volume(target, vol_name, vol_snap)
-        if not cred_ok and prev_image and prev_image != target:
-            cred_ok = _restore_secret_volume(prev_image, vol_name, vol_snap)
+        cred_ok = False
+        seen_images = set()
+        for cand_image in (target, prev_running_image_id, prev_image):
+            if not cand_image or cand_image in seen_images:
+                continue
+            seen_images.add(cand_image)
+            if _restore_secret_volume(cand_image, vol_name, vol_snap):
+                cred_ok = True
+                break
     else:
         cred_ok = True
 
     if commit_started:
-        files_ok = all(restore_file(p, s) for p, s in snaps.items())
+        failed_files = [p for p, s in snaps.items() if not restore_file(p, s)]
+        files_ok = not failed_files
     else:
         files_ok = True
 
@@ -560,28 +678,71 @@ def _rollback_verifier(
         return ("untouched", "")
 
     rb_env = _legacy_rollback_env(env, snaps, compose, overlay, url, worker, token)
+    if prev_running_image_id:
+        try:
+            atomic_write(
+                rb_override,
+                json.dumps(
+                    {"services": {"verifier": {"image": prev_running_image_id}}}
+                ),
+            )
+        except OSError:
+            return (
+                "restore_failed",
+                "已恢复旧凭据与配置，但未能写入回滚镜像锁定文件（未重启旧服务以免拉起异常的浮动标签镜像）；"
+                f"若远程 participant-v3 存在异常，请立即执行 --no-auto-upgrade 切回固定版本，或手动核查：{manual_cmd}",
+            )
+        rb_dc = prev_dc + ["-f", str(rb_override)]
+    else:
+        rb_dc = prev_dc
+
     try:
-        rb = subprocess.run(
-            prev_dc
-            + [
-                "up",
-                "-d",
-                "--force-recreate",
-                "--remove-orphans",
-                "--wait",
-                "--wait-timeout",
-                "360",
-            ],
-            env=rb_env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=420,
-        )
-        rb_ok = rb.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        rb_ok = False
+        try:
+            rb = subprocess.run(
+                rb_dc
+                + [
+                    "up",
+                    "-d",
+                    "--force-recreate",
+                    "--remove-orphans",
+                    "--wait",
+                    "--wait-timeout",
+                    str(WAIT_READY_SECS),
+                ],
+                env=rb_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=UP_TIMEOUT_SECS,
+            )
+            rb_ok = rb.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            rb_ok = False
+    finally:
+        rb_override.unlink(missing_ok=True)
+
     if rb_ok:
+        if prev_running_image_id:
+            actual_image_id = _inspect_running_image_id(prev_dc, rb_env)
+            if actual_image_id == prev_running_image_id:
+                return (
+                    "restored",
+                    "已恢复旧配置并重新启动旧 Verifier 服务（已按旧镜像 ID 核对并恢复旧容器）；"
+                    "若远程 participant-v3 存在异常，建议执行 --no-auto-upgrade 停用自动更新以防 Watchtower 再次升级到故障镜像。",
+                )
+            actual_desc = (actual_image_id[:19] + "...") if actual_image_id else "未知"
+            return (
+                "restore_failed",
+                f"已执行回滚但核对旧镜像 ID 失败（期望 {prev_running_image_id[:19]}...，实际 {actual_desc}）；"
+                f"若远程 participant-v3 存在异常，请立即执行 --no-auto-upgrade 切回固定版本，或手动核查：{manual_cmd}",
+            )
         return ("restored", "已恢复旧配置并重新启动旧 Verifier 服务。")
+
+    if prev_running_image_id:
+        return (
+            "restore_failed",
+            f"已恢复旧凭据与配置，但按旧镜像 ID（{prev_running_image_id[:19]}...）自动重启旧服务失败；"
+            f"若远程 participant-v3 存在异常，建议执行 --no-auto-upgrade 切回固定版本，或手动核查：{manual_cmd}",
+        )
     return (
         "restore_failed",
         f"已恢复旧凭据与配置，但自动重启旧服务失败，请手动执行：{manual_cmd}",
@@ -652,10 +813,23 @@ def install_verifier(
     cand_compose = path.with_name("participant.next.yml")
     cand_overlay = path.with_name("participant.override.next.yml")
     cand_auto = path.with_name("participant.auto-upgrade.next.yml")
-    cand_files = [cand_compose, cand_overlay] + ([cand_auto] if auto else [])
+    cand_meta = path.with_name("participant.next.json")
+    rb_override = path.with_name("participant.rollback.next.yml")
+    cand_pairs = [(cand_compose, compose), (cand_overlay, overlay)] + (
+        [(cand_auto, auto_file)] if auto else []
+    )
+    cand_files = [cand for cand, _final in cand_pairs]
     cand_dc = _compose_cmd(project, cand_files)
     env = _clean_compose_env()
     target = AUTO_IMAGE if auto else pinned
+
+    prev_dc = _compose_cmd(project, prev_files) if has_prev else None
+    prev_uses_floating = has_prev and (
+        snaps[auto_file] is not None or prev_image == AUTO_IMAGE
+    )
+    prev_running_image_id = (
+        _inspect_running_image_id(prev_dc, env) if prev_uses_floating else None
+    )
 
     vol_mutated = False
     vol_snap = None
@@ -705,7 +879,7 @@ def install_verifier(
                 vol_snap = _write_secret_volume(
                     target, vol_name, token, snapshot=has_prev
                 )
-            except (OSError, subprocess.CalledProcessError) as exc:
+            except (OSError, subprocess.SubprocessError) as exc:
                 raise ValueError(
                     "写入 Verifier 凭据卷失败，请检查 Docker 状态后重试。"
                 ) from exc
@@ -743,11 +917,20 @@ def install_verifier(
                     "--remove-orphans",
                     "--wait",
                     "--wait-timeout",
-                    "360",
+                    str(WAIT_READY_SECS),
                 ],
                 env=env,
                 check=True,
+                timeout=UP_TIMEOUT_SECS,
             )
+        except subprocess.TimeoutExpired as exc:
+            redacted = _redact_logs(cand_dc, env, token)
+            if redacted:
+                print(redacted, file=sys.stderr)
+            raise ValueError(
+                f"启动/重建 Verifier 容器超时（超过 {UP_TIMEOUT_SECS} 秒），"
+                "请检查运行中任务排空状态、Docker 日志和网络，凭据已保留，可直接重试。"
+            ) from exc
         except (OSError, subprocess.CalledProcessError) as exc:
             redacted = _redact_logs(cand_dc, env, token)
             if redacted:
@@ -767,14 +950,6 @@ def install_verifier(
         else:
             raise ValueError("验证服务尚未确认 Lean 自检，请稍后重试。")
 
-        # Phase 4: atomically commit staged configs only after double readiness passes.
-        commit_started = True
-        _config_write(os.replace, cand_compose, compose)
-        _config_write(os.replace, cand_overlay, overlay)
-        if auto:
-            _config_write(os.replace, cand_auto, auto_file)
-        else:
-            _config_write(auto_file.unlink, missing_ok=True)
         meta = build_metadata(
             url,
             worker,
@@ -784,18 +959,30 @@ def install_verifier(
             use_file=use_file,
             compose_files=final_files,
         )
-        _config_write(atomic_write, meta_file, json.dumps(meta))
+        _config_write(atomic_write, cand_meta, json.dumps(meta))
+
+        # Phase 4: atomically commit staged configs only after all staging files are fsync'd.
+        commit_started = True
+        _config_write(os.replace, cand_compose, compose)
+        _config_write(os.replace, cand_overlay, overlay)
+        if auto:
+            _config_write(os.replace, cand_auto, auto_file)
+        else:
+            _config_write(auto_file.unlink, missing_ok=True)
+        _config_write(os.replace, cand_meta, meta_file)
     except BaseException as exc:
         _rb_state, rb_msg = _rollback_verifier(
             has_prev=has_prev,
             project=project,
             prev_files=prev_files,
-            cand_dc=cand_dc,
+            cand_pairs=cand_pairs,
+            rb_override=rb_override,
             snaps=snaps,
             compose=compose,
             overlay=overlay,
             prev_used_vol=prev_used_vol,
             prev_image=prev_image,
+            prev_running_image_id=prev_running_image_id,
             target=target,
             vol_name=vol_name,
             vol_mutated=vol_mutated,
@@ -816,7 +1003,7 @@ def install_verifier(
             print(rb_msg, file=sys.stderr)
         raise
     finally:
-        for candidate in (cand_compose, cand_overlay, cand_auto):
+        for candidate in (cand_compose, cand_overlay, cand_auto, cand_meta, rb_override):
             candidate.unlink(missing_ok=True)
 
     print(format_maintenance_commands(_compose_cmd(project, final_files), auto_upgrade=auto))

@@ -94,7 +94,8 @@ def _seed_prev(home, token, *, auto=False, secret_mode="file", mode=0o640, legac
 
 
 def _assert_no_next_files(home):
-    assert not list(home.glob("*.next.yml")), list(home.glob("*.next.yml"))
+    leftovers = list(home.glob("*.next.*"))
+    assert not leftovers, leftovers
 
 
 # ---------------------------------------------------------------------------
@@ -435,6 +436,8 @@ def test_disable_watchtower_fail_closed_on_daemon_error_and_restores_mode_b_volu
             return subprocess.CompletedProcess(argv, 0, b"", b"")
         if argv[-3:] == ["rm", "-sf", "watchtower"]:
             raise OSError("docker daemon unreachable")
+        if argv[-4:] == ["ps", "-a", "-q", "verifier"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
         if argv[-4:] == ["ps", "-a", "-q", "watchtower"]:
             return subprocess.CompletedProcess(argv, 1, "", "Cannot connect")
         raise AssertionError(f"unexpected command: {argv}")
@@ -565,6 +568,8 @@ def test_02_reinstall_pull_failure_t3_keeps_files_and_watchtower_untouched(tmp_p
         cmds.append(argv)
         if argv[:3] == ["docker", "image", "inspect"]:
             return subprocess.CompletedProcess(argv, 1, "", "")
+        if argv[-4:] == ["ps", "-a", "-q", "verifier"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
         if "pull" in argv:
             raise subprocess.CalledProcessError(1, argv)
         raise AssertionError(f"unexpected: {argv}")
@@ -1109,3 +1114,540 @@ def test_17_subprocess_encoding_and_inspect_timeout(tmp_path, monkeypatch):
     assert len(inspect_calls) == 1
     assert inspect_calls[0]["timeout"] == 15
     assert pulled["yes"] is True
+
+
+# ---------------------------------------------------------------------------
+# Rework regression tests (U1-U7)
+# ---------------------------------------------------------------------------
+
+
+def _extract_compose_files(argv):
+    return [Path(argv[i + 1]) for i, tok in enumerate(argv) if tok == "-f"]
+
+
+@pytest.mark.parametrize("fail_point", ["stage_meta", "replace_overlay", "replace_meta"])
+def test_18_first_install_meta_stage_and_replace_failure_cleans_containers_and_files(
+    tmp_path, monkeypatch, fail_point
+):
+    tok = _make_token()
+    tok_path = tmp_path / "draft_verifier.token"
+    util.atomic_write(tok_path, tok + "\n")
+    compose = tmp_path / "participant.yml"
+    overlay = tmp_path / "participant.override.yml"
+    auto_file = tmp_path / "participant.auto-upgrade.yml"
+    meta_file = tmp_path / "participant.json"
+    cand_compose = tmp_path / "participant.next.yml"
+    cand_overlay = tmp_path / "participant.override.next.yml"
+    cand_meta = tmp_path / "participant.next.json"
+
+    down_calls = []
+
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "up" in argv:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "down" in argv:
+            files = _extract_compose_files(argv)
+            existing = [f.exists() for f in files]
+            down_calls.append((argv, kwargs, files, existing))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected: {argv}")
+
+    real_atomic_write = vi.atomic_write
+    real_replace = os.replace
+
+    def fake_atomic_write(path, content, *args, **kwargs):
+        if fail_point == "stage_meta" and Path(path) == cand_meta:
+            raise OSError("simulated ENOSPC")
+        return real_atomic_write(path, content, *args, **kwargs)
+
+    def fake_replace(src, dst):
+        if fail_point == "replace_overlay" and (Path(src), Path(dst)) == (cand_overlay, overlay):
+            raise OSError("simulated EXDEV")
+        if fail_point == "replace_meta" and (Path(src), Path(dst)) == (cand_meta, meta_file):
+            raise OSError("simulated ENOSPC")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(vi, "atomic_write", fake_atomic_write)
+    monkeypatch.setattr(os, "replace", fake_replace)
+
+    with pytest.raises(ValueError, match="写入 Verifier 配置文件失败"):
+        vi.install_verifier(
+            "https://example.org",
+            tok_path,
+            auto_upgrade=False,
+            enroll_fn=_enroll_ok(),
+            sleep_fn=lambda _: None,
+        )
+
+    assert len(down_calls) == 1
+    down_argv, down_kw, down_files, down_existing = down_calls[0]
+    assert "--remove-orphans" in down_argv
+    assert down_kw["timeout"] == vi.DOWN_TIMEOUT_SECS
+    assert len(down_files) == 2
+    assert all(down_existing), list(zip(down_files, down_existing))
+    if fail_point == "stage_meta":
+        assert down_files == [cand_compose, cand_overlay]
+    elif fail_point == "replace_overlay":
+        assert down_files == [compose, cand_overlay]
+    else:
+        assert down_files == [compose, overlay]
+
+    for p in (compose, overlay, auto_file, meta_file):
+        assert not p.exists(), f"{p} should be removed"
+    assert tok_path.exists()
+    _assert_no_next_files(tmp_path)
+
+
+@pytest.mark.parametrize("case", ["down_rc1", "down_timeout", "restore_fail"])
+def test_19_first_install_cleanup_failure_reports_executable_recovery_command(
+    tmp_path, monkeypatch, case
+):
+    tok = _make_token()
+    tok_path = tmp_path / "draft_verifier.token"
+    util.atomic_write(tok_path, tok + "\n")
+    project = vi.project_name(tok_path)
+    compose = tmp_path / "participant.yml"
+    meta_file = tmp_path / "participant.json"
+    cand_meta = tmp_path / "participant.next.json"
+
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "up" in argv:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "down" in argv:
+            assert kwargs["timeout"] == vi.DOWN_TIMEOUT_SECS
+            if case == "down_rc1":
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            if case == "down_timeout":
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected: {argv}")
+
+    real_replace = os.replace
+    real_restore = vi.restore_file
+    restored_paths = []
+
+    def fake_replace(src, dst):
+        if (Path(src), Path(dst)) == (cand_meta, meta_file):
+            raise OSError("simulated ENOSPC")
+        return real_replace(src, dst)
+
+    def fake_restore(path, snap):
+        restored_paths.append(Path(path))
+        if case == "restore_fail" and Path(path) == compose:
+            return False
+        return real_restore(path, snap)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(os, "replace", fake_replace)
+    monkeypatch.setattr(vi, "restore_file", fake_restore)
+
+    with pytest.raises(ValueError) as exc_info:
+        vi.install_verifier(
+            "https://example.org",
+            tok_path,
+            auto_upgrade=False,
+            enroll_fn=_enroll_ok(),
+            sleep_fn=lambda _: None,
+        )
+
+    msg = str(exc_info.value)
+    assert ".next." not in msg
+    assert tok not in msg
+    assert len(restored_paths) == 4  # non-short-circuit restore of all snapshot paths
+    if case in ("down_rc1", "down_timeout"):
+        expected_down = vi._format_cmd(
+            ["docker", "compose", "-p", project, "down", "--remove-orphans"]
+        )
+        assert expected_down in msg
+        assert "docker ps -a" in msg
+    else:
+        assert str(compose) in msg
+        assert "手动删除残留配置文件" in msg
+    _assert_no_next_files(tmp_path)
+
+
+def test_19b_first_install_down_falls_back_without_f_when_file_missing(tmp_path, monkeypatch):
+    compose = tmp_path / "participant.yml"
+    overlay = tmp_path / "participant.override.yml"
+    cand_compose = tmp_path / "participant.next.yml"
+    cand_overlay = tmp_path / "participant.override.next.yml"
+    util.atomic_write(cand_compose, "services: {}\n")
+    # cand_overlay intentionally missing and commit_started=False
+    snaps = {p: None for p in (compose, overlay)}
+    down_cmds = []
+
+    def fake_run(argv, **kwargs):
+        down_cmds.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    state, msg = vi._rollback_verifier(
+        has_prev=False,
+        project="pm-draft-missing",
+        prev_files=[],
+        cand_pairs=[(cand_compose, compose), (cand_overlay, overlay)],
+        rb_override=tmp_path / "participant.rollback.next.yml",
+        snaps=snaps,
+        compose=compose,
+        overlay=overlay,
+        prev_used_vol=False,
+        prev_image="",
+        prev_running_image_id=None,
+        target="",
+        vol_name="",
+        vol_mutated=False,
+        vol_snap=None,
+        container_touched=True,
+        commit_started=False,
+        env={},
+        url="https://example.org",
+        worker="draft-1",
+        token="pmt_x",
+    )
+    assert state == "cleaned"
+    assert msg == ""
+    assert down_cmds == [
+        (
+            ["docker", "compose", "-p", "pm-draft-missing", "down", "--remove-orphans"],
+            {
+                "env": {},
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "timeout": vi.DOWN_TIMEOUT_SECS,
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize("fail_point", ["stage_meta", "replace_meta"])
+def test_20_reinstall_cand_meta_write_and_replace_failure_rolls_back_and_cleans_next_json(
+    tmp_path, monkeypatch, fail_point
+):
+    tok = _make_token()
+    s = _seed_prev(tmp_path, tok, auto=False, mode=0o640)
+    before = {
+        p: (p.read_bytes(), p.stat().st_mode)
+        for p in (s["compose"], s["overlay"], s["meta_file"])
+    }
+    cand_meta = tmp_path / "participant.next.json"
+    up_cmds = []
+
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "up" in argv:
+            up_cmds.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected: {argv}")
+
+    real_atomic_write = vi.atomic_write
+    real_replace = os.replace
+
+    def fake_atomic_write(path, content, *args, **kwargs):
+        if fail_point == "stage_meta" and Path(path) == cand_meta:
+            raise OSError("simulated ENOSPC")
+        return real_atomic_write(path, content, *args, **kwargs)
+
+    def fake_replace(src, dst):
+        if fail_point == "replace_meta" and (Path(src), Path(dst)) == (cand_meta, s["meta_file"]):
+            raise OSError("simulated ENOSPC")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(vi, "atomic_write", fake_atomic_write)
+    monkeypatch.setattr(os, "replace", fake_replace)
+
+    with pytest.raises(ValueError, match="已恢复旧配置并重新启动旧 Verifier 服务"):
+        vi.install_verifier(
+            "https://example.org",
+            s["token_path"],
+            auto_upgrade=False,
+            enroll_fn=_enroll_ok(),
+            sleep_fn=lambda _: None,
+        )
+
+    assert len(up_cmds) == 2
+    for p, (data, mode) in before.items():
+        assert p.read_bytes() == data
+        assert p.stat().st_mode == mode
+    _assert_no_next_files(tmp_path)
+
+
+def test_21_auto_upgrade_reinstall_captures_image_id_pins_rollback_and_verifies(
+    tmp_path, monkeypatch
+):
+    tok = _make_token()
+    s = _seed_prev(tmp_path, tok, auto=True)
+    image_a = "sha256:" + "a" * 64
+    rb_override = tmp_path / "participant.rollback.next.yml"
+    events = []
+    rb_payload = {}
+    inspect_count = {"n": 0}
+    up_calls = []
+
+    def fake_run(argv, **kwargs):
+        events.append((argv, kwargs))
+        if argv[-4:] == ["ps", "-a", "-q", "verifier"]:
+            return subprocess.CompletedProcess(argv, 0, "abc123def456\n", "")
+        if argv[:4] == ["docker", "inspect", "--format", "{{.Image}}"]:
+            inspect_count["n"] += 1
+            return subprocess.CompletedProcess(argv, 0, image_a + "\n", "")
+        if "pull" in argv:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "logs" in argv:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "up" in argv:
+            up_calls.append((argv, kwargs))
+            if len(up_calls) == 1:
+                raise subprocess.CalledProcessError(1, argv)
+            rb_payload["exists"] = rb_override.exists()
+            rb_payload["data"] = json.loads(rb_override.read_text(encoding="utf-8"))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected: {argv}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    with pytest.raises(ValueError) as exc_info:
+        vi.install_verifier(
+            "https://example.org",
+            s["token_path"],
+            auto_upgrade=True,
+            enroll_fn=_enroll_ok(),
+            sleep_fn=lambda _: None,
+        )
+
+    msg = str(exc_info.value)
+    assert "已恢复旧配置并重新启动旧 Verifier 服务" in msg
+    assert "已按旧镜像 ID 核对并恢复旧容器" in msg
+    assert "--no-auto-upgrade" in msg
+
+    ps_idx = next(i for i, (a, _) in enumerate(events) if a[-4:] == ["ps", "-a", "-q", "verifier"])
+    insp_idx = next(
+        i for i, (a, _) in enumerate(events) if a[:4] == ["docker", "inspect", "--format", "{{.Image}}"]
+    )
+    pull_idx = next(i for i, (a, _) in enumerate(events) if "pull" in a)
+    assert ps_idx < insp_idx < pull_idx
+    assert inspect_count["n"] == 2  # before pull + after rollback up
+
+    assert len(up_calls) == 2
+    rb_argv, rb_kw = up_calls[1]
+    assert str(rb_override) in rb_argv
+    assert "--pull" not in rb_argv
+    assert rb_kw["timeout"] == vi.UP_TIMEOUT_SECS
+    assert rb_payload["exists"] is True
+    assert rb_payload["data"] == {"services": {"verifier": {"image": image_a}}}
+    _assert_no_next_files(tmp_path)
+
+
+@pytest.mark.parametrize("case", ["mismatch", "inspect_none", "override_write_error"])
+def test_22_auto_upgrade_rollback_fails_on_image_id_mismatch_or_override_write_error(
+    tmp_path, monkeypatch, case
+):
+    tok = _make_token()
+    s = _seed_prev(tmp_path, tok, auto=True)
+    image_a = "sha256:" + "a" * 64
+    image_b = "sha256:" + "b" * 64
+    rb_override = tmp_path / "participant.rollback.next.yml"
+    inspect_n = {"n": 0}
+    up_calls = []
+
+    def fake_run(argv, **kwargs):
+        if argv[-4:] == ["ps", "-a", "-q", "verifier"]:
+            return subprocess.CompletedProcess(argv, 0, "abc123def456\n", "")
+        if argv[:4] == ["docker", "inspect", "--format", "{{.Image}}"]:
+            inspect_n["n"] += 1
+            if inspect_n["n"] == 1:
+                return subprocess.CompletedProcess(argv, 0, image_a + "\n", "")
+            if case == "mismatch":
+                return subprocess.CompletedProcess(argv, 0, image_b + "\n", "")
+            return subprocess.CompletedProcess(argv, 1, "", "boom")
+        if "pull" in argv:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "logs" in argv:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "up" in argv:
+            up_calls.append(argv)
+            if len(up_calls) == 1:
+                raise subprocess.CalledProcessError(1, argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected: {argv}")
+
+    real_atomic_write = vi.atomic_write
+
+    def fake_atomic_write(path, content, *args, **kwargs):
+        if case == "override_write_error" and Path(path) == rb_override:
+            raise OSError("simulated ENOSPC")
+        return real_atomic_write(path, content, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(vi, "atomic_write", fake_atomic_write)
+
+    with pytest.raises(ValueError) as exc_info:
+        vi.install_verifier(
+            "https://example.org",
+            s["token_path"],
+            auto_upgrade=True,
+            enroll_fn=_enroll_ok(),
+            sleep_fn=lambda _: None,
+        )
+
+    msg = str(exc_info.value)
+    assert "--no-auto-upgrade" in msg
+    if case == "override_write_error":
+        assert "未能写入回滚镜像锁定文件" in msg
+        assert len(up_calls) == 1  # fail-closed: never runs unlocked prev_dc up
+    else:
+        assert "核对旧镜像 ID 失败" in msg
+        assert len(up_calls) == 2
+        if case == "mismatch":
+            assert image_b[:19] in msg
+        else:
+            assert "未知" in msg
+    _assert_no_next_files(tmp_path)
+
+
+@pytest.mark.parametrize("mode", ["first_install", "pinned_to_pinned", "pinned_to_auto"])
+def test_23_pinned_reinstall_skips_container_image_id_probe(tmp_path, monkeypatch, mode):
+    tok = _make_token()
+    if mode == "first_install":
+        tok_path = tmp_path / "draft_verifier.token"
+        util.atomic_write(tok_path, tok + "\n")
+        new_auto = False
+    else:
+        s = _seed_prev(tmp_path, tok, auto=False)
+        tok_path = s["token_path"]
+        new_auto = mode == "pinned_to_auto"
+
+    cmds = []
+
+    def fake_run(argv, **kwargs):
+        cmds.append(argv)
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "pull" in argv:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "up" in argv:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected: {argv}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    vi.install_verifier(
+        "https://example.org",
+        tok_path,
+        auto_upgrade=new_auto,
+        enroll_fn=_enroll_ok(),
+        sleep_fn=lambda _: None,
+    )
+
+    assert not any(c[-4:] == ["ps", "-a", "-q", "verifier"] for c in cmds)
+    assert not any(c[:4] == ["docker", "inspect", "--format", "{{.Image}}"] for c in cmds)
+    _assert_no_next_files(tmp_path)
+
+
+@pytest.mark.parametrize("has_prev", [False, True])
+def test_24_up_and_down_timeout_budget_and_candidate_up_timeout_triggers_rollback(
+    tmp_path, monkeypatch, capsys, has_prev
+):
+    assert vi.DRAIN_GRACE_SECS == 780
+    assert vi.WAIT_READY_SECS == 360
+    assert vi.UP_TIMEOUT_SECS == 1200
+    assert vi.DOWN_TIMEOUT_SECS == 840
+
+    tok = _make_token()
+    if has_prev:
+        s = _seed_prev(tmp_path, tok, auto=False)
+        tok_path = s["token_path"]
+    else:
+        tok_path = tmp_path / "draft_verifier.token"
+        util.atomic_write(tok_path, tok + "\n")
+
+    up_timeouts = []
+    down_timeouts = []
+
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "logs" in argv:
+            return subprocess.CompletedProcess(argv, 0, f"draining with {tok}\n", "")
+        if "up" in argv:
+            up_timeouts.append(kwargs.get("timeout"))
+            if len(up_timeouts) == 1:
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "down" in argv:
+            down_timeouts.append(kwargs.get("timeout"))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected: {argv}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    with pytest.raises(ValueError) as exc_info:
+        vi.install_verifier(
+            "https://example.org",
+            tok_path,
+            auto_upgrade=False,
+            enroll_fn=_enroll_ok(),
+            sleep_fn=lambda _: None,
+        )
+
+    msg = str(exc_info.value)
+    assert "启动/重建 Verifier 容器超时（超过 1200 秒）" in msg
+    assert tok not in msg
+    err = capsys.readouterr().err
+    assert "draining with [REDACTED]" in err
+    assert tok not in err
+
+    if has_prev:
+        assert "已恢复旧配置并重新启动旧 Verifier 服务" in msg
+        assert up_timeouts == [1200, 1200]
+        assert down_timeouts == []
+    else:
+        assert up_timeouts == [1200]
+        assert down_timeouts == [840]
+    _assert_no_next_files(tmp_path)
+
+
+def test_24b_write_secret_volume_timeout_is_wrapped_as_value_error(tmp_path, monkeypatch):
+    tok = _make_token()
+    tok_path = tmp_path / "draft_verifier.token"
+    util.atomic_write(tok_path, tok + "\n")
+
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"] and "-i" not in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        if argv[:2] == ["docker", "run"] and "-i" in argv:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        raise AssertionError(f"unexpected: {argv}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(ValueError, match="写入 Verifier 凭据卷失败"):
+        vi.install_verifier(
+            "https://example.org",
+            tok_path,
+            auto_upgrade=False,
+            enroll_fn=_enroll_ok(),
+            sleep_fn=lambda _: None,
+        )
+    _assert_no_next_files(tmp_path)
