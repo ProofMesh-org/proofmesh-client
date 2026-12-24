@@ -1,10 +1,26 @@
 import hashlib
 import json
+import os
+import re
 import subprocess
 import sys
 
 from proofmesh_client import __version__
 from proofmesh_client import bundle
+
+
+def check_installer_urls(directory, origin, artifacts):
+    # Run the native installer's URL selection, stopping before file or network I/O.
+    if os.name == "nt":
+        script = (directory / "install.ps1").read_text(encoding="utf-8")
+        setup, _ = re.split(r"(?m)^\s*\$python\s*=", script, maxsplit=1)
+        cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+               setup + "\nWrite-Output $origin, $artifacts"]
+    else:
+        script = (directory / "install.sh").read_text(encoding="utf-8")
+        setup, _ = re.split(r"(?m)^\s*dir=", script, maxsplit=1)
+        cmd = ["sh", "-c", setup + '\necho "$origin"\necho "$artifacts"\n)\ninstall_proofmesh']
+    assert subprocess.check_output(cmd, text=True, timeout=10).splitlines() == [origin, artifacts]
 
 
 def test_bundle_is_deterministic_and_matches_manifest(tmp_path):
@@ -21,6 +37,8 @@ def test_bundle_is_deterministic_and_matches_manifest(tmp_path):
         if name in first["files"]:
             data = (tmp_path / "one" / name).read_bytes()
             assert first["files"][name]["sha256"] == hashlib.sha256(data).hexdigest()
+    check_installer_urls(tmp_path / "one", "https://proofmesh.goldbach.tech",
+                         "https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist")
 
 
 def test_zipapp_contains_only_the_client_package(tmp_path):
@@ -30,6 +48,7 @@ def test_zipapp_contains_only_the_client_package(tmp_path):
         names = archive.namelist()
     assert "__main__.py" in names
     assert "proofmesh_client/stdio.py" in names
+    assert "proofmesh_client/verifier_installer.py" in names
     assert "proofmesh_client/local_config.py" not in names
     assert not any(name in ("proofmesh/server.py", "proofmesh/service.py") for name in names)
     assert not any(name.startswith("proofmesh/") and not name.startswith("proofmesh_client/")
@@ -63,15 +82,8 @@ def test_dev_channel_is_isolated_and_cannot_pass_stable_checks(tmp_path):
     for name, directory in (("install.sh", "ProofMesh/v3-dev"), ("install.ps1", r"ProofMesh\v3-dev")):
         script = (tmp_path / name).read_text()
         assert directory in script
-        host = "https://proofmesh.dwknowledge.cloud"
-        channel = "https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist"
-        lines = [line.strip() for line in script.splitlines()]
-        if name == "install.sh":
-            assert f"__*) origin={host}" in lines
-            assert f"artifacts={channel} ;;" in lines
-        else:
-            assert f"$origin = '{host}'" in lines
-            assert f"$artifacts = '{channel}'" in lines
+    check_installer_urls(tmp_path, "https://proofmesh.dwknowledge.cloud",
+                         "https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist")
     with ZipFile(tmp_path / "client.pyz") as archive:
         assert b"participant-v3-dev-" + revision.encode() in archive.read("proofmesh_client/installers/compose.yml")
     version = subprocess.check_output([sys.executable, "-I", tmp_path / "client.pyz", "--version"], text=True)
@@ -87,9 +99,10 @@ def test_hosted_mirrors_pin_scripts_and_archive_to_same_site(tmp_path):
         directory = tmp_path / host
         build_hosted(directory, revision)
         for name in ("install.sh", "install.ps1"):
-            script = (directory / name).read_text()
-            assert f"https://proofmesh.{host}" in script and "$origin/client/v3" in script
+            script = (directory / name).read_text(encoding="utf-8")
             assert "__ORIGIN__" not in script and "raw.githubusercontent.com" not in script
+        origin = f"https://proofmesh.{host}"
+        check_installer_urls(directory, origin, origin + "/client/v3")
         check = [sys.executable, "scripts/check_bundle.py", str(directory)]
         if revision:
             check.extend(["--dev-revision", revision])

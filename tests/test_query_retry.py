@@ -89,8 +89,16 @@ def test_research_read_tools_retry_once_and_return_cooldown(monkeypatch, name):
     "/api/research/projects",
     "/api/tasks/L-725/explorations?limit=50",
     "/api/tasks/L-725/notes",
+    "/api/v4/projects",
+    "/api/v4/projects/goldbach",
+    "/api/v4/projects/goldbach/work?limit=20",
+    "/api/v4/projects/goldbach/work/w1",
+    "/api/v4/projects/goldbach/deliveries",
+    "/api/v4/projects/goldbach/deliveries/d1",
+    "/api/v4/projects/goldbach/knowledge",
+    "/api/v4/projects/goldbach/knowledge/k1",
 ])
-def test_research_rest_reads_retry_once_on_get(monkeypatch, path):
+def test_allowed_rest_reads_retry_once_on_get(monkeypatch, path):
     monkeypatch.setattr(stdio.time, "sleep", Mock())
     opener = Mock()
     monkeypatch.setattr(stdio, "opener", opener)
@@ -104,6 +112,12 @@ def test_research_rest_reads_retry_once_on_get(monkeypatch, path):
     "/api/tasks/L-725/sub/notes",
     "/api/tasks/L-725/policy",
     "/api/research/closeout/deliveries",
+    "/api/v4/projects//work",
+    "/api/v4/projects/goldbach/benches/lean4",
+    "/api/v4/projects/goldbach/work/w1/claim",
+    "/api/v4/projects/goldbach/work/w1/deliveries",
+    "/api/v4/projects/goldbach/deliveries/d1/review",
+    "/api/v4/projects/goldbach/unknown",
 ])
 def test_non_whitelisted_rest_paths_do_not_retry(monkeypatch, path):
     monkeypatch.setattr(stdio.time, "sleep", Mock())
@@ -189,42 +203,6 @@ def test_v4_orthogonal_mutating_tools_never_retry(monkeypatch, name, arguments):
     msg = {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": name, "arguments": arguments}, "id": 9}
     with pytest.raises(HTTPError):
         stdio.remote("https://example.test", None, msg)
-    assert opener.open.call_count == 1
-
-
-@pytest.mark.parametrize("path", [
-    "/api/v4/projects",
-    "/api/v4/projects/goldbach",
-    "/api/v4/projects/goldbach/work?limit=20",
-    "/api/v4/projects/goldbach/work/w1",
-    "/api/v4/projects/goldbach/deliveries",
-    "/api/v4/projects/goldbach/deliveries/d1",
-    "/api/v4/projects/goldbach/knowledge",
-    "/api/v4/projects/goldbach/knowledge/k1",
-])
-def test_v4_projects_rest_reads_retry_once_on_get(monkeypatch, path):
-    monkeypatch.setattr(stdio.time, "sleep", Mock())
-    opener = Mock()
-    monkeypatch.setattr(stdio, "opener", opener)
-    opener.open.side_effect = [denied("1"), io.BytesIO(b"{}")]
-    assert cli.main(["api", path, "--url", "https://example.test"]) == 0
-    assert opener.open.call_count == 2
-
-
-@pytest.mark.parametrize("path", [
-    "/api/v4/projects//work",
-    "/api/v4/projects/goldbach/benches/lean4",
-    "/api/v4/projects/goldbach/work/w1/claim",
-    "/api/v4/projects/goldbach/work/w1/deliveries",
-    "/api/v4/projects/goldbach/deliveries/d1/review",
-    "/api/v4/projects/goldbach/unknown",
-])
-def test_v4_projects_non_read_paths_do_not_retry(monkeypatch, path):
-    monkeypatch.setattr(stdio.time, "sleep", Mock())
-    opener = Mock()
-    monkeypatch.setattr(stdio, "opener", opener)
-    opener.open.side_effect = [denied("1")]
-    assert cli.main(["api", path, "--url", "https://example.test"]) == 1
     assert opener.open.call_count == 1
 
 

@@ -3,7 +3,6 @@ import hashlib
 import io
 import json
 import os
-import re
 import socket
 import ssl
 import subprocess
@@ -227,9 +226,7 @@ def test_mcp_stdio_proxy_flag_and_broken_proxy_direct_bypass(fake_host, bad_prox
             assert proc.wait(timeout=10) == 0
 
 
-def test_install_ps1_downloader_falls_back_to_direct_when_proxy_broken(tmp_path):
-    ps1 = (Path(__file__).resolve().parents[1] / "proofmesh_client/installers/install.ps1").read_text(encoding="utf-8")
-    snippet = re.search(r"'([^']+urllib\.request[^']+)'\s*\|\s*& \$python", ps1).group(1)
+def test_install_ps1_python_downloader_falls_back_to_direct_when_proxy_broken(tmp_path, ps1_downloader):
     payload = b"PK\x03\x04proxy-fallback-client"
     digest = hashlib.sha256(payload).hexdigest().encode()
 
@@ -255,10 +252,10 @@ def test_install_ps1_downloader_falls_back_to_direct_when_proxy_broken(tmp_path)
         try:
             res = subprocess.run(
                 [sys.executable, "-I", "-", f"http://127.0.0.1:{srv.server_port}", str(out_file)],
-                input=snippet, env=env, text=True, capture_output=True, check=True, timeout=15,
+                input=ps1_downloader.encode(), env=env, capture_output=True, check=True, timeout=15,
             )
             assert out_file.read_bytes() == payload
-            assert "retrying direct" in res.stderr
+            assert b"retrying direct" in res.stderr
         finally:
             srv.shutdown()
             srv.server_close()
@@ -371,3 +368,61 @@ def test_mcp_stdio_network_error_includes_reason_and_diagnostics():
     assert "reason" in err["data"] and err["data"]["reason"]
     assert "连接被拒绝" in err["message"] or "doctor" in err["message"]
     assert "Proxy error:" in stderr
+
+
+@pytest.mark.parametrize("diagnostic", [False, True])
+@pytest.mark.parametrize(
+    ("proxy", "proxy_ok", "expected_probes", "effective", "pinned", "opener"),
+    [
+        ("http://user:secret@proxy:80", True, ["system"], "system", None, "system"),
+        ("http://user:secret@proxy:80", False, ["system", "direct"], "direct", "direct", "direct"),
+        ("socks5://user:secret@proxy:80", False, ["direct"], "direct", "direct", "direct"),
+        (None, False, ["direct"], "direct", None, "system"),
+    ],
+)
+def test_auto_probe_order_and_selected_opener(
+    monkeypatch, diagnostic, proxy, proxy_ok, expected_probes, effective, pinned, opener
+):
+    calls = []
+    monkeypatch.setattr(network, "effective_proxy", lambda url: (proxy, "系统代理" if proxy else None))
+    monkeypatch.setattr(network, "resolve_ips", lambda url: (["192.0.2.1"], None))
+    monkeypatch.setattr(network, "is_loopback", lambda url: False)
+    monkeypatch.setattr(network, "build_proxy_opener", lambda mode, handlers: mode)
+
+    def probe(url, *, route, proxy_url=None, **kwargs):
+        calls.append(route)
+        ok = route == "direct" or proxy_ok
+        return network.ProbeResult(ok, route, proxy_url, 200 if ok else 502, 7, None if ok else "bad")
+
+    monkeypatch.setattr(network, "probe_host", probe)
+    output = io.StringIO()
+    if diagnostic:
+        result = network.diagnose_network("https://example.invalid/mcp", "auto", stream=output)
+    else:
+        result = network.preflight_and_select(
+            "https://example.invalid/mcp", "auto", stream=output, always_probe=True
+        )
+    expected = list(expected_probes)
+    if diagnostic and proxy and proxy_ok:
+        expected.append("direct")
+    assert calls == expected
+    assert (result.effective, result.pinned_arg) == (effective, pinned)
+    assert result.opener == ("direct" if diagnostic and not proxy else opener)
+    assert "secret" not in output.getvalue()
+    assert "secret" not in (result.fallback_reason or "")
+    if pinned:
+        assert result.fallback_reason
+        if not diagnostic and "socks" not in proxy:
+            assert "bad" in result.fallback_reason
+
+
+def test_auto_preflight_fast_paths_do_not_probe(monkeypatch):
+    monkeypatch.setattr(network, "probe_host", lambda *a, **k: pytest.fail("unexpected probe"))
+    monkeypatch.setattr(network, "resolve_ips", lambda url: pytest.fail("unexpected DNS"))
+    monkeypatch.setattr(network, "build_proxy_opener", lambda mode, handlers: mode)
+    monkeypatch.setattr(network, "effective_proxy", lambda url: ("http://proxy:80", "系统代理"))
+    result = network.preflight_and_select("http://localhost/mcp", "auto")
+    assert (result.effective, result.opener, result.pinned_arg) == ("direct", "direct", None)
+    monkeypatch.setattr(network, "effective_proxy", lambda url: (None, None))
+    result = network.preflight_and_select("https://example.invalid/mcp", "auto")
+    assert (result.effective, result.opener, result.pinned_arg) == ("direct", "system", None)

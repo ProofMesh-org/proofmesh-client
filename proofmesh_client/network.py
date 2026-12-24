@@ -205,6 +205,31 @@ def _failure_message(url, ips, dns_err, proxy_res, direct_res, proxy_source=None
     return "\n".join(lines)
 
 
+def _probe_proxy(url, proxy_url, *, route, extra_handlers, timeout):
+    if is_socks_proxy(proxy_url):
+        return ProbeResult(False, "system", proxy_url, None, 0, "不支持 SOCKS 代理协议")
+    return probe_host(url, route=route, proxy_url=proxy_url,
+                      extra_handlers=extra_handlers, timeout=timeout)
+
+
+def _select_auto(proxy_res, direct_res, proxy_source, extra_handlers, *, diagnostic=False):
+    """Choose a route from completed probes, or return None if neither works."""
+    if proxy_res and proxy_res.ok:
+        return NetworkSelection("auto", "system", proxy_res.proxy, None,
+                                build_proxy_opener("system", extra_handlers))
+    if direct_res and direct_res.ok:
+        reason = None
+        if proxy_res:
+            reason = f"{proxy_source} {redact_proxy(proxy_res.proxy)} 不可达"
+            if not diagnostic:
+                reason += f"（{proxy_res.error}）"
+        # Without a proxy, preflight retains the system opener.
+        opener_mode = "direct" if proxy_res or diagnostic else "system"
+        return NetworkSelection("auto", "direct", None, "direct" if proxy_res else None,
+                                build_proxy_opener(opener_mode, extra_handlers), reason)
+    return None
+
+
 def preflight_and_select(url, mode=None, *, extra_handlers=(), quiet=False, always_probe=False, timeout=PROBE_TIMEOUT, stream=None):
     """Select the working transport route and optionally print preflight status."""
     out = stream if stream is not None else sys.stdout
@@ -260,30 +285,27 @@ def preflight_and_select(url, mode=None, *, extra_handlers=(), quiet=False, alwa
         return NetworkSelection("auto", "direct", None, None, build_proxy_opener("system", extra_handlers))
 
     ips, dns_err = resolve_ips(url)
+    proxy_res = None
+    direct_res = None
     if proxy_url:
-        if is_socks_proxy(proxy_url):
-            proxy_res = ProbeResult(False, "system", proxy_url, None, 0, "不支持 SOCKS 代理协议")
-        else:
-            proxy_res = probe_host(url, route="system", proxy_url=proxy_url, extra_handlers=extra_handlers, timeout=timeout)
-        if proxy_res.ok:
-            if not quiet:
-                print(f"  网络预检通过（经{proxy_source} {redact_proxy(proxy_url)}，{proxy_res.elapsed_ms} ms）", flush=True, file=out)
-            return NetworkSelection("auto", "system", proxy_url, None, build_proxy_opener("system", extra_handlers))
+        proxy_res = _probe_proxy(url, proxy_url, route="system",
+                                 extra_handlers=extra_handlers, timeout=timeout)
+    if not proxy_res or not proxy_res.ok:
         direct_res = probe_host(url, route="direct", extra_handlers=extra_handlers, timeout=timeout)
-        if direct_res.ok:
-            reason = f"{proxy_source} {redact_proxy(proxy_url)} 不可达（{proxy_res.error}）"
-            if not quiet:
-                print(f"  网络预检：{reason}，已自动切换直连 {host}（{direct_res.elapsed_ms} ms）", flush=True, file=out)
-            return NetworkSelection("auto", "direct", None, "direct", build_proxy_opener("direct", extra_handlers), reason)
+    selection = _select_auto(proxy_res, direct_res, proxy_source, extra_handlers)
+    if selection is None:
         raise ValueError(_failure_message(url, ips, dns_err, proxy_res, direct_res, proxy_source))
-
-    direct_res = probe_host(url, route="direct", extra_handlers=extra_handlers, timeout=timeout)
-    if not direct_res.ok:
-        raise ValueError(_failure_message(url, ips, dns_err, None, direct_res))
     if not quiet:
-        ip_note = f" -> {ips[0]}" if ips else ""
-        print(f"  网络预检通过（直连 {host}{ip_note}，{direct_res.elapsed_ms} ms）", flush=True, file=out)
-    return NetworkSelection("auto", "direct", None, None, build_proxy_opener("system", extra_handlers))
+        if proxy_res and proxy_res.ok:
+            print(f"  网络预检通过（经{proxy_source} {redact_proxy(proxy_url)}，{proxy_res.elapsed_ms} ms）",
+                  flush=True, file=out)
+        elif proxy_res:
+            print(f"  网络预检：{selection.fallback_reason}，已自动切换直连 {host}（{direct_res.elapsed_ms} ms）",
+                  flush=True, file=out)
+        else:
+            ip_note = f" -> {ips[0]}" if ips else ""
+            print(f"  网络预检通过（直连 {host}{ip_note}，{direct_res.elapsed_ms} ms）", flush=True, file=out)
+    return selection
 
 
 def diagnose_network(url, mode=None, *, extra_handlers=(), timeout=PROBE_TIMEOUT, stream=None):
@@ -301,11 +323,9 @@ def diagnose_network(url, mode=None, *, extra_handlers=(), timeout=PROBE_TIMEOUT
 
     proxy_res = None
     if proxy_url and requested != "direct":
-        if is_socks_proxy(proxy_url):
-            proxy_res = ProbeResult(False, "system", proxy_url, None, 0, "不支持 SOCKS 代理协议")
-        else:
-            route = "system" if requested in ("auto", "system") else "explicit"
-            proxy_res = probe_host(url, route=route, proxy_url=proxy_url, extra_handlers=extra_handlers, timeout=timeout)
+        route = "system" if requested in ("auto", "system") else "explicit"
+        proxy_res = _probe_proxy(url, proxy_url, route=route,
+                                 extra_handlers=extra_handlers, timeout=timeout)
         status = f"OK (HTTP {proxy_res.status}, {proxy_res.elapsed_ms} ms)" if proxy_res.ok else f"FAILED ({proxy_res.error}, {proxy_res.elapsed_ms} ms)"
         print(f"  via proxy {redact_proxy(proxy_url)}: {status}", file=out)
 
@@ -329,15 +349,12 @@ def diagnose_network(url, mode=None, *, extra_handlers=(), timeout=PROBE_TIMEOUT
             raise ValueError(_failure_message(url, ips, dns_err, proxy_res, None, proxy_source))
         return NetworkSelection(requested, requested, requested, requested, build_proxy_opener(requested, extra_handlers))
 
-    # requested == "auto"
-    if proxy_res and proxy_res.ok:
-        return NetworkSelection("auto", "system", proxy_url, None, build_proxy_opener("system", extra_handlers))
-    if direct_res and direct_res.ok:
-        reason = f"{proxy_source} {redact_proxy(proxy_url)} 不可达" if proxy_res else None
-        if proxy_res:
-            print(f"  -> 已自动切换直连；建议在 MCP 中加 --proxy direct 或将 {host} 加入代理直连规则", file=out)
-        return NetworkSelection("auto", "direct", None, "direct" if proxy_res else None, build_proxy_opener("direct", extra_handlers), reason)
-    raise ValueError(_failure_message(url, ips, dns_err, proxy_res, direct_res, proxy_source))
+    selection = _select_auto(proxy_res, direct_res, proxy_source, extra_handlers, diagnostic=True)
+    if selection is None:
+        raise ValueError(_failure_message(url, ips, dns_err, proxy_res, direct_res, proxy_source))
+    if selection.pinned_arg:
+        print(f"  -> 已自动切换直连；建议在 MCP 中加 --proxy direct 或将 {host} 加入代理直连规则", file=out)
+    return selection
 
 
 def format_network_error(exc, url, *, active_mode=None):

@@ -52,12 +52,16 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - run: python scripts/check_scope.py
+      - name: Report tracked client package size
+        run: |
+          report=$(python scripts/check_scope.py) || exit 1
+          echo "$report"
+          echo "$report" >> "$GITHUB_STEP_SUMMARY"
       - name: Remote client must not import Engine modules
         run: |
           python - <<'PY'
           import sys
-          import proofmesh_client.stdio, proofmesh_client.cli, proofmesh_client.device_login
+          import proofmesh_client.stdio, proofmesh_client.cli, proofmesh_client.device_login, proofmesh_client.verifier_installer
           leaked = sorted(m for m in sys.modules if m == "proofmesh" or m.startswith("proofmesh."))
           assert not leaked, leaked
           print("remote client import closure is Engine-free")
@@ -107,7 +111,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: ProofMesh-org/ProofMesh
-          ref: 108e2b90e7c81739fd24cf88ed130c916f66589e  # Engine dev + compose 8192MB default + verifier live pool
+          ref: 595b83ec8a60ea915d27e42c3e66e82e1c77215b  # Engine #1145: participant-v3.3.1 + 780s drain compose
           path: engine
           persist-credentials: false
       - uses: actions/checkout@v7
