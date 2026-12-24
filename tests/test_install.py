@@ -166,49 +166,88 @@ def test_auth_poll_backoff(monkeypatch):
     assert slept == [2, 2, 7]
 
 
-@pytest.mark.parametrize("ready", [True, False])
-def test_compose_must_receive_verified_probe(home, monkeypatch, capsys, ready):
+@pytest.fixture
+def verifier_install(home, monkeypatch):
     path = home / "draft_verifier.token"
     token = "pmt_" + secrets.token_urlsafe(32)
     device_login.atomic_write(path, token)
-    calls, cmds = [], []
-    def enroll(url, route, bearer, data):
-        assert route == "/v1/draft/enroll" and bearer == token
-        calls.append(route)
-        return {"worker_id": "a" * 64, "worker_alias": "draft-1234567890ab", "ready": ready}
+    events = []
+    elapsed = 0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        assert events[-1] == "pending"
+        elapsed += seconds
+        assert elapsed <= 27, "Verifier exceeded its post-start probe window"
+
     def compose(argv, **kwargs):
-        cmds.append(argv)
-        if argv[:3] == ["docker", "image", "inspect"]:
-            return subprocess.CompletedProcess(argv, 1, "", "")
-        env = kwargs["env"]
-        assert kwargs["check"] and argv[:2] == ["docker", "compose"]
         assert token not in str(argv)
-        assert env["PM_DRAFT_PAT"] == token and env["PM_VERIFY_WORKER_ID"] == "draft-1234567890ab"
+        if argv[:3] == ["docker", "image", "inspect"]:
+            events.append("inspect")
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        assert kwargs["check"] and argv[:2] == ["docker", "compose"]
+        env = kwargs["env"]
+        assert env["PM_DRAFT_PAT"] == token
+        assert env["PM_VERIFY_WORKER_ID"] == "draft-1234567890ab"
         assert "PROOFMESH_TOKEN" not in env
         assert all(token not in p.read_text() for p in home.glob("*.yml"))
         if "up" in argv:
             assert "--force-recreate" in argv and "--wait" in argv
+            events.append("up")
+        else:
+            assert "pull" in argv
+            events.append("pull")
         return subprocess.CompletedProcess(argv, 0, "", "")
-    monkeypatch.setenv("PROOFMESH_TOKEN", secrets.token_urlsafe(32))
-    monkeypatch.setattr(device_login, "request", enroll)
-    monkeypatch.setattr(subprocess, "run", compose)
-    if ready:
+
+    def install(ready_after=0):
+        def enroll(url, route, bearer, data):
+            assert route == "/v1/draft/enroll" and bearer == token
+            started = "up" in events
+            ready = started and elapsed >= ready_after
+            events.append("ready" if ready else "pending" if started else "register")
+            return {"worker_id": "a" * 64, "worker_alias": "draft-1234567890ab",
+                    "ready": ready}
+
+        monkeypatch.setattr(device_login, "request", enroll)
         device_login.install_verifier("https://example.org", path)
-        out = capsys.readouterr().out
-        assert "已确认验证节点注册" in out
-        assert "docker compose -p pm-draft-" in out and "logs -f" in out and "down" in out
-        assert token not in out
-    else:
-        with pytest.raises(ValueError, match="自检"):
-            device_login.install_verifier("https://example.org", path)
-    assert len(calls) == (2 if ready else 11)
-    assert [c[2] if c[1] == "image" else c[-1] if "pull" in c else "up" for c in cmds] == ["inspect", "pull", "up"]
+        return events
+
+    monkeypatch.setenv("PROOFMESH_TOKEN", secrets.token_urlsafe(32))
+    monkeypatch.setattr(device_login.time, "sleep", sleep)
+    monkeypatch.setattr(subprocess, "run", compose)
+    return install
+
+
+def test_verifier_probes_after_start_and_stops_when_ready(verifier_install):
+    assert verifier_install() == ["register", "inspect", "pull", "up", "ready"]
+
+
+def test_verifier_accepts_readiness_at_timeout(verifier_install):
+    verifier_install(ready_after=27)
+
+
+def test_verifier_rejects_late_readiness(verifier_install):
+    with pytest.raises(ValueError, match="尚未确认"):
+        verifier_install(ready_after=28)
+
+
+def test_verifier_maintenance_commands_do_not_expose_token(verifier_install, home, capsys):
+    verifier_install()
+    out = capsys.readouterr().out
+    assert "已确认验证节点注册" in out
+    assert "docker compose -p pm-draft-" in out and "logs -f" in out and "down" in out
+    assert (home / "draft_verifier.token").read_text().strip() not in out
+
+
+def test_verifier_compose_defaults_and_secret_mount(verifier_install, home):
+    verifier_install()
     assert "PM_VERIFY_LEAN_MEMORY_MB:-8192" in (home / "participant.yml").read_text()
     overlay = json.loads((home / "participant.override.yml").read_text())
     verifier = overlay["services"]["verifier"]
     assert "entrypoint" not in verifier
     assert verifier["environment"] == {"PM_VERIFY_WORKER_TOKEN_FILE": "/run/secrets/draft_pat"}
     assert verifier["secrets"] == ["draft_pat"]
+    assert overlay["secrets"]["draft_pat"] == {"environment": "PM_DRAFT_PAT"}
     assert verifier["healthcheck"]["start_period"] == "180s"
     assert verifier["ulimits"]["core"] == {"soft": 0, "hard": 0}
 
@@ -529,13 +568,11 @@ def test_install_sh_falls_back_to_versioned_python311_plus(home, fake_host, tmp_
     assert "prover 的 MCP 代理已连通 Host" in result.stdout
 
 
-def test_install_ps1_python_downloader_supports_gzip_and_blocks_redirects(tmp_path):
-    import gzip, hashlib, re
+def test_install_ps1_python_downloader_supports_gzip_and_blocks_redirects(tmp_path, ps1_downloader):
+    import gzip, hashlib
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from threading import Thread
 
-    ps1 = (Path(__file__).resolve().parents[1] / "proofmesh_client/installers/install.ps1").read_text(encoding="utf-8")
-    snippet = re.search(r"'([^']+urllib\.request[^']+)'\s*\|\s*& \$python", ps1).group(1)
     payload = b"PK\x03\x04fake-client-pyz-bytes"
     digest = hashlib.sha256(payload).hexdigest().encode()
     seen_encodings = []
@@ -570,11 +607,11 @@ def test_install_ps1_python_downloader_supports_gzip_and_blocks_redirects(tmp_pa
         try:
             base = f"http://127.0.0.1:{srv.server_port}"
             subprocess.run([sys.executable, "-I", "-", base, str(out_file)],
-                           input=snippet, text=True, check=True, timeout=15)
+                           input=ps1_downloader, text=True, check=True, timeout=15)
             assert out_file.read_bytes() == payload
             assert seen_encodings == ["gzip", "gzip"]
             redir = subprocess.run([sys.executable, "-I", "-", base + "/redir", str(tmp_path / "r.pyz")],
-                                   input=snippet, text=True, capture_output=True, timeout=15)
+                                   input=ps1_downloader, text=True, capture_output=True, timeout=15)
             assert redir.returncode != 0
         finally:
             srv.shutdown()
