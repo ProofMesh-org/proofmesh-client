@@ -139,9 +139,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/ProofMesh
-          # Engine v4.2.1 main (participant-v3.4.0); advance to post-Wave-4 ProofMesh main SHA
-          # once ProofMesh merges lockstep compose.yml + --fallback-free e2e_participant.py.
-          ref: 42f7ba38ac8bab770290655664d4553bd2bb08de
+          # Match the packaged participant-v3.5.0 template to Engine v4.3.1.
+          # Keep engine-smoke on v4.2.1 for backwards compatibility.
+          ref: 7dedcf8d998d9e9c5207f07263d48955cb9a361e
           path: engine
           persist-credentials: false
       - name: Resolve pinned independent ProofMesh-Verifier revision
