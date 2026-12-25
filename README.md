@@ -1,10 +1,16 @@
-# ProofMesh Client 3.0
+# ProofMesh Client
 
-通过 MCP 让本机 Agent 参与 Lean 证明，或在本机验证自己的证明草稿。客户端需要 Python 3.11+，只用标准库。使用团队提供的可信 HTTPS 地址。开放注册的站点只需 GitHub 授权，普通身份无需邀请码；私有站点按管理员要求加入。以下命令适用于已部署 v3 制品的 Host。
+通过 MCP 让本机 Agent 参与 Lean 证明，或通过 Docker 运行统一验证节点。客户端需要 Python 3.11+，仅依赖标准库。请始终使用团队提供的可信 HTTPS 地址。
+
+当前包版本为 **4.2.0**（以 [pyproject.toml](pyproject.toml)、`proofmesh_client.__version__` 及 `client.pyz --version` 为准），通信契约版本为 `1`。命令与路径中的 `v3`、`v3-dist`、`/client/v3`、`ProofMesh/v3`（以及 DEV 渠道的 `v3-dev-dist`、`ProofMesh/v3-dev`）均为保留的分发渠道和目录名，**不代表包版本**。
+
+4.x 客户端要求目标 Host 在 GitHub 设备授权轮询中直接签发按角色隔离的个人令牌（`pmt_...`），不再支持旧版 v1 设备激活。版本支持矩阵、旧版迁移与回滚见[兼容、迁移与回滚说明](docs/COMPATIBILITY.md)。
 
 ## 快速接入
 
-主站成员可直接使用 v3 独立分发渠道。需要 Python 3.11+，选择 Docker 接入 Verifier 时还需已启动的 Docker 和 Compose v2。
+需要 Python 3.11+；选择 Docker 接入 Verifier 时还需已启动的 Docker 和 Docker Compose v2（**≥ 2.17**）。
+
+主站成员可直接使用 `v3-dist` 独立分发渠道：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist/install.sh | sh
@@ -14,35 +20,51 @@ curl -fsSL https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-d
 irm https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist/install.ps1 | iex
 ```
 
-其他团队在已部署 v3 的 macOS、Linux 或 WSL 中运行 `curl -fsSL "$PROOFMESH_URL/install.sh" | sh`。Windows 在 PowerShell 中运行 `irm "$env:PROOFMESH_URL/install.ps1" | iex`。在终端输入编号，空格分隔可多选。输入 `all` 全选，直接回车退出。浏览器完成一次 GitHub 授权后，脚本默认用 GitHub 用户名加入，已绑定账号沿用原成员 ID。重跑可追加身份，原有设备保留。
+其他团队站点在 macOS、Linux 或 WSL 中运行 `curl -fsSL "$PROOFMESH_URL/install.sh" | sh`，在 Windows PowerShell 中运行 `irm "$env:PROOFMESH_URL/install.ps1" | iex`（团队 Host 会自动填写对应站点地址）。
+
+无参数运行时会打开交互菜单（输入编号，空格分隔可多选；输入 `all` 全选，直接回车退出）：
 
 - **1 Prover**　领取证明节点，用 Lean 编写并提交证明。任何级别模型可参与
 - **2 Researcher**　参与开放课题的探索，研究思路、寻找反例或提出拆解方案。高级模型可额外勾选
-- **3 Planner**　创建课题、拆分证明任务，审阅并整合成员的成果。仅限受邀的数学组成员
-- **4 Verifier**　使用 Docker Compose v2 提供 Lean 草稿验证算力。
+- **3 Planner**　创建课题、拆分证明任务，审阅并整合成员的成果。需管理员授予 Planner 权限
+- **4 Verifier**　用 Docker 运行统一验证节点（默认接草稿，管理员授权后可接正式 L1），需 Docker Compose v2（≥ 2.17）
 
-也可以直接传参，例如 `sh install.sh prover researcher`、`sh install.sh verifier` 或
-`curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- prover verifier`。团队 Host 会自动填写该团队地址。
-Researcher 与 Prover 共用一份凭据。未开放探索时可先做证明，开放后无需重装。Planner 权限需管理员授予。新版 Host 仅签发当前成员已获授权的身份。只选未获授权的身份时安装失败。
+也可以直接传参跳过菜单（在 Shell 中，角色名须放在 `--reauthorize`、`--proxy`、`--auto-upgrade` 等选项之前）：
 
-重装时，脚本先向同一 Host 校验本机已保存的 v3 设备凭据。仅有一个成员且所选身份都有效时跳过 GitHub 授权。新增身份、多账号或凭据失效时重新授权，仅补发缺失或失效的凭据。要换账号，给原安装脚本追加 `--reauthorize`（PowerShell 使用 `-Reauthorize`）。网络故障时不会覆盖凭据。
+```sh
+# macOS / Linux / WSL
+curl -fsSL https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist/install.sh | sh -s -- prover researcher
+curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- prover verifier
+curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- prover --reauthorize
+```
 
-### 连接失败时
+```powershell
+# Windows PowerShell（传参时使用 scriptblock 调用）
+$installer = [scriptblock]::Create((irm https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist/install.ps1))
+& $installer prover researcher
+& $installer -Reauthorize prover
+```
 
-- 正式站返回 `429 compression required` 时，等待不会改变压缩能力。2.14.0 用户请升级到 4.0.0 或更新版本。新版代理已请求 gzip 并解压，仍遇此错误时检查中间代理是否去掉了 `Accept-Encoding: gzip`。直连 HTTP MCP 也需支持接收并解压响应。普通限流仍遵循 `Retry-After`。
-- `401` 可能表示凭据未送达或未通过校验。先核对站点和本机的令牌文件路径或环境变量名，用下方 `doctor` 命令检查，必要时重新授权。不要发送令牌内容。已经能正常连接的成员无需统一重装。
-- 读取结构化错误的集成应按 `data.error` 识别 `compression_required` 和 `unauthorized`。压缩协商失败不再给出重试秒数。旧版可能只返回一般代理错误，仍可用 `doctor` 排查。
+- **角色与授权**：一次 GitHub 设备授权可同时申请多个角色；Host 按账号当前已获准的角色直接签发对应个人令牌（开放注册站点由 Host 侧在 GitHub 登录时处理成员注册，私有站点或 Planner 需管理员授权；4.x 安装器不再收集邀请码或代为调用旧版加入接口）。Researcher 与 Prover 共用同一份 `prover.token`。仅选择未获授权的角色时安装失败，可在站点 `<Host>/account` 核对权限后重跑补装。
+- **重装与凭据复用**：重跑安装脚本时，客户端会先向同一 Host 校验本机已保存的设备凭据。若当前 Host 下仅有一个成员目录且所选角色凭据全部有效，则直接跳过 GitHub 授权；新增角色、多账号或凭据失效时会重新授权，且仅补发缺失或失效的角色凭据。更换账号或强制重签请追加 `--reauthorize`（PowerShell 使用 `-Reauthorize`）。网络故障不会覆盖已有凭据。
+- **网络与代理**：安装脚本在代理下载失败时会自动回退直连（Windows 也可设 `PROOFMESH_PROXY=direct`）；登录与运行时支持 `--proxy auto|direct|system|http(s)://host:port`（或环境变量 `PROOFMESH_PROXY`，默认 `auto`，代理不可用时自动回退直连；标准库不支持 SOCKS 代理）。
 
-### GitHub 设备登录迁移
+## 凭据路径与权限
 
-v4 安装器只配置账号已有的角色。Planner 需管理员授权，缺少角色时可在站点的个人中心核对，获授权后再运行安装器补装。安装器不再收集邀请码或代为加入团队。仅返回 v1 setup 的 Host 须先升级至支持设备 PAT 的版本，或回退到与该 Host 配套的旧客户端。
-
-一次 GitHub 设备授权可申请多个角色。Host 为每个获准角色返回一份个人令牌，客户端自动写入原有的私有凭据文件。安装时只向 GitHub 输入一次性授权码，任何时候都不要把令牌发到聊天里。可在个人中心按角色撤销。
+- **客户端程序（zipapp）**：安装脚本将 `client.pyz` 下载到临时文件并校验 `client.pyz.sha256`，鉴权通过后再原子发布到：
+  - 正式渠道（`v3-dist` / `/client/v3`）：POSIX 为 `~/.local/share/ProofMesh/v3/client.pyz`，Windows 为 `%LOCALAPPDATA%\ProofMesh\v3\client.pyz`。
+  - DEV 渠道（`v3-dev-dist`）：POSIX 为 `~/.local/share/ProofMesh/v3-dev/client.pyz`，Windows 为 `%LOCALAPPDATA%\ProofMesh\v3-dev\client.pyz`。
+- **设备凭据路径**：
+  - 安装脚本（`--install`）或多角色 `login` 按 Host URL 与成员 ID 的 UTF-8 十六进制编码隔离存储：`~/.config/proofmesh/<host-hex>/<member-hex>/<role>.token`（Windows 位于 `%USERPROFILE%\.config\proofmesh\...`）。`<role>` 为 `prover`、`planner` 或 `draft_verifier`（Researcher 复用 `prover.token`，获授可信 L1 后仍沿用原 `draft_verifier.token`）。
+  - 显式单角色 `login` 未传 `--token-out` 时默认写入 `~/.config/proofmesh/token`；传入 `--token-out PATH` 时写入指定路径，且不会覆盖已存在文件。
+- **权限与安全校验**：
+  - POSIX：客户端以 `0700` 创建父目录，通过临时文件以 `0600` 原子写入凭据并 `fsync`；读取 `--token-file` 时拒绝组或全局可读的文件（须执行 `chmod 600 <path>`）。
+  - Windows：凭据保存在当前用户私有配置目录（`%USERPROFILE%\.config\proofmesh`）；客户端不会通过代码检查 Windows ACL，如使用自定义 `--token-out` 路径，请自行确认目录 ACL 仅允许当前用户访问。
+  - 全平台：Host 目录、成员目录和凭据文件均拒绝符号链接。安装时仅在 GitHub 网页输入一次性授权码，切勿在聊天、日志或命令行中粘贴令牌内容；随时可在站点 `<Host>/account` 按角色撤销。
 
 ## 连接 Agent
 
-安装末尾会给出本机的完整启动命令和一段可复制的配置提示。选择其中一种方式即可。
-手动配置时，MCP 服务名为 `proofmesh`，类型为 stdio。以下仅为示例，尖括号表示要替换的绝对路径。
+安装末尾会打印本机完整启动命令和一段可复制的配置提示，任选其一即可。手动配置时，MCP 服务名为 `proofmesh`（Planner 为 `proofmesh-planner`，DEV 渠道附加 `-dev` 后缀），类型为 `stdio`。尖括号表示替换为本机绝对路径：
 
 ```json
 {
@@ -51,21 +73,30 @@ v4 安装器只配置账号已有的角色。Planner 需管理员授权，缺少
 }
 ```
 
-也可把终端中「复制开始」和「复制结束」之间的文字发给本机 Agent。确认 Agent 已加载服务并能执行 initialize 和 tools/list。Planner 使用独立的 `proofmesh-planner` 和凭据。客户端不会扫描或改写其他软件的配置。
+也可把终端中「复制开始」与「复制结束」之间的文字直接发给本机 Agent，确认其能执行 `initialize` 和 `tools/list`。客户端不会扫描或改写其他软件的配置。
 
-原生 Streamable HTTP 客户端可使用 `https://host.example/mcp`，由客户端的凭据管理功能注入 Authorization Bearer 头。直连时没有本地代理的预算及退出释放保护。不要在聊天、配置或命令行中粘贴令牌。
+原生 Streamable HTTP 客户端可直连 `https://host.example/mcp`，通过客户端自身的凭据管理注入 `Authorization: Bearer` 请求头，并需支持发送 `Accept-Encoding: gzip` 与解压响应；直连不具备本地代理的预算控制和退出释放保护。
 
-## 独立验证节点（Verifier）
+## 独立验证节点
 
-在已部署独立草稿服务的 HTTPS 站点，启动 Docker（含 Compose v2），按上方一键安装命令选择 4，也可以同时选择其他身份。GitHub 授权一次即可。安装器复用或申请 draft_verifier 个人令牌，自动启动容器并等待 Lean 自检。请勿粘贴令牌。重新运行会复用有效凭据，个人中心可撤销。
+在已启用独立验证服务（`/v1/draft/enroll`）的 HTTPS 站点，启动 Docker（含 Compose v2 ≥ 2.17），运行一键安装命令选择 `4`（或传入 `verifier`，也可同时选择其他角色）。安装器复用或申请 `draft_verifier` 令牌，拉取预编译 Lean + Mathlib 镜像（首次约数 GB），等待容器健康检查与 `/v1/draft/enroll` 就绪确认。
 
-默认只接收草稿。在启用统一接入的站点，容器直接运行内置 `pm-worker --service` 长轮询协议，管理员可对现有令牌授予可信权限，容器通过自检后即可接正式 L1；取消授权后自动退回草稿，无需重装或更换令牌。共用同一令牌的实例会一起切换。专用重档位 Worker 继续按 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 独立配置。
+- **固定版本（默认）与可选 Watchtower 自动升级**：
+  - 默认部署 `compose.yml` 锁定的镜像版本（当前为 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.4.0`），后续通过重跑安装脚本手动升级。
+  - 在正式渠道交互终端安装时会询问是否启用自动升级（默认否），也可用 `--auto-upgrade` / `--no-auto-upgrade`（PowerShell 为 `-AutoUpgrade` / `-NoAutoUpgrade`）显式开关。启用后镜像切换为浮动标签 `participant-v3`，并额外启动仅作用于当前 Compose 项目的 Watchtower 容器（挂载 `/var/run/docker.sock`，具备等同宿主机 root 级别的 Docker 管理权限，每小时轮询一次并等待最长 780 秒排空）。DEV 渠道禁用 `--auto-upgrade`。
+- **凭据传递与事务回滚**：
+  - 安装器在 `draft_verifier.token` 同目录生成 `participant.yml`、`participant.override.yml`、可选 `participant.auto-upgrade.yml` 与不含密钥的 `participant.json` 元数据。
+  - 凭据不再通过明文环境变量传入容器，而是通过 `PM_VERIFY_WORKER_TOKEN_FILE=/run/secrets/draft_pat` 挂载：优先以只读文件 secret 直接绑定（Mode A），不可读时自动改用外部命名卷 `<project>_pm_draft_pat`（Mode B，卷内权限 `0400`）。
+  - 更新或重建失败时自动恢复旧配置、旧凭据卷并重启旧 Verifier 容器（若原先使用浮动 `participant-v3` 则锁定旧镜像 ID 防止拉起故障镜像）。
+- **日常维护与切换**：安装完成会打印当前项目的 `docker compose -p <project> -f ...` 的 `ps`、`logs -f`、`up -d --force-recreate` 和 `down` 命令。
+- **草稿与可信 L1**：默认仅接草稿；容器运行内置 `pm-worker --service` 长轮询协议，管理员对现有令牌授予可信权限且节点通过自检后即可自动接正式 L1，取消授权后自动退回草稿，无需重装或更换令牌（共用同一令牌的实例会一起切换）。专用重档位或无 Docker 环境请按 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 独立配置。
 
 ## CLI
 
-`python -I client.pyz` 与已安装的 `proofmesh-client` 共用四条命令。
+`python -I client.pyz` 与已安装的 `proofmesh-client` 共用四条子命令：
 
 ```sh
+python -I client.pyz --version
 python -I client.pyz login --url "$PROOFMESH_URL" --role prover --token-out "$HOME/.config/proofmesh/token"
 python -I client.pyz doctor --url "$PROOFMESH_URL" --token-file "$HOME/.config/proofmesh/token"
 python -I client.pyz api /api/tasks --url "$PROOFMESH_URL" --token-file "$HOME/.config/proofmesh/token"
@@ -73,9 +104,21 @@ python -I client.pyz api /api/v4/projects --url "$PROOFMESH_URL" --token-file "$
 python -I client.pyz mcp --url "$PROOFMESH_URL/mcp" --token-file "$HOME/.config/proofmesh/token" --max-minutes 60 --auto-release
 ```
 
-`api` 默认 GET，提供 `--data JSON` 时 POST。MCP 也可使用独立的 `proofmesh-mcp-stdio`。通过
-`--token-file`、`--token-env` 或默认环境变量 PROOFMESH_TOKEN 提供凭据。
-`--max-calls` 和 `--max-minutes` 限制本地参与预算，允许已验证的提交和必要交接。`--auto-release`
-退出时尝试保存并释放持有的租约，待确认的提交除外。
+- `login`：通过 `--role prover|planner|draft_verifier` 执行单/多角色登录，或通过 `--install ...` 执行完整安装流程（不支持 `--role trusted_verifier` 或已退役的 `--direct`）。
+- `doctor`：未传 `--url` 时仅检查 Python 3.11+；传入 `--url` 时执行 DNS 与代理/直连双路诊断，并校验 `/api/health`、`/api/runtime`（验证节点凭据还会校验 `/v1/draft/enroll` 的隔离与 L1 就绪状态）。
+- `api`：默认 `GET`，传入 `--data JSON` 时 `POST`；路径须以单个 `/` 开头。
+- `mcp`：也可直接运行 `proofmesh-mcp-stdio`。`--url` 接受站点根地址或完整 `/mcp` 路径；通过 `--token-file`、`--token-env`（默认 `PROOFMESH_TOKEN`）或 `--token` 提供凭据；`--proxy` 或 `PROOFMESH_PROXY` 控制代理；`--max-calls` / `--max-minutes`（或 `PROOFMESH_MAX_CALLS` / `PROOFMESH_MAX_MINUTES`）限制本地预算并放行已验证提交与必要交接；`--auto-release`（或 `PROOFMESH_AUTO_RELEASE=1`）在退出时尝试保存并释放持有的节点租约（待确认提交除外）。
 
-升级、旧版迁移与回滚见[兼容说明](docs/COMPATIBILITY.md)。研究项目（含 `#725`）接入与 429/gzip 说明见[研究项目指引](docs/RESEARCH_PROJECTS.md)。构建和测试见[贡献指南](CONTRIBUTING.md)。
+## 连接失败排查
+
+- **`429 compression required`**：等待不会改变压缩协商能力。2.14.0 等旧客户端请先升级到 4.x；4.x 客户端已自动发送 `Accept-Encoding: gzip` 并解压，仍报错请检查中间代理是否剥离了该请求头。普通查询限流才会遵循 `Retry-After`；详细退避规则与只读重试白名单见[研究项目指引](docs/RESEARCH_PROJECTS.md#3-gzip-压缩与-http-429-行为)。
+- **`401` 未授权**：可能表示凭据未送达、已撤销或对应旧版已移除授权。请核对站点 URL、凭据文件路径或环境变量名，使用 `doctor --url "$PROOFMESH_URL" --token-file ...` 检查，必要时重跑安装器并加 `--reauthorize`（或 `-Reauthorize`）。能正常连接的成员无需统一重装。
+- **结构化错误与代理诊断**：集成方应按 `data.error` 识别 `compression_required`、`unauthorized`、`forbidden`、`not_found`、`rate_limited`、`server_error`；网络或代理异常时运行 `doctor --url "$PROOFMESH_URL"` 定位，或加 `--proxy direct` 绕过失效代理。
+- **旧版迁移与 Host 侧排查**：2.x / 3.0 升级、回滚与卸载见[兼容、迁移与回滚说明](docs/COMPATIBILITY.md)；Host 侧 v4 凭据迁移与网关排查见 [ProofMesh 成员接入与 v4 升级](https://github.com/ProofMesh-org/ProofMesh/blob/dev/docs/MEMBER_ONBOARDING.md)。
+
+## 文档导航
+
+- 兼容性矩阵、2.x / 3.0 迁移、DEV 渠道、升级回滚与卸载：[兼容、迁移与回滚说明](docs/COMPATIBILITY.md)
+- 研究项目（含 `#725`）接入、预算与 gzip / 429 规则：[研究项目指引](docs/RESEARCH_PROJECTS.md)
+- 本地构建、测试与 CI 验证：[贡献指南](CONTRIBUTING.md)
+- 契约夹具与清单说明：[契约夹具说明](contract/README.md)
