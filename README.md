@@ -79,10 +79,10 @@ $installer = [scriptblock]::Create((irm https://raw.githubusercontent.com/ProofM
 
 ## 独立验证节点
 
-在已启用独立验证服务（`/v1/draft/enroll`）的 HTTPS 站点，启动 Docker（含 Compose v2 ≥ 2.17），运行一键安装命令选择 `4`（或传入 `verifier`，也可同时选择其他角色）。安装器复用或申请 `draft_verifier` 令牌，拉取预编译 Lean + Mathlib 镜像（首次约数 GB），等待容器健康检查与 `/v1/draft/enroll` 就绪确认。
+在已启用独立验证服务（`/v1/enroll`，兼容回退 `/v1/draft/enroll`）的 HTTPS 站点，启动 Docker（含 Compose v2 ≥ 2.17），运行一键安装命令选择 `4`（或传入 `verifier`，也可同时选择其他角色）。安装器复用或申请 `draft_verifier` 令牌，拉取预编译 Lean + Mathlib 镜像（首次约数 GB），等待容器健康检查与 `/v1/enroll`（或 `/v1/draft/enroll`）就绪确认。
 
 - **固定版本（默认）与可选 Watchtower 自动升级**：
-  - 默认部署 `compose.yml` 锁定的镜像版本（当前为 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.4.0`），后续通过重跑安装脚本手动升级。
+  - 默认部署 `compose.yml` 锁定的镜像版本（当前为 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.5.0`），后续通过重跑安装脚本手动升级。
   - 在正式渠道交互终端安装时会询问是否启用自动升级（默认否），也可用 `--auto-upgrade` / `--no-auto-upgrade`（PowerShell 为 `-AutoUpgrade` / `-NoAutoUpgrade`）显式开关。启用后镜像切换为浮动标签 `participant-v3`，并额外启动仅作用于当前 Compose 项目的 Watchtower 容器（挂载 `/var/run/docker.sock`，具备等同宿主机 root 级别的 Docker 管理权限，每小时轮询一次并等待最长 780 秒排空）。DEV 渠道禁用 `--auto-upgrade`。
 - **凭据传递与事务回滚**：
   - 安装器在 `draft_verifier.token` 同目录生成 `participant.yml`、`participant.override.yml`、可选 `participant.auto-upgrade.yml` 与不含密钥的 `participant.json` 元数据。
@@ -105,7 +105,7 @@ python -I client.pyz mcp --url "$PROOFMESH_URL/mcp" --token-file "$HOME/.config/
 ```
 
 - `login`：通过 `--role prover|planner|draft_verifier` 执行单/多角色登录，或通过 `--install ...` 执行完整安装流程（不支持 `--role trusted_verifier` 或已退役的 `--direct`）。
-- `doctor`：未传 `--url` 时仅检查 Python 3.11+；传入 `--url` 时执行 DNS 与代理/直连双路诊断，并校验 `/api/health`、`/api/runtime`（验证节点凭据还会校验 `/v1/draft/enroll` 的隔离与 L1 就绪状态）。
+- `doctor`：未传 `--url` 时仅检查 Python 3.11+；传入 `--url` 时执行 DNS 与代理/直连双路诊断，并校验 `/api/health`、`/api/runtime`（验证节点凭据还会校验 `/v1/enroll` / `/v1/draft/enroll` 的隔离与 L1 就绪状态）。
 - `api`：默认 `GET`，传入 `--data JSON` 时 `POST`；路径须以单个 `/` 开头。
 - `mcp`：也可直接运行 `proofmesh-mcp-stdio`。`--url` 接受站点根地址或完整 `/mcp` 路径；通过 `--token-file`、`--token-env`（默认 `PROOFMESH_TOKEN`）或 `--token` 提供凭据；`--proxy` 或 `PROOFMESH_PROXY` 控制代理；`--max-calls` / `--max-minutes`（或 `PROOFMESH_MAX_CALLS` / `PROOFMESH_MAX_MINUTES`）限制本地预算并放行已验证提交与必要交接；`--auto-release`（或 `PROOFMESH_AUTO_RELEASE=1`）在退出时尝试保存并释放持有的节点租约（待确认提交除外）。
 

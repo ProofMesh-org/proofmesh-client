@@ -10,7 +10,14 @@ from urllib.error import HTTPError
 import pytest
 
 from proofmesh_client import stdio
-from proofmesh_client.stdio import LeaseTracker, claim_window, mcp_url, read_token_file
+from proofmesh_client.stdio import (
+    BUDGETED_TOOLS,
+    POLL_TOOLS,
+    LeaseTracker,
+    claim_window,
+    mcp_url,
+    read_token_file,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -46,8 +53,32 @@ def test_mcp_url_accepts_root_or_full_endpoint():
     assert mcp_url("https://team.example") == "https://team.example/mcp"
     assert mcp_url("https://team.example/") == "https://team.example/mcp"
     assert mcp_url("https://team.example/mcp") == "https://team.example/mcp"
-    with pytest.raises(ValueError):
-        mcp_url("file:///tmp/host")
+    assert mcp_url("https://team.example/mcp/") == "https://team.example/mcp"
+    assert mcp_url("http://localhost:8788") == "http://localhost:8788/mcp"
+    assert mcp_url("http://localhost:8788/mcp") == "http://localhost:8788/mcp"
+    assert mcp_url("http://127.0.0.1:8788") == "http://127.0.0.1:8788/mcp"
+    assert mcp_url("http://127.0.0.1:8788/mcp") == "http://127.0.0.1:8788/mcp"
+    assert mcp_url("http://[::1]:8788") == "http://[::1]:8788/mcp"
+    assert mcp_url("http://[::1]:8788/mcp") == "http://[::1]:8788/mcp"
+    for bad in (
+        "file:///tmp/host",
+        "http://team.example",
+        "http://team.example/mcp",
+        "http://172.17.0.1:8788/mcp",
+        "http://10.0.0.1:8788",
+        "http://localhost.evil.example/mcp",
+        "https://user:pass@team.example/mcp",
+        "https://user@team.example/mcp",
+        "https://team.example/mcp?a=1",
+        "https://team.example/mcp?",
+        "https://team.example/mcp#frag",
+        "https://team.example\\mcp",
+        "https://team.example/mcp\n",
+        "https://team.example/api",
+        "https://team.example//mcp",
+    ):
+        with pytest.raises(ValueError):
+            mcp_url(bad)
 
 
 def test_token_file_rejects_group_readable_permissions(tmp_path):
@@ -85,6 +116,11 @@ def test_proxy_maps_maintenance_and_upgrade(fake_host):
             host.mode = "upgrade"
             reply = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "initialize"})
             assert reply["error"]["code"] == -32011
+            assert "Host upgrade in progress" in reply["error"]["message"]
+            assert "deprecated" in reply["error"]["message"].lower()
+            assert "-32012" in reply["error"]["message"]
+            assert reply["error"]["data"]["deprecated"] is True
+            assert reply["error"]["data"]["replacement_code"] == -32012
             assert reply["error"]["data"]["retry_after_seconds"] == 3
         finally:
             proc.stdin.close()
@@ -227,28 +263,210 @@ def test_refused_calls_refund_budget_and_tools_change_notifies(fake_host):
             proc.wait(timeout=10)
 
 
-def test_budget_allows_final_exploration_handoff_with_attribution(fake_host):
+def test_retired_exploration_and_toolkit_tools_removed():
+    retired = {
+        "list_exploration", "search_toolkit_catalog", "search_success_cases",
+        "check_route_barriers", "read_exploration_context",
+        "claim_exploration", "claim_next_exploration", "renew_exploration",
+        "delegate_exploration", "check_exploration", "submit_exploration_candidate",
+        "guide_exploration_node", "apply_exploration_candidate",
+        "review_exploration_candidate", "resolve_exploration",
+        "publish_exploration",
+    }
+    assert not (retired & set(POLL_TOOLS))
+    assert not (retired & set(BUDGETED_TOOLS))
+
+
+def test_submit_refinement_and_skeleton_commit_decomposition_and_auto_release(fake_host):
+    tracker = LeaseTracker()
+    claim_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
+        {"node_id": "n1", "lease_epoch": 5, "dispatched": True})}]}}
+    tracker.observe("claim_node", {"agent_id": "a1"}, claim_reply)
+
+    # Direct McpDecompositionOutcome::Rejected keeps parent lease intact and tracks no child.
+    rejected_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
+        {"ok": False, "error": "rejected"})}]}}
+    tracker.observe("decompose_node", {"mode": "refinement", "agent_id": "a1", "node_id": "n1", "lease_epoch": 5}, rejected_reply)
+    assert tracker.claims == {("a1", "n1"): {"node_id": "n1", "lease_epoch": 5, "agent_id": "a1"}}
+
+    # Direct sync CommitDecompositionOutcome (real wire shape: status="DECOMPOSED", NO "ok" key).
+    decomposed_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
+        {"node_id": "n1", "status": "DECOMPOSED", "kept_claim": {"node_id": "n1_c1", "lease_epoch": 6}})}]}}
+    tracker.observe("decompose_node", {"mode": "refinement", "agent_id": "a1", "node_id": "n1", "lease_epoch": 5}, decomposed_reply)
+    assert ("a1", "n1") not in tracker.claims
+    assert tracker.claims[("a1", "n1_c1")] == {"node_id": "n1_c1", "lease_epoch": 6, "agent_id": "a1"}
+
+    # End-to-end proxy: sync submit_refinement with kept_claim causes --auto-release to release n1_c1.
+    fake_host.tool_results["decompose_node"] = {
+        "node_id": "n1", "status": "DECOMPOSED", "kept_claim": {"node_id": "n1_c1", "lease_epoch": 6}
+    }
     with fake_host as host:
-        proc = _proxy(host.origin, "--max-calls", "0")
+        proc = _proxy(host.origin, "--auto-release")
         try:
-            blocked = _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                   "params": {"name": "claim_exploration", "arguments": {"work_id": 7, "agent_id": "a1"}}})
-            assert blocked["error"]["code"] == -32010
-            assert "handoff" in blocked["error"]["message"]
-
-            obs = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                               "params": {"name": "publish_exploration", "arguments": {
-                                   "work_id": 7, "agent_id": "a1", "epoch": 1, "category": "observation", "content": "hi"}}})
-            assert obs["error"]["code"] == -32010
-
-            handoff = _call(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                                   "params": {"name": "publish_exploration", "arguments": {
-                                       "work_id": 7, "agent_id": "a1", "epoch": 1, "category": "handoff",
-                                       "content": "summary", "tokens_used": 120, "model_id": "m-a", "harness": "cli"}}})
-            assert "result" in handoff
+            _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}})
+            _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                         "params": {"name": "decompose_node", "arguments": {
+                             "mode": "refinement", "agent_id": "a1", "node_id": "n1", "lease_epoch": 3}}})
         finally:
             proc.stdin.close()
-            proc.wait(timeout=10)
+            assert proc.wait(timeout=10) == 0
+        releases = [m["params"]["arguments"] for m in host.mcp_calls
+                    if (m.get("params") or {}).get("name") == "save_checkpoint"]
+        assert len(releases) == 1
+        assert releases[0]["node_id"] == "n1_c1"
+        assert releases[0]["lease_epoch"] == 6
+        assert releases[0]["release"] is True
+
+
+def test_async_decomposition_and_870_receipt_settlement(fake_host):
+    def ok_json(payload):
+        return {"result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}
+
+    tracker = LeaseTracker()
+    tracker.observe("claim_node", {"agent_id": "a1"}, ok_json({"node_id": "n1", "lease_epoch": 5, "dispatched": True}))
+
+    # Pending submit_refinement captures server-generated submission_id for #870 lookup.
+    tracker.observe(
+        "decompose_node",
+        {"mode": "refinement", "agent_id": "a1", "node_id": "n1", "lease_epoch": 5},
+        ok_json({"pending": True, "job_id": "job-ref-1", "submission_id": "srv-sub-1"}),
+    )
+    assert "job-ref-1" in tracker.pending
+    assert tracker.pending["job-ref-1"][1]["submission_id"] == "srv-sub-1"
+
+    # not_found / queued / running MUST NOT evict self.pending.
+    for st in ("not_found", "queued", "running"):
+        tracker.observe("get_verification_job", {"job_id": "job-ref-1"}, ok_json({"status": st, "pending": False}))
+        assert "job-ref-1" in tracker.pending
+
+    # #870 receipt-only get_verification_job (job_id=None, looked up via submission_id tuple).
+    tracker.observe(
+        "get_verification_job",
+        {"operation": "submit_refinement", "node_id": "n1", "lease_epoch": 5, "submission_id": "srv-sub-1"},
+        ok_json({
+            "status": "succeeded",
+            "pending": False,
+            "job_id": None,
+            "result": {"node_id": "n1", "status": "DECOMPOSED", "kept_claim": {"node_id": "n1_c1", "lease_epoch": 6}},
+        }),
+    )
+    assert not tracker.pending
+    assert ("a1", "n1") not in tracker.claims
+    assert tracker.claims[("a1", "n1_c1")]["lease_epoch"] == 6
+
+    # Job-settled get_verification_job with nested result.decomposition.kept_claim.
+    tracker.observe(
+        "decompose_node",
+        {"mode": "skeleton", "agent_id": "a1", "node_id": "n1_c1", "lease_epoch": 6},
+        ok_json({"pending": True, "job_id": "job-skel-2"}),
+    )
+    tracker.observe(
+        "get_verification_job",
+        {"job_id": "job-skel-2"},
+        ok_json({
+            "pending": False,
+            "result": {"ok": True, "decomposition": {"kept_claim": {"node_id": "n1_c2", "lease_epoch": 7}}},
+        }),
+    )
+    assert not tracker.pending
+    assert ("a1", "n1_c1") not in tracker.claims
+    assert tracker.claims[("a1", "n1_c2")]["lease_epoch"] == 7
+
+    # #870 receipt-only submit_proof settles cleanly and records exact retry receipt.
+    submit_args = {
+        "agent_id": "a1", "node_id": "n1_c2", "lease_epoch": 7,
+        "submission_id": "sub-proof-1", "proof_body": "by trivial",
+    }
+    tracker.observe("submit_proof", submit_args, ok_json({"pending": True, "job_id": "job-proof-3"}))
+    tracker.observe(
+        "get_verification_job",
+        {"operation": "submit_proof", "node_id": "n1_c2", "lease_epoch": 7, "submission_id": "sub-proof-1"},
+        ok_json({"status": "succeeded", "pending": False, "job_id": None, "result": {"node_id": "n1_c2", "status": "VERIFIED"}}),
+    )
+    assert not tracker.pending
+    assert not tracker.claims
+    assert tracker.allow_submit(submit_args)
+
+    # Proxy must NOT auto-release a pending submit_refinement or submit_skeleton job on exit.
+    fake_host.tool_results["decompose_node"] = {"pending": True, "job_id": "job-async-decomp"}
+    with fake_host as host:
+        proc = _proxy(host.origin, "--auto-release")
+        try:
+            _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}})
+            _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                         "params": {"name": "decompose_node", "arguments": {
+                             "mode": "refinement", "agent_id": "a1", "node_id": "n1", "lease_epoch": 3}}})
+        finally:
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
+        assert not any((m.get("params") or {}).get("name") == "save_checkpoint" for m in host.mcp_calls)
+
+
+def test_v4_planner_budget_and_blocked_calls_do_not_inflate_count(fake_host):
+    with fake_host as host:
+        proc = _proxy(host.origin, "--max-calls", "1")
+
+        def call(name, arguments):
+            return _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                "params": {"name": name, "arguments": arguments}})
+
+        try:
+            assert "result" in call("claim_node", {"agent_id": "a1"})
+            for tool_name, arguments in (
+                ("update_node", {"action": "guidance", "node_id": "n1"}),
+                ("update_node", {"action": "routing", "node_id": "n1"}),
+                ("update_node", {"action": "dispatch", "node_id": "n1"}),
+                ("update_node", {"action": "force_release", "node_id": "n1"}),
+                ("manage_task", {"action": "update_policy", "task_id": "t1"}),
+                ("replan_node", {"action": "propose", "node_id": "n1"}),
+            ):
+                blocked = call(tool_name, arguments)
+                assert blocked["error"]["code"] == -32010
+                assert "calls 1/1" in blocked["error"]["message"]
+            # Handoff/shutdown tools remain allowed when capped.
+            assert "result" in call("task_notes", {"action": "post", "task_id": "t1", "content": "handoff"})
+            assert "result" in call("notices", {"action": "ack", "notice_id": 1})
+        finally:
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
+
+
+def test_verify_draft_not_configured_unblocks_final_submit():
+    tracker = LeaseTracker()
+    claim_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
+        {"node_id": "n1", "lease_epoch": 5, "dispatched": True})}]}}
+    tracker.observe("claim_node", {"agent_id": "a1"}, claim_reply)
+    submit = {"agent_id": "a1", "node_id": "n1", "lease_epoch": 5,
+              "submission_id": "sub-1", "proof_body": "by decide", "mode": "final"}
+    assert not tracker.allow_submit(submit)
+    not_configured = {"result": {"isError": True, "content": [
+        {"type": "text", "text": "external verifier is not configured for verify_draft"}]}}
+    tracker.observe("submit_proof", {"mode": "draft", "agent_id": "a1", "node_id": "n1", "proof_body": "by decide"}, not_configured)
+    assert tracker.draft_retired is True
+    assert tracker.allow_submit(submit)
+
+
+def test_tools_hash_watch_notifies_on_change_and_skips_on_tools_list(fake_host):
+    with fake_host as host:
+        proc = _proxy(host.origin)
+        try:
+            _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            # Changing hash during tools/list must NOT emit a redundant list_changed notification.
+            host.tools_hash = "hash-2"
+            reply = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            assert "result" in reply
+            # Changing hash during tools/call MUST emit notifications/tools/list_changed.
+            host.tools_hash = "hash-3"
+            reply = _call(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                 "params": {"name": "list_work", "arguments": {"view": "tasks"}}})
+            assert "result" in reply
+            note = json.loads(proc.stdout.readline())
+            assert note == {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+        finally:
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
 
 
 def test_v4_orthogonal_tools_budget_and_lease_tracking(fake_host):
