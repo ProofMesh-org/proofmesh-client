@@ -153,6 +153,7 @@ def install_verifier(
     auto = resolve_auto_upgrade_mode(
         auto_upgrade,
         existing_auto=(not dev and snaps[auto_file] is not None),
+        existing_configured=(not dev and (snaps[meta_file] is not None or snaps[auto_file] is not None)),
         is_dev=dev,
         is_tty=sys.stdin.isatty(),
         notice_fn=lambda msg: print(msg, flush=True),

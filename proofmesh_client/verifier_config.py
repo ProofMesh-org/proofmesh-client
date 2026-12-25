@@ -19,9 +19,9 @@ WATCHTOWER_IMAGE = (
     "@sha256:d73802645e00afd97d38318b2405879a1f6b44824f415bc72ffa03c06c8b1d05"
 )
 AUTO_NOTICE = (
-    "开启自动升级将额外启动受限的 Watchtower 容器并挂载 /var/run/docker.sock"
+    "默认开启自动升级：将额外启动受限的 Watchtower 容器并挂载 /var/run/docker.sock"
     "（具备等同宿主机 root 级别的 Docker 容器管理权限）；"
-    "仅按每小时轮询更新当前 Verifier 容器。默认采用固定版本手动升级。"
+    "仅按每小时轮询更新当前 Verifier 容器。如需固定版本手动升级，请传入 --no-auto-upgrade。"
 )
 DEV_AUTO_ERR = "DEV 测试版仅支持固定镜像，不支持启用自动升级"
 WATCHTOWER_ENABLE_LABEL = "com.centurylinklabs.watchtower.enable"
@@ -68,6 +68,7 @@ def resolve_auto_upgrade_mode(
     existing_auto,
     is_dev,
     is_tty,
+    existing_configured=False,
     prompt_fn=input,
     notice_fn=None,
 ):
@@ -83,16 +84,14 @@ def resolve_auto_upgrade_mode(
         else:
             if notice_fn:
                 notice_fn(AUTO_NOTICE)
-            prompt = "是否启用自动升级？[y/N] "
+            prompt = "是否启用自动升级（推荐，跟踪 participant-v3）？[Y/n]: "
         try:
             answer = prompt_fn(prompt).strip().lower()
         except EOFError:
             answer = ""
-        if existing_auto:
-            return answer not in ("n", "no")
-        return answer in ("y", "yes")
+        return answer not in ("n", "no")
     if requested is None:
-        auto = False if is_dev else bool(existing_auto)
+        auto = False if is_dev else (bool(existing_auto) if existing_configured else True)
     else:
         auto = bool(requested)
     if auto and notice_fn:
