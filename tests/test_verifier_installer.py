@@ -104,9 +104,13 @@ def _assert_no_next_files(home):
 
 
 def test_render_base_compose_drops_legacy_keys_and_preserves_drain():
+    assert "PM_VERIFY_WORKER_ID: ${PM_VERIFY_WORKER_ID:-}" in vi.COMPOSE
     rendered = vi.render_base_compose(vi.COMPOSE)
     assert "stop_grace_period: 780s" in rendered
+    assert "read_only: true" in rendered
+    assert "tmpfs: [/tmp:mode=1777]" in rendered
     assert "PM_VERIFY_DRAIN_TIMEOUT_SECS:-750" in rendered
+    assert "PM_VERIFY_WORKSPACE_LOCK: ${PM_VERIFY_WORKSPACE_LOCK:-/tmp/proofmesh-workspace.lock}" in rendered
     for dropped in ("PM_VERIFY_URL:", "PM_VERIFY_WORKER_TOKEN:", "PM_VERIFY_WORKER_ID:"):
         assert dropped not in rendered
 

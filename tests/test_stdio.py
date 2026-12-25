@@ -42,8 +42,32 @@ def test_mcp_url_accepts_root_or_full_endpoint():
     assert mcp_url("https://team.example") == "https://team.example/mcp"
     assert mcp_url("https://team.example/") == "https://team.example/mcp"
     assert mcp_url("https://team.example/mcp") == "https://team.example/mcp"
-    with pytest.raises(ValueError):
-        mcp_url("file:///tmp/host")
+    assert mcp_url("https://team.example/mcp/") == "https://team.example/mcp"
+    assert mcp_url("http://localhost:8788") == "http://localhost:8788/mcp"
+    assert mcp_url("http://localhost:8788/mcp") == "http://localhost:8788/mcp"
+    assert mcp_url("http://127.0.0.1:8788") == "http://127.0.0.1:8788/mcp"
+    assert mcp_url("http://127.0.0.1:8788/mcp") == "http://127.0.0.1:8788/mcp"
+    assert mcp_url("http://[::1]:8788") == "http://[::1]:8788/mcp"
+    assert mcp_url("http://[::1]:8788/mcp") == "http://[::1]:8788/mcp"
+    for bad in (
+        "file:///tmp/host",
+        "http://team.example",
+        "http://team.example/mcp",
+        "http://172.17.0.1:8788/mcp",
+        "http://10.0.0.1:8788",
+        "http://localhost.evil.example/mcp",
+        "https://user:pass@team.example/mcp",
+        "https://user@team.example/mcp",
+        "https://team.example/mcp?a=1",
+        "https://team.example/mcp?",
+        "https://team.example/mcp#frag",
+        "https://team.example\\mcp",
+        "https://team.example/mcp\n",
+        "https://team.example/api",
+        "https://team.example//mcp",
+    ):
+        with pytest.raises(ValueError):
+            mcp_url(bad)
 
 
 def test_token_file_rejects_group_readable_permissions(tmp_path):

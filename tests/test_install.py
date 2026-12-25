@@ -210,7 +210,7 @@ def verifier_install(home, monkeypatch):
 
     def install(ready_after=0):
         def enroll(url, route, bearer, data):
-            assert route == "/v1/draft/enroll" and bearer == token
+            assert route == "/v1/enroll" and bearer == token
             started = "up" in events
             ready = started and elapsed >= ready_after
             events.append("ready" if ready else "pending" if started else "register")
@@ -268,6 +268,7 @@ def test_verifier_compose_defaults_and_secret_mount(verifier_install, home):
     base_yml = (home / "participant.yml").read_text()
     assert "PM_VERIFY_LEAN_MEMORY_MB:-8192" in base_yml and "stop_grace_period: 780s" in base_yml
     assert "PM_VERIFY_DRAIN_TIMEOUT_SECS:-750" in base_yml
+    assert "read_only: true" in base_yml and "PM_VERIFY_WORKSPACE_LOCK:-/tmp/proofmesh-workspace.lock" in base_yml
     assert all(k not in base_yml for k in ("PM_VERIFY_URL:", "PM_VERIFY_WORKER_TOKEN:", "PM_VERIFY_WORKER_ID:"))
     assert "participant-v3.4.0" in base_yml and not (home / "participant.auto-upgrade.yml").exists()
     overlay = json.loads((home / "participant.override.yml").read_text())
@@ -565,11 +566,22 @@ def test_preflight_verifier_checks_env_and_endpoint(monkeypatch, capsys):
         return subprocess.CompletedProcess(argv, 0, "v2.24.5\n" if "compose" in argv else "", "")
     monkeypatch.setattr(subprocess, "run", run_ok)
     def http_err(code):
-        def _req(*a, **kw):
-            raise HTTPError("https://example.org/v1/draft/enroll", code, "err", {}, io.BytesIO(b"{}"))
+        def _req(url, route, *a, **kw):
+            raise HTTPError(url + route, code, "err", {}, io.BytesIO(b"{}"))
         return _req
     monkeypatch.setattr(device_login, "request", http_err(405))
     with pytest.raises(ValueError, match="HTTP 405"):
+        device_login.preflight_verifier("https://example.org")
+    def fallback_404(url, route, *a, **kw):
+        if route == "/v1/enroll":
+            raise HTTPError(url + route, 404, "not found", {}, io.BytesIO(b"{}"))
+        raise HTTPError(url + route, 401, "unauthorized", {}, io.BytesIO(b"{}"))
+    monkeypatch.setattr(device_login, "request", fallback_404)
+    device_login.preflight_verifier("https://example.org")
+    def html_reply(url, route, *a, **kw):
+        raise json.JSONDecodeError("Expecting value", "<!doctype html>", 0)
+    monkeypatch.setattr(device_login, "request", html_reply)
+    with pytest.raises(ValueError, match="非 JSON"):
         device_login.preflight_verifier("https://example.org")
     monkeypatch.setattr(device_login, "request", http_err(401))
     device_login.preflight_verifier("https://example.org")
@@ -817,7 +829,7 @@ def test_revoked_verifier_pat_rotates_resyncs_volume_and_verifies_new_token(home
     orig_install = device_login.install_verifier
     monkeypatch.setattr(device_login, "install_verifier", lambda _url, path, **kw: orig_install("https://example.org", path, **kw))
     def fake_req(url, route, token=None, data=None):
-        if route == "/v1/draft/enroll":
+        if route in ("/v1/enroll", "/v1/draft/enroll"):
             verified.append(token)
             return {"worker_id": "a" * 64, "worker_alias": "draft-rot1", "ready": True}
         return orig_req(url, route, token, data)

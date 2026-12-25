@@ -104,12 +104,35 @@ def request(url, path, token=None, data=None):
         return json.load(reply)
 
 
+def _error_detail(exc):
+    body = stdio.error_json(exc)
+    detail = body.get("message") or body.get("error") or ""
+    if not isinstance(detail, str):
+        return ""
+    detail = re.sub(r"\bpm(?:t|_(?:device|setup))_[A-Za-z0-9_-]+", "[REDACTED]", detail)
+    return " ".join(detail.split())[:200]
+
+
 def authorize(url, roles):
-    flow = request(
-        url,
-        "/auth/github/device/start",
-        data=json.dumps({"roles": sorted(roles)}).encode(),
-    )
+    try:
+        flow = request(
+            url,
+            "/auth/github/device/start",
+            data=json.dumps({"roles": sorted(roles)}).encode(),
+        )
+    except HTTPError as exc:
+        if exc.code in (400, 403):
+            detail = _error_detail(exc)
+            exc.close()
+            if exc.code == 400:
+                suffix = f"（{detail}）" if detail else ""
+                raise ValueError(
+                    f"无法发起设备授权{suffix}，请检查站点配置或升级客户端"
+                ) from None
+            raise ValueError(
+                f"无法发起设备授权：{detail or '当前站点未开放授权或权限不足'}"
+            ) from None
+        raise
     uri = flow.get("verification_uri") or "https://github.com/login/device"
     minutes = max(1, int(flow["expires_in"]) // 60)
     print(
@@ -125,11 +148,23 @@ def authorize(url, roles):
         try:
             result = request(url, "/auth/github/device/poll", data=data)
         except HTTPError as exc:
-            if exc.code != 429:
-                raise
-            exc.close()
-            interval += 5
-            continue
+            if exc.code == 429:
+                exc.close()
+                interval += 5
+                continue
+            if exc.code in (400, 403):
+                body = stdio.error_json(exc)
+                if exc.code == 403 and body.get("error") == "no requested role granted":
+                    raise
+                detail = _error_detail(exc)
+                exc.close()
+                if exc.code == 400:
+                    suffix = f"（{detail}）" if detail else ""
+                    raise ValueError(
+                        f"设备授权码已失效或服务端已重启{suffix}，请重新运行登录命令"
+                    ) from None
+                raise ValueError(f"授权失败：{detail or '授权被拒绝或权限不足'}") from None
+            raise
         if result["status"] == "approved":
             return result
         if result["status"] == "slow_down":
@@ -414,18 +449,32 @@ def finish_install(url, paths, modes, proxy=None, auto_upgrade=None):
     return int(failed)
 
 
-def _draft_enroll(url, token=None):
-    try:
-        return request(url, "/v1/draft/enroll", token, b"{}")
-    except HTTPError as exc:
-        exc.close()
-        if token is None and exc.code == 401:
-            return None
-        if exc.code in (404, 405, 502, 503):
+def _worker_enroll(url, token=None):
+    last_code = None
+    for ep in ("/v1/enroll", "/v1/draft/enroll"):
+        try:
+            return request(url, ep, token, b"{}")
+        except HTTPError as exc:
+            code = exc.code
+            if token is None and code == 401:
+                exc.close()
+                return None
+            if code in (404, 405):
+                exc.close()
+                last_code = code
+                continue
+            if code in (502, 503):
+                exc.close()
+                raise ValueError(f"当前站点尚未启用独立验证服务（HTTP {code}）") from None
+            raise
+        except json.JSONDecodeError:
             raise ValueError(
-                f"当前站点尚未启用独立草稿验证服务（HTTP {exc.code}）"
+                "当前站点尚未启用独立验证服务（返回非 JSON 响应，请检查反向代理 /v1/* 配置）"
             ) from None
-        raise
+    raise ValueError(f"当前站点尚未启用独立草稿验证服务（HTTP {last_code}）")
+
+
+_draft_enroll = _worker_enroll
 
 
 def preflight_verifier(url):
@@ -450,7 +499,7 @@ def preflight_verifier(url):
         if "permission denied" in (info.stderr + info.stdout).lower():
             raise ValueError("当前用户无权访问 Docker，请执行 sudo usermod -aG docker $USER 后重新登录")
         raise ValueError("Docker 守护进程未启动，请先启动 Docker Desktop 或 dockerd")
-    _draft_enroll(url)
+    _worker_enroll(url)
     print(f"  Docker Compose v{m.group(0)} 可用")
 
 
@@ -463,7 +512,7 @@ def install_verifier(url, path, *, auto_upgrade=None):
         url,
         path,
         auto_upgrade=auto_upgrade,
-        enroll_fn=_draft_enroll,
+        enroll_fn=_worker_enroll,
         compose_text=COMPOSE,
         version=__version__,
         sleep_fn=time.sleep,

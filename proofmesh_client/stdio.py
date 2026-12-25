@@ -332,15 +332,25 @@ def read_token_file(path):
 
 
 def mcp_url(value):
-    """Accept a Host root or a full /mcp URL; always return the MCP endpoint."""
+    """Accept an HTTPS Host root/MCP URL (or loopback HTTP for local testing); always return /mcp."""
     parts = urlsplit(value)
-    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None:
-        raise ValueError("expected an HTTP(S) Host URL")
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+    ):
+        raise ValueError("expected an HTTP(S) Host URL without credentials")
+    _ = parts.port
+    if parts.scheme == "http" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError("mcp requires an HTTPS Host or local loopback")
+    if any(c in value for c in "?#\\") or any(c.isspace() for c in value) or not value.isprintable():
+        raise ValueError("expected a clean Host root or /mcp URL")
     if parts.path in ("", "/"):
         return value.rstrip("/") + "/mcp"
     if parts.path.rstrip("/") == "/mcp":
         return value.rstrip("/")
-    return value
+    raise ValueError("expected the Host root URL or /mcp endpoint")
 
 
 def add_credentials(parser):
