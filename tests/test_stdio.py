@@ -2,9 +2,11 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 from urllib.error import HTTPError
 
 import pytest
@@ -37,6 +39,21 @@ def _call(proc, message):
     line = proc.stdout.readline()
     assert line, proc.stderr.read()
     return json.loads(line)
+
+
+@contextmanager
+def _tool_proxy(origin, *extra):
+    proc = _proxy(origin, *extra)
+
+    def call(name, arguments, request_id=1):
+        return _call(proc, {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                            "params": {"name": name, "arguments": arguments}})
+
+    try:
+        yield call
+    finally:
+        proc.stdin.close()
+        assert proc.wait(timeout=10) == 0
 
 
 def ok_json(payload):
@@ -131,18 +148,9 @@ def test_proxy_maps_maintenance_and_upgrade(fake_host):
 
 
 def test_proxy_budget_blocks_only_budgeted_tools(fake_host):
-    with fake_host as host:
-        proc = _proxy(host.origin, "--max-calls", "1")
-        try:
-            reply = _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                 "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}})
-            assert reply["result"]
-            reply = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                                 "params": {"name": "verify_draft", "arguments": {}}})
-            assert reply["error"]["code"] == -32010
-        finally:
-            proc.stdin.close()
-            proc.wait(timeout=10)
+    with fake_host as host, _tool_proxy(host.origin, "--max-calls", "1") as call:
+        assert call("claim_node", {"agent_id": "a1"})["result"]
+        assert call("verify_draft", {}, 2)["error"]["code"] == -32010
 
 
 def test_proxy_auto_releases_a_claim_on_exit(fake_host):
@@ -162,18 +170,10 @@ def test_local_db_mode_is_not_shipped():
 def _submit_and_close(fake_host, name=None, **fields):
     args = {"agent_id": "a1", "node_id": "n1", "lease_epoch": 3, **fields}
     with fake_host as host:
-        proc = _proxy(host.origin, "--auto-release")
-        try:
-            reply = _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                 "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}})
-            assert reply["result"]
+        with _tool_proxy(host.origin, "--auto-release") as call:
+            assert call("claim_node", {"agent_id": "a1"})["result"]
             if name:
-                reply = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                                     "params": {"name": name, "arguments": args}})
-                assert reply["result"]
-        finally:
-            proc.stdin.close()
-            assert proc.wait(timeout=10) == 0
+                assert call(name, args, 2)["result"]
         return [m["params"]["arguments"] for m in host.mcp_calls
                 if m.get("method") == "tools/call" and (m.get("params") or {}).get("name") == "save_checkpoint"]
 
@@ -229,13 +229,7 @@ def test_async_verification_and_exact_submit_retry(fake_host, ok):
                                   submit_proof={"pending": True, "job_id": "submit"})
 
     with fake_host as host:
-        proc = _proxy(host.origin, "--max-calls", "2", "--auto-release")
-
-        def call(name, arguments):
-            return _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                "params": {"name": name, "arguments": arguments}})
-
-        try:
+        with _tool_proxy(host.origin, "--max-calls", "2", "--auto-release") as call:
             call("claim_node", {"agent_id": "a1"})
             call("verify_draft", args)
             assert call("submit_proof", submit)["error"]["code"] == -32010
@@ -248,9 +242,6 @@ def test_async_verification_and_exact_submit_retry(fake_host, ok):
                 assert call("submit_proof", {**submit, "submission_id": "new"})["error"]["code"] == -32010
             else:
                 assert call("submit_proof", submit)["error"]["code"] == -32010
-        finally:
-            proc.stdin.close()
-            assert proc.wait(timeout=10) == 0
         assert any(m["params"]["name"] == "save_checkpoint" for m in host.mcp_calls) == (not ok)
 
 
@@ -389,13 +380,7 @@ def test_async_decomposition_and_870_receipt_settlement(fake_host):
 
 def test_v4_planner_budget_and_blocked_calls_do_not_inflate_count(fake_host):
     with fake_host as host:
-        proc = _proxy(host.origin, "--max-calls", "1")
-
-        def call(name, arguments):
-            return _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                "params": {"name": name, "arguments": arguments}})
-
-        try:
+        with _tool_proxy(host.origin, "--max-calls", "1") as call:
             assert "result" in call("claim_node", {"agent_id": "a1"})
             for tool_name, arguments in (
                 ("update_node", {"action": "guidance", "node_id": "n1"}),
@@ -411,9 +396,6 @@ def test_v4_planner_budget_and_blocked_calls_do_not_inflate_count(fake_host):
             # Handoff/shutdown tools remain allowed when capped.
             assert "result" in call("task_notes", {"action": "post", "task_id": "t1", "content": "handoff"})
             assert "result" in call("notices", {"action": "ack", "notice_id": 1})
-        finally:
-            proc.stdin.close()
-            assert proc.wait(timeout=10) == 0
 
 
 def test_tools_hash_watch_notifies_on_change_and_skips_on_tools_list(fake_host):
@@ -440,13 +422,7 @@ def test_tools_hash_watch_notifies_on_change_and_skips_on_tools_list(fake_host):
 def test_v4_orthogonal_tools_budget_and_lease_tracking(fake_host):
     fake_host.tool_results["decompose_node"] = {"ok": True}
     with fake_host as host:
-        proc = _proxy(host.origin, "--max-calls", "2", "--auto-release")
-
-        def call(name, arguments):
-            return _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                "params": {"name": name, "arguments": arguments}})
-
-        try:
+        with _tool_proxy(host.origin, "--max-calls", "2", "--auto-release") as call:
             assert "result" in call("claim_node", {"agent_id": "a1"})
             assert "result" in call("decompose_node", {"mode": "refinement", "agent_id": "a1", "node_id": "n1", "lease_epoch": 3})
             # Budget is now exhausted (2/2): budgeted v4 orthogonal mutations are blocked, read-only actions pass.
@@ -458,9 +434,6 @@ def test_v4_orthogonal_tools_budget_and_lease_tracking(fake_host):
             assert "result" in call("manage_lease", {"action": "status", "node_id": "n1"})
             assert "result" in call("replan_node", {"action": "list"})
             assert "result" in call("list_work", {"view": "open_nodes"})
-        finally:
-            proc.stdin.close()
-            assert proc.wait(timeout=10) == 0
         # decompose_node(refinement) released the claim, so --auto-release must not send save_checkpoint.
         assert not any((m.get("params") or {}).get("name") == "save_checkpoint" for m in host.mcp_calls)
 
@@ -523,26 +496,44 @@ def test_claim_without_agent_id_tracks_claimed_by_across_explicit_and_implicit_c
     # End-to-end proxy test: claim without agent_id, release with claimed_by -> no duplicate auto-release.
     fake_host.tool_results["claim_node"] = {"node_id": "n1", "lease_epoch": 7, "dispatched": True, "claimed_by": "member-1"}
     with fake_host as host:
-        proc = _proxy(host.origin, "--auto-release")
-        try:
-            _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                         "params": {"name": "claim_node", "arguments": {}}})
-            _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                         "params": {"name": "save_checkpoint", "arguments": {
-                             "node_id": "n1", "agent_id": "member-1", "lease_epoch": 7, "release": True}}})
-        finally:
-            proc.stdin.close()
-            assert proc.wait(timeout=10) == 0
+        with _tool_proxy(host.origin, "--auto-release") as call:
+            assert call("claim_node", {})["result"]
+            args = {"node_id": "n1", "agent_id": "member-1", "lease_epoch": 7, "release": True}
+            assert call("save_checkpoint", args, 2)["result"]
         releases = [m for m in host.mcp_calls if (m.get("params") or {}).get("name") == "save_checkpoint"]
         assert len(releases) == 1
 
 
-def _session(*, max_calls=None, auto_release=False):
+def _session(*, max_calls=None, max_minutes=None, auto_release=False):
     args = SimpleNamespace(
         url="https://example/mcp", token=None, max_calls=max_calls,
-        max_minutes=None, auto_release=auto_release,
+        max_minutes=max_minutes, auto_release=auto_release,
     )
     return stdio.ProxySession(args)
+
+
+@pytest.mark.parametrize("calls, minutes", [(1, None), (None, 1)])
+def test_checkpoint_budget_only_allows_explicit_release(monkeypatch, calls, minutes):
+    session = _session(max_calls=calls, max_minutes=minutes)
+    claim = {"agent_id": "a", "node_id": "n", "lease_epoch": 3}
+    session.leases.claims["a", "n"] = claim
+    remote = Mock(return_value=(ok_json({"ok": True}), {"tools_hash": None}))
+    monkeypatch.setattr(stdio, "remote", remote)
+
+    def save(**fields):
+        args = dict(claim, checkpoint="step", submission_id=f"save-{session.calls}", **fields)
+        params = {"name": "save_checkpoint", "arguments": args}
+        return session.process_message({"method": "tools/call", "id": 1, "params": params})[0]
+
+    assert "result" in save()
+    session.started -= 60
+    for options in ({}, {"release": False}, {"release": None}, {"release": 1}, {"release": "true"}):
+        assert save(**options)["error"]["code"] == -32010
+    assert remote.call_count == session.calls == 1
+    assert session.leases.claims
+    assert "result" in save(release=True)
+    assert remote.call_count == session.calls == 2
+    assert not session.leases.claims
 
 
 def test_session_refunds_refusals_and_notifies_only_after_hash_change(monkeypatch):

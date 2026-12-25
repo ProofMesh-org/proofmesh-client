@@ -417,16 +417,16 @@ class ProxySession:
         self.last_tools_hash = None
         self.leases = LeaseTracker()
 
-    def budget_error(self, params):
+    def budget_error(self, name, args):
         """Reject mutations that cannot settle existing work once the local budget is exhausted."""
         capped = ((self.args.max_calls is not None and self.calls >= self.args.max_calls)
                   or (self.args.max_minutes is not None
                       and time.monotonic() - self.started >= self.args.max_minutes * 60))
-        if not capped or not isinstance(params, dict):
+        if not capped:
             return None
-        arguments = params.get("arguments")
-        name = resolve_tool(params.get("name"), arguments)
-        if name in BUDGETED_TOOLS or (name == "submit_proof" and not self.leases.allow_submit(arguments)):
+        if (name in BUDGETED_TOOLS
+                or (name == "save_checkpoint" and (not isinstance(args, dict) or args.get("release") is not True))
+                or (name == "submit_proof" and not self.leases.allow_submit(args))):
             return budget_exceeded_message(self.args, self.started, self.calls)
 
     def process_line(self, line):
@@ -441,15 +441,15 @@ class ProxySession:
         params = message.get("params") if method == "tools/call" else None
         notify = False
         guard = None
-        if method == "tools/call":
-            if budget_message := self.budget_error(params):
+        if isinstance(params, dict):
+            args = params.get("arguments", {})
+            name = resolve_tool(params.get("name"), args)
+            if budget_message := self.budget_error(name, args):
                 return error(message, -32010, budget_message), False
+            if self.args.auto_release and name in SUBMISSIONS:
+                guard = self.leases.track(name, args, {})
+        if method == "tools/call":
             self.calls += 1
-            if isinstance(params, dict):
-                args = params.get("arguments", {})
-                name = resolve_tool(params.get("name"), args)
-                if self.args.auto_release and name in SUBMISSIONS:
-                    guard = self.leases.track(name, args, {})
         try:
             response, meta = remote(self.args.url, self.args.token, message)
             if method == "tools/call" and meta.get("refused"):
