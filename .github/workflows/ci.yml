@@ -181,7 +181,9 @@ jobs:
           install -m 0755 "$bin" "$RUNNER_TEMP/worker/amd64/pm-worker"
           install -m 0555 engine/deploy/verifier/participant-entrypoint.sh \
             "$RUNNER_TEMP/worker/participant-entrypoint.sh"
+          project_rev=$(jq -er '.goldbach_baseline.commit | select(test("^[0-9a-f]{40}$"))' engine/deploy/production/release.json)
           docker build --network=none --build-arg TARGETARCH=amd64 \
+            --build-arg "PROJECT_REVISION=$project_rev" \
             -f engine/deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
       - name: Exercise the packaged client with real v4 Host, Lean and Mathlib
         run: |
