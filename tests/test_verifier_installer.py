@@ -214,28 +214,31 @@ def test_format_maintenance_commands_posix_and_windows():
 
 
 @pytest.mark.parametrize(
-    "requested,existing,is_dev,is_tty,answer,expected,expect_notice",
+    "requested,existing,configured,is_dev,is_tty,answer,expected,expect_notice",
     [
-        (True, False, False, False, "", True, True),
-        (False, True, False, True, "", False, False),
-        (False, False, True, False, "", False, False),
-        (None, True, True, True, "y", False, False),
-        (None, False, False, False, "", False, False),
-        (None, True, False, False, "", True, True),
-        (None, False, False, True, "", False, True),
-        (None, False, False, True, "yes", True, True),
-        (None, True, False, True, "", True, False),
-        (None, True, False, True, "n", False, False),
+        (True, False, False, False, False, "", True, True),
+        (False, True, True, False, True, "", False, False),
+        (False, False, False, True, False, "", False, False),
+        (None, True, True, True, True, "y", False, False),
+        (None, False, False, False, False, "", True, True),
+        (None, False, True, False, False, "", False, False),
+        (None, True, True, False, False, "", True, True),
+        (None, False, False, False, True, "", True, True),
+        (None, False, False, False, True, "n", False, True),
+        (None, False, False, False, True, "yes", True, True),
+        (None, True, True, False, True, "", True, False),
+        (None, True, True, False, True, "n", False, False),
     ],
 )
 def test_resolve_auto_upgrade_mode_matrix(
-    requested, existing, is_dev, is_tty, answer, expected, expect_notice
+    requested, existing, configured, is_dev, is_tty, answer, expected, expect_notice
 ):
     notices = []
     prompts = []
     result = vi.resolve_auto_upgrade_mode(
         requested,
         existing_auto=existing,
+        existing_configured=configured,
         is_dev=is_dev,
         is_tty=is_tty,
         prompt_fn=lambda q: (prompts.append(q), answer)[1],
@@ -245,7 +248,7 @@ def test_resolve_auto_upgrade_mode_matrix(
     assert bool(notices) is expect_notice
     if requested is None and not is_dev and is_tty:
         assert len(prompts) == 1
-        assert ("[Y/n]" if existing else "[y/N]") in prompts[0]
+        assert "[Y/n]" in prompts[0]
     else:
         assert not prompts
 
@@ -267,7 +270,7 @@ def test_resolve_auto_upgrade_mode_rejects_dev_and_handles_eof():
         vi.resolve_auto_upgrade_mode(
             None, existing_auto=False, is_dev=False, is_tty=True, prompt_fn=raise_eof
         )
-        is False
+        is True
     )
 
 
@@ -550,9 +553,8 @@ def test_01_first_install_up_failure_downs_and_cleans_next_files(tmp_path, monke
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     with pytest.raises(ValueError, match="Docker 日志"):
-        vi.install_verifier(
-            "https://example.org", tok_path, enroll_fn=_enroll_ok(), sleep_fn=lambda _: None
-        )
+        vi.install_verifier("https://example.org", tok_path, auto_upgrade=False,
+                            enroll_fn=_enroll_ok(), sleep_fn=lambda _: None)
     assert any("down" in c for c in cmds)
     assert not (tmp_path / "participant.yml").exists()
     assert not (tmp_path / "participant.override.yml").exists()
@@ -1114,9 +1116,8 @@ def test_17_subprocess_encoding_and_inspect_timeout(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", fake_inspect_timeout)
     with pytest.raises(ValueError, match="拉取 Verifier 镜像失败"):
-        vi.install_verifier(
-            "https://example.org", tok_path, enroll_fn=_enroll_ok(), sleep_fn=lambda _: None
-        )
+        vi.install_verifier("https://example.org", tok_path, auto_upgrade=False,
+                            enroll_fn=_enroll_ok(), sleep_fn=lambda _: None)
     assert len(inspect_calls) == 1
     assert inspect_calls[0]["timeout"] == 15
     assert pulled["yes"] is True
