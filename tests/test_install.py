@@ -230,7 +230,7 @@ def verifier_install(home, monkeypatch):
 
 
 def test_verifier_probes_after_start_and_stops_when_ready(verifier_install, home):
-    assert verifier_install() == ["register", "inspect", "pull", "probe", "up", "ready"]
+    assert verifier_install() == ["register", "pull", "probe", "up", "ready"]
     assert not list(home.glob("*.next.yml"))
 
 
@@ -242,7 +242,7 @@ def test_verifier_rejects_late_readiness(verifier_install, home):
     with pytest.raises(ValueError, match="尚未确认"):
         verifier_install(ready_after=28)
     events = verifier_install.events
-    assert events[:5] == ["register", "inspect", "pull", "probe", "up"]
+    assert events[:4] == ["register", "pull", "probe", "up"]
     assert events[-1] == "down" and events.count("pending") == 10
     assert not list(home.glob("*.next.yml"))
     assert not (home / "participant.yml").exists()
@@ -254,10 +254,10 @@ def test_verifier_rejects_late_readiness(verifier_install, home):
 def test_verifier_maintenance_commands_do_not_expose_token(verifier_install, home, capsys):
     verifier_install()
     out = capsys.readouterr().out
-    assert "已确认验证节点注册" in out and "13 分钟" in out and "固定版本" in out
+    assert "已确认验证节点注册" in out and "13 分钟" in out and "自动升级" in out
     assert "docker compose -p pm-draft-" in out and "participant.override.yml" in out
+    assert "participant.auto-upgrade.yml" in out
     assert "ps" in out and "logs -f" in out and "up -d --force-recreate" in out and "down" in out
-    assert "Watchtower" not in out
     assert (home / "draft_verifier.token").read_text().strip() not in out
 
 
@@ -270,7 +270,7 @@ def test_verifier_compose_defaults_and_secret_mount(verifier_install, home):
     assert "PM_VERIFY_DRAIN_TIMEOUT_SECS:-750" in base_yml
     assert "read_only: true" in base_yml and "PM_VERIFY_WORKSPACE_LOCK:-/tmp/proofmesh-workspace.lock" in base_yml
     assert all(k not in base_yml for k in ("PM_VERIFY_URL:", "PM_VERIFY_WORKER_TOKEN:", "PM_VERIFY_WORKER_ID:"))
-    assert "participant-v3.5.0" in base_yml and not (home / "participant.auto-upgrade.yml").exists()
+    assert "participant-v3.5.0" in base_yml and (home / "participant.auto-upgrade.yml").exists()
     overlay = json.loads((home / "participant.override.yml").read_text())
     verifier = overlay["services"]["verifier"]
     assert "entrypoint" not in verifier and verifier["stop_grace_period"] == "780s"
@@ -287,8 +287,8 @@ def test_verifier_compose_defaults_and_secret_mount(verifier_install, home):
     assert verifier["healthcheck"]["start_period"] == "180s"
     assert verifier["ulimits"]["core"] == {"soft": 0, "hard": 0}
     meta = json.loads((home / "participant.json").read_text())
-    assert meta["auto_upgrade"] is False and meta["secret_mode"] == "file" and token not in json.dumps(meta)
-    assert meta["image"].endswith(":participant-v3.5.0")
+    assert meta["auto_upgrade"] is True and meta["secret_mode"] == "file" and token not in json.dumps(meta)
+    assert meta["image"] == device_login.AUTO_IMAGE
     if os.name != "nt":
         assert path.stat().st_mode & 0o777 == 0o600
 
@@ -496,7 +496,7 @@ def test_install_verifier_skips_pull_when_cached_and_redacts_failure_logs(home, 
         raise AssertionError(f"unexpected command: {argv}")
     monkeypatch.setattr(subprocess, "run", fake_run)
     with pytest.raises(ValueError, match="Docker 日志"):
-        device_login.install_verifier("https://example.org", path)
+        device_login.install_verifier("https://example.org", path, auto_upgrade=False)
     assert not any("pull" in c for c in cmds)
     assert any("down" in c for c in cmds)
     assert not (home / "participant.yml").exists() and not list(home.glob("*.next.yml"))
@@ -881,26 +881,31 @@ def test_install_verifier_preserves_auto_upgrade_on_rerun(home, monkeypatch, cap
     auto_file = home / "participant.auto-upgrade.yml"
     meta_file = home / "participant.json"
 
-    # Fresh install, non-interactive, auto_upgrade=None -> defaults to False.
+    # Fresh non-interactive install defaults to True (with docker.sock notice).
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
     device_login.install_verifier("https://example.org", path, auto_upgrade=None)
-    assert not auto_file.exists() and json.loads(meta_file.read_text())["auto_upgrade"] is False
-    assert json.loads(meta_file.read_text())["image"].endswith(":participant-v3.5.0")
-    capsys.readouterr()
-
-    # Fresh install, interactive TTY with empty input -> defaults to False with [y/N] notice.
+    assert "/var/run/docker.sock" in capsys.readouterr().out and auto_file.exists()
+    assert json.loads(meta_file.read_text())["auto_upgrade"] is True and json.loads(meta_file.read_text())["image"] == device_login.AUTO_IMAGE
+    # Fresh interactive TTY with empty input defaults to True ([Y/n]); 'n' disables.
+    auto_file.unlink(); meta_file.unlink()
     monkeypatch.setattr(sys, "stdin", FakeTTY("\n"))
     device_login.install_verifier("https://example.org", path, auto_upgrade=None)
     out = capsys.readouterr().out
-    assert "/var/run/docker.sock" in out and "[y/N]" in out
+    assert "/var/run/docker.sock" in out and "[Y/n]" in out and auto_file.exists() and json.loads(meta_file.read_text())["auto_upgrade"] is True
+    auto_file.unlink(); meta_file.unlink()
+    monkeypatch.setattr(sys, "stdin", FakeTTY("n\n"))
+    device_login.install_verifier("https://example.org", path, auto_upgrade=None)
+    out = capsys.readouterr().out
+    assert "/var/run/docker.sock" in out and "[Y/n]" in out and not auto_file.exists() and json.loads(meta_file.read_text())["auto_upgrade"] is False
+    # Non-interactive re-run after opt-out preserves False; interactive 'y' re-enables.
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    device_login.install_verifier("https://example.org", path, auto_upgrade=None)
     assert not auto_file.exists() and json.loads(meta_file.read_text())["auto_upgrade"] is False
-
-    # Fresh install, interactive TTY with 'y' -> enables auto-upgrade.
+    capsys.readouterr()
     monkeypatch.setattr(sys, "stdin", FakeTTY("y\n"))
     device_login.install_verifier("https://example.org", path, auto_upgrade=None)
     out = capsys.readouterr().out
-    assert "/var/run/docker.sock" in out and "[y/N]" in out
-    assert auto_file.exists() and json.loads(meta_file.read_text())["auto_upgrade"] is True
+    assert "/var/run/docker.sock" in out and "[Y/n]" in out and auto_file.exists() and json.loads(meta_file.read_text())["auto_upgrade"] is True
 
     # Non-interactive re-run (e.g. PAT rotation) with auto_upgrade=None preserves auto-upgrade.
     cmds.clear()
