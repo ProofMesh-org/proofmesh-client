@@ -45,11 +45,12 @@ from .verifier_config import (
 )
 from .verifier_docker import (
     _can_bind_secret,
-    _inspect_running_image_id,
+    _inspect_verifier,
     _redact_logs,
     _restore_secret_volume,
     _rollback_verifier as _rollback_verifier_impl,
     _stop_watchtower_safely,
+    _up_cmd,
     _write_secret_volume,
 )
 
@@ -176,8 +177,8 @@ def install_verifier(
     prev_uses_floating = has_prev and (
         snaps[auto_file] is not None or prev_image == AUTO_IMAGE
     )
-    prev_running_image_id = (
-        _inspect_running_image_id(prev_dc, env) if prev_uses_floating else None
+    prev_image_id, restart_verifier = (
+        _inspect_verifier(prev_dc, env) if prev_uses_floating else (None, True)
     )
 
     vol_mutated = False
@@ -258,16 +259,7 @@ def install_verifier(
         )
         try:
             subprocess.run(
-                cand_dc
-                + [
-                    "up",
-                    "-d",
-                    "--force-recreate",
-                    "--remove-orphans",
-                    "--wait",
-                    "--wait-timeout",
-                    str(WAIT_READY_SECS),
-                ],
+                _up_cmd(cand_dc),
                 env=env,
                 check=True,
                 timeout=UP_TIMEOUT_SECS,
@@ -331,7 +323,8 @@ def install_verifier(
             overlay=overlay,
             prev_used_vol=prev_used_vol,
             prev_image=prev_image,
-            prev_running_image_id=prev_running_image_id,
+            prev_image_id=prev_image_id,
+            restart_verifier=restart_verifier,
             target=target,
             vol_name=vol_name,
             vol_mutated=vol_mutated,

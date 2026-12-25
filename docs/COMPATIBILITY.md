@@ -79,7 +79,11 @@ Windows PowerShell（省略末尾角色参数可打开四身份多选菜单）�
 
 ### 成员侧与 Verifier 回滚
 
-- **Verifier 更新失败自动回滚**：安装器在更新 Verifier 前会快照旧 `participant.yml`、`participant.override.yml`、`participant.auto-upgrade.yml`、`participant.json` 及 Mode B 凭据卷；若启动、健康检查或 `/v1/draft/enroll` 自检失败，将自动恢复旧文件/旧卷并重启旧容器。若先前使用浮动 `participant-v3`，回滚会锁定旧运行镜像 ID；若远程 `participant-v3` 存在异常，应立即执行 `verifier --no-auto-upgrade`（PowerShell 使用 `-NoAutoUpgrade`）切回固定镜像。
+- **Verifier 更新失败时**，安装器会用快照恢复旧 `participant.yml`、`participant.override.yml`、`participant.auto-upgrade.yml`、`participant.json` 和已改写的 Mode B 凭据卷。启动、健康检查或注册自检失败都会触发回滚。
+- **旧配置使用浮动标签 `participant-v3` 时**，安装器在拉取前查询旧容器。若查询失败、有多个容器或无法确认镜像 ID 和状态，安装器会中止更新并保留现有服务。请检查 Docker 和该项目的 `docker compose ... ps -a` 输出后重试。
+  - 原先运行的 Verifier 会按旧镜像 ID 重建。只有 Compose 等待就绪成功，且再次核对镜像 ID 和运行状态一致，安装器才报告已重启旧服务。
+  - 原先已停止的 Verifier 只按旧镜像 ID 重建并保持停止。若已确认没有旧容器，回滚时只清理候选 Verifier。
+  - 若远程 `participant-v3` 存在异常，应立即执行 `verifier --no-auto-upgrade`（PowerShell 使用 `-NoAutoUpgrade`）切回固定镜像。
 - **客户端版本回退**：若目标旧 Host 仅返回 v1 setup 或需临时回退上一版本客户端，保留原有凭据文件，改回上一版本 `client.pyz`（或配套旧版客户端）及原启动命令并重启 Agent。
 
 ### 发布与运维侧渠道回滚
