@@ -97,7 +97,7 @@ def test_pending_drafts_expire_with_their_lease(release):
     pending = ok_json({"pending": True, "job_id": "new"})
     tracker.observe("submit_proof", dict(submit, mode="draft"), pending)
     tracker.observe("submit_proof", dict(submit, mode="draft", helpers="changed"), pending)
-    lookup = dict(claim, lease_epoch=4, operation=stdio.receipt_operation("submit_proof", draft), submission_id="d")
+    lookup = dict(claim, lease_epoch=4, operation=f"verify_{draft['mode']}", submission_id="d")
     tracker.observe("get_verification_job", lookup, settled)
     assert tracker.allow_submit(submit)
     assert not tracker.allow_submit(dict(submit, helpers="changed"))
@@ -229,6 +229,12 @@ def test_proxy_does_not_auto_release_a_pending_submission(fake_host):
     assert not _submit_and_close(fake_host, "submit_proof", submission_id="s1", proof_body="by trivial")
 
 
+def test_pending_draft_still_allows_auto_release(fake_host):
+    fake_host.tool_results["submit_proof_draft"] = {"pending": True, "job_id": "draft"}
+    release, = _submit_and_close(fake_host, "submit_proof", mode="draft", submission_id="d", proof_body="by trivial")
+    assert release["node_id"] == "n1" and release["lease_epoch"] == 3 and release["release"] is True
+
+
 def test_proxy_reads_a_private_token_file(tmp_path, fake_host):
     token = tmp_path / "token"
     token.write_text("member-token\n")
@@ -324,9 +330,10 @@ def test_async_decomposition_and_870_receipt_settlement(fake_host, generated):
     tracker.observe("claim_node", {"agent_id": "a1"}, ok_json({"node_id": "n1", "lease_epoch": 5, "dispatched": True}))
 
     # Pending refinement captures server-generated submission_id for #870 lookup.
+    refinement = {"mode": "refinement", "agent_id": "a1", "node_id": "n1", "lease_epoch": 5}
     tracker.observe(
         "decompose_node",
-        {"mode": "refinement", "agent_id": "a1", "node_id": "n1", "lease_epoch": 5},
+        refinement,
         ok_json({"pending": True, "job_id": "job-ref-1", "submission_id": "srv-sub-1"}),
     )
     assert "job-ref-1" in tracker.pending
@@ -340,7 +347,7 @@ def test_async_decomposition_and_870_receipt_settlement(fake_host, generated):
     # #870 receipt-only get_verification_job (job_id=None, looked up via submission_id tuple).
     tracker.observe(
         "get_verification_job",
-        {"operation": stdio.receipt_operation("decompose_node", {"mode": "refinement"}), "node_id": "n1", "lease_epoch": 5, "submission_id": "srv-sub-1"},
+        {"operation": f"submit_{refinement['mode']}", "node_id": "n1", "lease_epoch": 5, "submission_id": "srv-sub-1"},
         ok_json({
             "status": "succeeded",
             "pending": False,
