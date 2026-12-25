@@ -144,6 +144,8 @@ jobs:
           ref: 7dedcf8d998d9e9c5207f07263d48955cb9a361e
           path: engine
           persist-credentials: false
+      - name: Check the participant template against the pinned Engine
+        run: cmp engine/deploy/verifier/compose.yml proofmesh_client/installers/compose.yml
       - name: Resolve pinned independent ProofMesh-Verifier revision
         id: verifier
         run: |
@@ -158,6 +160,12 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+      - name: Check the packaged participant template before building the worker
+        run: |
+          set -euo pipefail
+          python -m proofmesh_client.bundle dist
+          python scripts/check_bundle.py dist
+          unzip -p dist/client.pyz proofmesh_client/installers/compose.yml | cmp - engine/deploy/verifier/compose.yml
       - name: Install musl toolchain for static Linux pm-worker
         run: |
           sudo apt-get update -qq
@@ -188,10 +196,7 @@ jobs:
       - name: Exercise the packaged client with real v4 Host, Lean and Mathlib
         run: |
           set -euo pipefail
-          cmp engine/deploy/verifier/compose.yml proofmesh_client/installers/compose.yml
           python -m pip install 'psycopg[binary]>=3.2'
-          python -m proofmesh_client.bundle dist
-          python scripts/check_bundle.py dist
           cargo build --locked --manifest-path engine/rust/Cargo.toml -p pm-host --bin pm-host
           cargo build --locked --manifest-path independent-verifier/Cargo.toml --bin pm-verifier-server
           image=$(awk '$1=="image:" {print $2}' engine/deploy/verifier/compose.yml)
