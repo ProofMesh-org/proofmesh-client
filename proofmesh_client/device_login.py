@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import contextlib
 import errno
 import hmac
 import json
@@ -20,7 +21,14 @@ from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
 from . import __version__, network, stdio, verifier_installer
-from .util import atomic_write, restore_file, snapshot_file
+from .util import (
+    FileStateConflictError,
+    atomic_write,
+    capture_file_state,
+    compare_and_replace,
+    lock_directory,
+    restore_file_if_matches,
+)
 from .validation import validate_host_url
 from .verifier_installer import (
     AUTO_IMAGE,
@@ -258,12 +266,28 @@ def valid_device(url, path, member, role, expired=None):
     return True
 
 
+@contextlib.contextmanager
+def _lock_pending_dirs(paths, pending, *, managed):
+    with contextlib.ExitStack() as stack:
+        for parent in sorted({paths[role].parent for role in pending}):
+            if managed and parent.is_symlink():
+                raise ValueError(f"拒绝使用符号链接 {parent}")
+            try:
+                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                stack.enter_context(lock_directory(parent, nofollow=managed))
+            except OSError as exc:
+                raise ValueError(
+                    f"设备已授权但无法锁定凭据目录 {parent}，请核对设备并重新授权"
+                ) from exc
+        yield
+
+
 def _snapshot_pending(paths, pending, expired):
     snaps = {}
     for role in pending:
         path = paths[role]
         try:
-            snap = snapshot_file(path)
+            snap = capture_file_state(path)
         except OSError as exc:
             if exc.errno == errno.ELOOP or path.is_symlink():
                 raise ValueError(f"拒绝使用符号链接 {path}") from exc
@@ -285,23 +309,22 @@ def _snapshot_pending(paths, pending, expired):
     return snaps
 
 
-def _write_pending(paths, pending, issued, expired, snaps):
+def _write_pending(paths, pending, issued, snaps):
     written = []
     for role in pending:
         path = paths[role]
         try:
-            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if path.is_symlink():
-                raise ValueError(f"拒绝使用符号链接 {path}")
-            atomic_write(path, issued[role]["token"] + "\n", replace=role in expired)
-            written.append(role)
+            published = compare_and_replace(path, issued[role]["token"] + "\n", snaps[role])
+            written.append((role, published))
         except (OSError, ValueError) as exc:
             failed = [
                 str(paths[done])
-                for done in reversed(written)
-                if not restore_file(paths[done], snaps[done])
+                for done, published in reversed(written)
+                if not restore_file_if_matches(paths[done], snaps[done], published)
             ]
             note = f"（回滚失败：{', '.join(failed)}）" if failed else ""
+            if isinstance(exc, FileStateConflictError):
+                raise ValueError(f"凭据文件已变化，请重新运行安装脚本{note}") from exc
             if isinstance(exc, ValueError):
                 if failed:
                     raise ValueError(f"{exc}{note}") from exc
@@ -405,8 +428,9 @@ def device_paths(args, url, install, roles):
         revoke_path = "/api/me/tokens/" + quote(extra["token_id"], safe="") + "/revoke"
         request(url, revoke_path, extra["token"], b"{}")
     if pending:
-        snaps = _snapshot_pending(paths, pending, expired)
-        _write_pending(paths, pending, issued, expired, snaps)
+        with _lock_pending_dirs(paths, pending, managed=install or len(roles) > 1):
+            snaps = _snapshot_pending(paths, pending, expired)
+            _write_pending(paths, pending, issued, snaps)
         if install:
             print(
                 f"已通过 GitHub 授权并签发凭据（成员 {member}：{', '.join(pending)}）。",
