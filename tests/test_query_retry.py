@@ -64,16 +64,15 @@ def test_notification_and_short_timeout_never_retry(monkeypatch):
 
 
 @pytest.mark.parametrize("name", [
-    "list_exploration",
     "list_notes",
     "list_open_nodes",
     "list_active_leases",
-    "search_toolkit_catalog",
-    "search_success_cases",
-    "check_route_barriers",
-    "read_exploration_context",
+    "get_lease_status",
+    "list_replan_proposals",
+    "search_verified_lemmas",
+    "list_global_notices",
 ])
-def test_research_read_tools_retry_once_and_return_cooldown(monkeypatch, name):
+def test_read_poll_tools_retry_once_and_return_cooldown(monkeypatch, name):
     monkeypatch.setattr(stdio.time, "sleep", Mock())
     opener = Mock()
     monkeypatch.setattr(stdio, "opener", opener)
@@ -86,8 +85,6 @@ def test_research_read_tools_retry_once_and_return_cooldown(monkeypatch, name):
 
 
 @pytest.mark.parametrize("path", [
-    "/api/research/projects",
-    "/api/tasks/L-725/explorations?limit=50",
     "/api/tasks/L-725/notes",
     "/api/v4/projects",
     "/api/v4/projects/goldbach",
@@ -108,6 +105,8 @@ def test_allowed_rest_reads_retry_once_on_get(monkeypatch, path):
 
 
 @pytest.mark.parametrize("path", [
+    "/api/research/projects",
+    "/api/tasks/L-725/explorations?limit=50",
     "/api/tasks//notes",
     "/api/tasks/L-725/sub/notes",
     "/api/tasks/L-725/policy",
@@ -139,7 +138,7 @@ def test_compression_required_429_is_structured_and_not_replayed(monkeypatch, ca
     monkeypatch.setattr(stdio, "opener", opener)
     opener.open.side_effect = [comp_err(), comp_err(), comp_err(), denied("30")]
 
-    reply, meta = stdio.remote("https://example.test", None, tool("claim_exploration"))
+    reply, meta = stdio.remote("https://example.test", None, tool("claim_node"))
     assert opener.open.call_count == 1
     assert reply["error"]["code"] == -32013
     assert reply["error"]["data"] == {
@@ -148,7 +147,7 @@ def test_compression_required_429_is_structured_and_not_replayed(monkeypatch, ca
     }
     assert meta["refused"]
 
-    assert cli.main(["api", "/api/research/projects", "--url", "https://example.test"]) == 1
+    assert cli.main(["api", "/api/v4/projects", "--url", "https://example.test"]) == 1
     err = capsys.readouterr().err
     assert "Host HTTP 429 (compression required)" in err and "Accept-Encoding: gzip" in err
     assert "retry after" not in err
@@ -157,7 +156,7 @@ def test_compression_required_429_is_structured_and_not_replayed(monkeypatch, ca
     assert opener.open.call_count == 3
     stdio.time.sleep.assert_not_called()
 
-    assert cli.main(["api", "/api/research/projects", "--url", "https://example.test"]) == 1
+    assert cli.main(["api", "/api/v4/projects", "--url", "https://example.test"]) == 1
     err = capsys.readouterr().err
     assert "Host HTTP 429; retry after 30s" in err
     assert "compression required" not in err

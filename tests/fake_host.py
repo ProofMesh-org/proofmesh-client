@@ -26,7 +26,10 @@ class FakeHost:
         self.device_pats = {role: {"member_id": "m1", "role": role, "token_id": "pat_" + role,
                                    "token": "pmt_" + role} for role in self.roles}
         self.device_roles = None
+        self.device_start_error = None
+        self.device_poll_error = None
         self.draft_enroll = None
+        self.disable_native_enroll = False
         self.tools_hash = "hash-1"
         self.tool_results = {}
         self.get_results = {}
@@ -118,12 +121,16 @@ class FakeHost:
                 with owner._lock:
                     owner.requests.append(("POST", path, body))
                 if path == "/auth/github/device/start":
+                    if owner.device_start_error is not None:
+                        return self._send(*owner.device_start_error)
                     owner.device_roles = set(body.get("roles", [])) if isinstance(body, dict) and "roles" in body else None
                     return self._send(200, {"device_code": "dev", "user_code": "ABCD-1234",
                                             "expires_in": 900, "interval": 1})
                 if path.endswith("/revoke") and owner.device_pats is not None:
                     return self._send(200, {"active": False})
                 if path == "/auth/github/device/poll":
+                    if owner.device_poll_error is not None:
+                        return self._send(*owner.device_poll_error)
                     if owner.device_pats is not None:
                         issued = ({k: v for k, v in owner.device_pats.items() if k in owner.device_roles}
                                   if owner.device_roles is not None else owner.device_pats)
@@ -134,7 +141,15 @@ class FakeHost:
                                             "device_token_version": 1})
                 if path == "/api/echo":
                     return self._send(200, body)
-                if path == "/v1/draft/enroll":
+                if path in ("/v1/enroll", "/v1/draft/enroll"):
+                    if path == "/v1/enroll" and owner.disable_native_enroll:
+                        code = (
+                            owner.disable_native_enroll
+                            if isinstance(owner.disable_native_enroll, int)
+                            and not isinstance(owner.disable_native_enroll, bool)
+                            else 404
+                        )
+                        return self._send(code, {"error": "not found"})
                     if owner.draft_enroll is not None:
                         return self._send(*owner.draft_enroll)
                     verifier = (owner.device_pats or {}).get("draft_verifier")

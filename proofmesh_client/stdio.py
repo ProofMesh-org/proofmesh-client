@@ -19,28 +19,32 @@ from urllib.request import HTTPRedirectHandler, Request
 from . import network
 from .http_transport import build_opener
 
-POLL_TOOLS = ("get_task_overview", "get_cluster_verifiers", "get_leaderboard", "get_dispatch_queue", "list_tasks",
-              "get_task_summary", "list_exploration", "list_notes", "list_open_nodes", "list_active_leases",
-              "get_lease_status", "list_replan_proposals", "search_verified_lemmas", "list_global_notices",
-              "search_toolkit_catalog", "search_success_cases", "check_route_barriers", "read_exploration_context")
-BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft", "submit_refinement",
-                  "submit_skeleton", "decompose_node", "create_task", "replan_node", "claim_exploration",
-                  "claim_next_exploration", "renew_exploration", "delegate_exploration", "check_exploration",
-                  "submit_exploration_candidate", "guide_exploration_node", "apply_exploration_candidate",
-                  "review_exploration_candidate", "resolve_exploration")
-FINAL_HANDOFF_FIELDS = {"work_id", "agent_id", "epoch", "content", "category", "tokens_used", "model_id", "harness"}
+POLL_TOOLS = (
+    "get_task_overview", "get_cluster_verifiers", "get_leaderboard", "get_dispatch_queue",
+    "list_tasks", "get_task_summary", "list_notes", "list_open_nodes", "list_active_leases",
+    "get_lease_status", "list_replan_proposals", "search_verified_lemmas", "list_global_notices",
+)
+BUDGETED_TOOLS = (
+    "claim_next_node", "claim_node", "renew_lease", "verify_draft",
+    "submit_refinement", "submit_skeleton", "decompose_node",
+    "create_task", "update_task_policy", "manage_task",
+    "set_node_guidance", "set_node_routing", "set_node_dispatch", "force_release_node", "update_node",
+    "replan_node", "propose_replan",
+)
 BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(release=True) or report_failure and stop"
-RESEARCH_BUDGET_MESSAGE = "Local participant budget exceeded; publish a final exploration handoff and stop"
-CLAIM_TOOLS = ("claim_node", "claim_next_node", "submit_skeleton")
+CLAIM_TOOLS = ("claim_node", "claim_next_node", "submit_skeleton", "submit_refinement")
 TERMINAL_TOOLS = ("submit_proof", "submit_refinement", "submit_skeleton", "decompose_node", "report_failure")
-
+ASYNC_JOB_TOOLS = ("verify_draft", "submit_proof", "submit_skeleton", "submit_refinement")
 
 _ORTHO = {
     "list_work": (None, "list_tasks"), "inspect_task": (None, "get_task_summary"), "search_knowledge": (None, "search_verified_lemmas"),
     "manage_lease": ("action", {"renew": "renew_lease", "status": "get_lease_status", "list": "list_active_leases"}),
-    "submit_proof": ("mode", {"draft": "verify_draft"}), "manage_task": ("action", {"create": "create_task"}),
+    "submit_proof": ("mode", {"draft": "verify_draft"}),
+    "manage_task": ("action", {"create": "create_task", "update_policy": "update_task_policy"}),
+    "update_node": ("action", {"guidance": "set_node_guidance", "routing": "set_node_routing",
+                               "dispatch": "set_node_dispatch", "force_release": "force_release_node"}),
     "decompose_node": ("mode", {"skeleton": "submit_skeleton", "refinement": "submit_refinement"}),
-    "replan_node": ("action", {"list": "list_replan_proposals", "propose": "propose_replan"}),
+    "replan_node": ("action", {"list": "list_replan_proposals", "propose": "propose_replan", "execute": "replan_node"}),
     "task_notes": ("action", {"list": "list_notes"}), "notices": ("action", {"list": "list_global_notices"}),
 }
 
@@ -103,7 +107,7 @@ def open_query(request, timeout, *, retryable):
     return opener.open(request, timeout=remaining)
 
 
-def budget_exceeded_message(args, started, calls, research=False):
+def budget_exceeded_message(args, started, calls):
     """Name the exhausted local limit so the model can decide how to settle the lease."""
     used = time.monotonic() - started
     limits = []
@@ -111,8 +115,7 @@ def budget_exceeded_message(args, started, calls, research=False):
         limits.append(f"calls {calls}/{args.max_calls}")
     if args.max_minutes is not None:
         limits.append(f"minutes {used / 60:.1f}/{args.max_minutes:g}")
-    message = RESEARCH_BUDGET_MESSAGE if research else BUDGET_MESSAGE
-    return f"{message} (local budget: {', '.join(limits)})" if limits else message
+    return f"{BUDGET_MESSAGE} (local budget: {', '.join(limits)})" if limits else BUDGET_MESSAGE
 
 
 def request_succeeded(response):
@@ -127,13 +130,19 @@ def tool_data(response):
         return None
 
 
-def claim_window(name, arguments, response):
+def _unwrap_decomposition(data):
+    return data["decomposition"] if isinstance(data, dict) and isinstance(data.get("decomposition"), dict) else data
+
+
+def claim_window(name, arguments, response, *, data=None):
     """Return the node lease carried by a claim reply, if the reply grants one."""
     name = resolve_tool(name, arguments)
     if name not in CLAIM_TOOLS or not request_succeeded(response):
         return None
-    data = tool_data(response)
-    if name == "submit_skeleton":
+    if data is None:
+        data = tool_data(response)
+    if name in ("submit_skeleton", "submit_refinement"):
+        data = _unwrap_decomposition(data)
         data = data.get("kept_claim") if isinstance(data, dict) else None
     if not isinstance(data, dict) or data.get("dispatched") is False:
         return None
@@ -183,32 +192,59 @@ class LeaseTracker:
         name = resolve_tool(name, args)
         if name == "verify_draft" and isinstance(response, dict):
             res = response.get("result")
-            if isinstance(res, dict) and res.get("isError") and "retired" in json.dumps(res.get("content", "")).lower():
-                self.draft_retired = True
+            if isinstance(res, dict) and res.get("isError"):
+                err_text = json.dumps(res.get("content", "")).lower()
+                if "retired" in err_text or "not configured for verify_draft" in err_text:
+                    self.draft_retired = True
         if not request_succeeded(response):
             return
-        if name in ("verify_draft", "submit_proof", "get_verification_job"):
+        result_data = None
+        if name in (*ASYNC_JOB_TOOLS, "get_verification_job"):
             data = tool_data(response)
             if not isinstance(data, dict):
                 return
             if name == "get_verification_job":
-                if data.get("pending"):
+                status = data.get("status")
+                if data.get("pending") or status in ("queued", "running", "not_found"):
                     return
-                job_id = args.get("job_id")
+                job_id = args.get("job_id") if isinstance(args.get("job_id"), str) else data.get("job_id")
                 original = self.pending.pop(job_id, None) if isinstance(job_id, str) else None
+                if original is None and isinstance(args.get("submission_id"), str):
+                    sub_key = (args.get("operation"), args.get("node_id"), args.get("lease_epoch"), args.get("submission_id"))
+                    for pending_jid, (p_name, p_args) in list(self.pending.items()):
+                        if (p_name, p_args.get("node_id"), p_args.get("lease_epoch"), p_args.get("submission_id")) == sub_key:
+                            original = self.pending.pop(pending_jid)
+                            break
                 if original is None:
                     return
                 name, args = original
-                data = data.get("result") or {}
+                res_obj = data.get("result")
+                if not (status == "succeeded" or (isinstance(res_obj, dict) and res_obj.get("ok") is True)):
+                    return
+                result_data = (
+                    _unwrap_decomposition(res_obj)
+                    if name in ("submit_skeleton", "submit_refinement") and isinstance(res_obj, dict)
+                    else (res_obj if isinstance(res_obj, dict) else {})
+                )
             elif data.get("pending"):
                 claim = self.claims.get(self.resolve_key(args))
                 job_id = data.get("job_id")
                 if claim and isinstance(job_id, str):
                     # Bind a result polled later to the lease at enqueue time.
-                    self.pending[job_id] = (name, {**claim, **args})
+                    merged = {**claim, **args}
+                    if "submission_id" not in merged and isinstance(data.get("submission_id"), str):
+                        merged["submission_id"] = data["submission_id"]
+                    self.pending[job_id] = (name, merged)
                 return
-            if not isinstance(data, dict) or not data.get("ok"):
-                return
+            elif name in ("submit_skeleton", "submit_refinement"):
+                if not (data.get("ok") is not False and (data.get("status") == "DECOMPOSED" or data.get("ok") is True)):
+                    return
+                result_data = _unwrap_decomposition(data)
+            else:
+                res_obj = data.get("result")
+                if data.get("ok") is not True and not (isinstance(res_obj, dict) and res_obj.get("ok") is True):
+                    return
+                result_data = data
         key = self.resolve_key(args)
         current = self.claims.get(key)
         if current and args.get("lease_epoch", current["lease_epoch"]) == current["lease_epoch"]:
@@ -219,7 +255,7 @@ class LeaseTracker:
                     self.receipts.add(digest_args(args))
                 self.claims.pop(key)
                 self.verified.pop(key, None)
-        claim = claim_window(name, args, response)
+        claim = claim_window(name, args, response, data=result_data)
         if claim:
             key = self.key(claim)
             if self.claims.get(key) != claim:
@@ -298,7 +334,14 @@ def remote(url, token, message, timeout=1100):
             elif exc.code == 503 and body.get("error") == "host_maintenance":
                 code, reason, details["error"] = -32012, "Host is under maintenance.", "host_maintenance"
             elif exc.code == 503 and body == {"error": "Host upgrade in progress"}:
-                code, reason = -32011, body["error"]
+                # Deprecated pre-#387 Python Host compat; Rust pm-host emits 503 host_maintenance (-32012).
+                code = -32011
+                reason = (
+                    "Host upgrade in progress "
+                    "(deprecated legacy Python Host status; modern Hosts emit -32012 host_maintenance)"
+                )
+                details["deprecated"] = True
+                details["replacement_code"] = -32012
             else:
                 raise
             if "error" not in details and re.fullmatch(r"[0-9]{1,9}", delay := (exc.headers or {}).get("Retry-After", "").strip()):
@@ -332,15 +375,25 @@ def read_token_file(path):
 
 
 def mcp_url(value):
-    """Accept a Host root or a full /mcp URL; always return the MCP endpoint."""
+    """Accept an HTTPS Host root/MCP URL (or loopback HTTP for local testing); always return /mcp."""
     parts = urlsplit(value)
-    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None:
-        raise ValueError("expected an HTTP(S) Host URL")
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+    ):
+        raise ValueError("expected an HTTP(S) Host URL without credentials")
+    _ = parts.port
+    if parts.scheme == "http" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError("mcp requires an HTTPS Host or local loopback")
+    if any(c in value for c in "?#\\") or any(c.isspace() for c in value) or not value.isprintable():
+        raise ValueError("expected a clean Host root or /mcp URL")
     if parts.path in ("", "/"):
         return value.rstrip("/") + "/mcp"
     if parts.path.rstrip("/") == "/mcp":
         return value.rstrip("/")
-    return value
+    raise ValueError("expected the Host root URL or /mcp endpoint")
 
 
 def add_credentials(parser):
@@ -418,20 +471,18 @@ def main(argv=None):
                         capped = ((args.max_calls is not None and calls >= args.max_calls)
                                   or (args.max_minutes is not None
                                       and time.monotonic() - started >= args.max_minutes * 60))
-                        calls += 1
                         if capped and isinstance(params, dict):
                             name = params.get("name")
                             arguments = params.get("arguments")
                             resolved = resolve_tool(name, arguments)
-                            handoff = (isinstance(arguments, dict) and arguments.get("category") == "handoff"
-                                       and FINAL_HANDOFF_FIELDS.issuperset(arguments))
                             blocked = (resolved in BUDGETED_TOOLS
-                                       or (resolved == "publish_exploration" and not handoff)
                                        or (resolved == "submit_proof" and not leases.allow_submit(arguments)))
                     if blocked:
-                        budget_message = budget_exceeded_message(args, started, calls, "exploration" in str(name))
+                        budget_message = budget_exceeded_message(args, started, calls)
                         response = error(message, -32010, budget_message)
                     else:
+                        if tool_call:
+                            calls += 1
                         response, meta = remote(args.url, args.token, message)
                         if tool_call and meta.get("refused"):
                             calls -= 1
@@ -464,7 +515,8 @@ def main(argv=None):
                 sys.stdout.buffer.flush()
     finally:
         submitting = {(leases.key(arguments), arguments.get("lease_epoch"))
-                      for name, arguments in leases.pending.values() if name == "submit_proof"}
+                      for name, arguments in leases.pending.values()
+                      if name in ("submit_proof", "submit_skeleton", "submit_refinement")}
         for active_claim in leases.claims.values() if args.auto_release else ():
             if (leases.key(active_claim), active_claim["lease_epoch"]) in submitting:
                 continue

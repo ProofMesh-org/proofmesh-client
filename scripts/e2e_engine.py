@@ -1,14 +1,19 @@
-"""End-to-end smoke: the client proxy against a real Engine Host.
+"""End-to-end smoke: the client proxy against a real Rust Engine Host (`pm-host`).
 
-Requires an Engine dev checkout and PostgreSQL. It starts the Host in
-mock-verifier mode in a temporary schema, then exercises initialize, tools/list
-and list_tasks over the stdio proxy. No Lean or team credentials are used.
+Requires a compiled `pm-host` binary (or ProofMesh Engine checkout with built
+`pm-host`) and PostgreSQL. It migrates a temporary schema via `pm-host --migrate`,
+seeds the public `even_sum_bound` demo task via `psycopg`, starts `pm-host` in
+mock-verifier mode bound strictly to `127.0.0.1`, and exercises `initialize`,
+`tools/list` (`list_work`, `claim_node`, `submit_proof`), and
+`list_work(view="tasks")` over the stdio proxy. No Lean or team credentials are
+used.
 """
 
 import argparse
 import json
 import os
 import queue
+import re
 import secrets
 import socket
 import subprocess
@@ -22,6 +27,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TOKEN = "member-secret"
+SCHEMA_RE = re.compile(r"\Apm_e2e_[0-9a-f]{12}\Z")
+CONFLICTING_HOST_ENV = (
+    "DATABASE_URL",
+    "PROOFMESH_DB_SCHEMA",
+    "PROOFMESH_TOKENS",
+    "PROOFMESH_RUST_MEMBER_TOKENS",
+    "PROOFMESH_RUST_HOST_TOKEN",
+    "PROOFMESH_TOKEN",
+    "PROOFMESH_RUST_ALLOW_PUBLIC_BIND",
+    "PROOFMESH_RUST_ROUTES",
+)
 
 
 def free_port():
@@ -32,13 +48,14 @@ def free_port():
 
 def wait_health(port, process, log_path, timeout=30):
     deadline = time.monotonic() + timeout
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}/api/health", headers={"Authorization": "Bearer " + TOKEN})
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(f"Host exited with {process.returncode}:\n{log_tail(log_path)}")
         try:
-            with urllib.request.urlopen(request, timeout=1) as response:
+            with opener.open(request, timeout=1) as response:
                 return json.load(response)
         except Exception:
             time.sleep(0.2)
@@ -148,58 +165,183 @@ def smoke_proxy(exchange):
     assert initialized["result"]["serverInfo"]["name"] == "ProofMesh", initialized
     tools = exchange({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     names = {tool["name"] for tool in tools["result"]["tools"]}
-    assert {"list_tasks", "claim_next_node", "submit_proof"} <= names, sorted(names)
-    tasks = exchange({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                      "params": {"name": "list_tasks", "arguments": {}}})
+    assert {"list_work", "claim_node", "submit_proof"} <= names, sorted(names)
+    tasks = exchange({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "list_work", "arguments": {"view": "tasks"}},
+    })
+    assert not tasks["result"].get("isError"), tasks
     text = tasks["result"]["content"][0]["text"]
     assert "even_sum_bound" in text, text[:200]
     return len(names)
 
 
-def run(engine, database_url, engine_python=None, bundle=None):
-    engine = Path(engine).expanduser().resolve()
-    if not (engine / "proofmesh" / "server.py").is_file():
-        raise SystemExit(f"{engine} is not a ProofMesh Engine checkout")
+def resolve_host_binary(host=None, engine=None):
+    exe_name = "pm-host.exe" if os.name == "nt" else "pm-host"
+    engine_path = None
+    if engine is not None:
+        engine_path = Path(engine).expanduser().resolve()
+        if not (engine_path / "rust" / "Cargo.toml").is_file():
+            raise SystemExit(
+                f"{engine_path} is not a ProofMesh Rust Engine checkout (missing rust/Cargo.toml)"
+            )
+    if host is not None:
+        host_path = Path(host).expanduser().resolve()
+        if not host_path.is_file():
+            raise SystemExit(f"pm-host binary not found: {host_path}")
+        return host_path
+    if engine_path is None:
+        raise SystemExit("pass --host PATH (or PROOFMESH_HOST_BIN) or --engine PATH (or PROOFMESH_ENGINE)")
+    for profile in ("debug", "release"):
+        candidate = engine_path / "rust" / "target" / profile / exe_name
+        if candidate.is_file():
+            return candidate
+    raise SystemExit(
+        f"pm-host binary not found under {engine_path / 'rust' / 'target'}; "
+        "build with `cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host` "
+        "or pass --host PATH"
+    )
+
+
+def build_host_env(database_url, schema, tokens_path, port, base_env=None):
+    env = dict(os.environ if base_env is None else base_env)
+    for key in CONFLICTING_HOST_ENV:
+        env.pop(key, None)
+    env.update(
+        PROOFMESH_DATABASE_URL=database_url,
+        PROOFMESH_RUST_BIND=f"127.0.0.1:{port}",
+        PROOFMESH_RUST_PG_SCHEMA=schema,
+        PROOFMESH_TOKENS_FILE=str(tokens_path),
+        PROOFMESH_CAPABILITIES="core",
+        PROOFMESH_RUST_BACKEND="mock",
+        PROOFMESH_RUST_PUBLIC_DASHBOARD="false",
+        RUST_LOG=env.get("RUST_LOG") or "error",
+    )
+    return env
+
+
+def write_tokens_file(path):
+    payload = json.dumps({TOKEN: {"member_id": "m1", "role": "planner", "roles": ["planner"]}})
+    if os.name == "nt":
+        path.write_text(payload, encoding="utf-8")
+        return
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+    except BaseException:
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
+        raise
+    path.chmod(0o600)
+
+
+def _validate_schema_name(schema):
+    if not SCHEMA_RE.fullmatch(schema):
+        raise ValueError(f"unexpected temporary schema name: {schema!r}")
+
+
+def seed_demo_task(database_url, schema):
+    _validate_schema_name(schema)
+    import psycopg
+
+    with psycopg.connect(database_url) as conn:
+        with conn.transaction():
+            conn.execute(f'SET LOCAL search_path TO "{schema}", public')
+            conn.execute(
+                "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, allowed_imports) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (
+                    "even_sum_bound",
+                    "Conjectures.Demo.EvenSumBound",
+                    "2 + 2 ≤ 8",
+                    '["Mathlib.Data.Nat.Prime.Basic"]',
+                    "lean",
+                    '["Mathlib.Data.Nat.Prime.Basic"]',
+                ),
+            )
+            conn.execute(
+                "INSERT INTO nodes(task_id, node_id, status, statement, imports) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (
+                    "even_sum_bound",
+                    "demo_root",
+                    "OPEN",
+                    "2 + 2 ≤ 8",
+                    '["Mathlib.Data.Nat.Prime.Basic"]',
+                ),
+            )
+
+
+def drop_schema(database_url, schema):
+    _validate_schema_name(schema)
+    import psycopg
+
+    with psycopg.connect(database_url) as conn:
+        with conn.transaction():
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def run(host=None, database_url=None, engine=None, bundle=None):
+    host_bin = resolve_host_binary(host=host, engine=engine)
     if not database_url:
         raise SystemExit("set PROOFMESH_E2E_DATABASE_URL or pass --database-url (PostgreSQL)")
     schema = "pm_e2e_" + secrets.token_hex(6)
     with tempfile.TemporaryDirectory(prefix="proofmesh-client-e2e-") as directory:
         temporary = Path(directory)
         tokens = temporary / "tokens.json"
-        tokens.write_text(json.dumps({TOKEN: {"member_id": "m1", "role": "planner", "roles": ["planner"]}}),
-                          encoding="utf-8")
-        if os.name != "nt":
-            tokens.chmod(0o600)
+        write_tokens_file(tokens)
         port = free_port()
-        log_path = temporary / "host.log"
-        with process_log(log_path) as log, subprocess.Popen(
-            [engine_python or sys.executable, "-u", "-m", "proofmesh.server",
-             "--db", database_url, "--db-schema", schema, "--seed-demo", "--verifier-backend", "mock",
-             "--host", "127.0.0.1", "--port", str(port), "--tokens-file", str(tokens),
-             "--no-public-dashboard"],
-            cwd=engine, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-        ) as host:
-            try:
-                health = wait_health(port, host, log_path)
-                entry = ["-I", str(bundle.resolve()), "mcp"] if bundle else ["-m", "proofmesh_client.stdio"]
-                command = [sys.executable, "-u", *entry, "--url", f"http://127.0.0.1:{port}/mcp", "--token", TOKEN]
-                with start_proxy(command) as exchange:
-                    count = smoke_proxy(exchange)
-                print(f"e2e ok: Host {health.get('version')} tools={count} task=even_sum_bound")
-            finally:
-                host.terminate()
-                wait_for_exit(host)
+        env = build_host_env(database_url, schema, tokens, port)
+        try:
+            migrate = subprocess.run(
+                [str(host_bin), "--migrate"],
+                cwd=host_bin.parent,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            if migrate.returncode != 0:
+                raise RuntimeError(
+                    f"pm-host --migrate exited with {migrate.returncode}:\n"
+                    f"{migrate.stdout}{migrate.stderr}"
+                )
+            seed_demo_task(database_url, schema)
+            log_path = temporary / "host.log"
+            with process_log(log_path) as log, subprocess.Popen(
+                [str(host_bin)],
+                cwd=host_bin.parent,
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            ) as host_proc:
+                try:
+                    health = wait_health(port, host_proc, log_path)
+                    entry = ["-I", str(bundle.resolve()), "mcp"] if bundle else ["-m", "proofmesh_client.stdio"]
+                    command = [sys.executable, "-u", *entry, "--url", f"http://127.0.0.1:{port}/mcp", "--token", TOKEN]
+                    with start_proxy(command) as exchange:
+                        count = smoke_proxy(exchange)
+                    print(f"e2e ok: Host {health.get('version')} tools={count} task=even_sum_bound")
+                finally:
+                    host_proc.terminate()
+                    wait_for_exit(host_proc)
+        finally:
+            with suppress(Exception):
+                drop_schema(database_url, schema)
     return 0
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default=os.getenv("PROOFMESH_HOST_BIN"),
+                        help="path to compiled pm-host binary (default: PROOFMESH_HOST_BIN)")
     parser.add_argument("--engine", default=os.getenv("PROOFMESH_ENGINE"),
-                        help="path to an Engine checkout (default: PROOFMESH_ENGINE)")
+                        help="path to a ProofMesh Rust Engine checkout (default: PROOFMESH_ENGINE)")
     parser.add_argument("--database-url", default=os.getenv("PROOFMESH_E2E_DATABASE_URL"),
                         help="PostgreSQL DSN (default: PROOFMESH_E2E_DATABASE_URL)")
-    parser.add_argument("--engine-python", default=os.getenv("PROOFMESH_E2E_PYTHON"),
-                        help="Python with psycopg for the Engine process")
     parser.add_argument("--bundle", type=Path, help="exercise a built client.pyz")
     parser.add_argument("--url", help="read-only MCP smoke on a deployment using PROOFMESH_TOKEN")
     args = parser.parse_args(argv)
@@ -214,11 +356,11 @@ def main(argv=None):
                     raise SystemExit(f"{method} failed")
             print("Host MCP reachable, tools:", len(reply["result"]["tools"]))
         return 0
-    if not args.engine:
-        parser.error("pass --engine PATH or set PROOFMESH_ENGINE")
+    if not (args.host or args.engine):
+        parser.error("pass --host PATH (or PROOFMESH_HOST_BIN) or --engine PATH (or PROOFMESH_ENGINE)")
     if not args.database_url:
         parser.error("pass --database-url or set PROOFMESH_E2E_DATABASE_URL")
-    return run(args.engine, args.database_url, args.engine_python, args.bundle)
+    return run(host=args.host, database_url=args.database_url, engine=args.engine, bundle=args.bundle)
 
 
 if __name__ == "__main__":
