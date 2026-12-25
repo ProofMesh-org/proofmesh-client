@@ -1,6 +1,6 @@
 # 研究项目与 `#725` 接入指引
 
-`proofmesh-client` 保持四条命令（`login`、`doctor`、`api`、`mcp`）和零第三方依赖，不新增独立报表封装或后台循环。参与 `#725`（Parity-Lab 1218）及同类研究项目时，直接使用现有 `api` 与 `mcp` 即可完成只读发现、预算受控的 MCP 代理及网页不可用时的同等降级操作。
+`proofmesh-client` 保持四条命令（`login`、`doctor`、`api`、`mcp`）和零第三方依赖，不新增独立报表封装或后台循环（`v3` 仅为分发渠道与目录名，当前客户端包版本为 `4.2.0`）。参与 `#725`（Parity-Lab 1218）及同类研究项目时，直接使用现有 `api` 与 `mcp` 即可完成只读发现、预算受控的 MCP 代理及网页不可用时的同等降级操作。
 
 ## 1. 读取项目目录（只读）
 
@@ -39,15 +39,15 @@ python -I client.pyz mcp \
 ## 3. gzip 压缩与 HTTP 429 行为
 
 - 客户端传输层（`http_transport.py`）对所有 `GET`/`POST` 自动发送 `Accept-Encoding: gzip` 并解压 `gzip` / `x-gzip` 响应（含错误响应体）。
-- 仅对白名单只读轮询接口在 `Retry-After` 为 1–2 秒且未超出本次超时时执行**至多一次**退避重试：
+- 仅对白名单只读轮询接口在 `Retry-After` 为 `1`–`2` 秒且未超出本次超时时执行**至多一次**退避重试：
   - REST `GET`：`/api/tasks`、`/api/tasks/<id>`、`/api/tasks/<id>/notes`、`/api/v4/projects`、`/api/v4/projects/<id>`、`/api/v4/projects/<id>/{work,deliveries,knowledge}[/<item>]`、`/api/dispatch/queue`、`/api/cluster/live`、`/api/leaderboard`、`/api/verifiers`。
   - MCP 只读工具：`list_work`、`inspect_task`、`search_knowledge`、`manage_lease(action="status"|"list")`、`replan_node(action="list")`、`task_notes(action="list")`、`notices(action="list")`（及对应 v4.1 兼容别名）。
 - 写入调用（如 `claim_node`、`decompose_node`、`submit_proof`、`update_node`、`manage_task`）绝不自动重放。
 - 收到 HTTP 429 时：
-  - 若响应体为 `{"error": "compression required"}`，`mcp` 返回 `-32013`（`data.error = "compression_required"`）并退还本次 `--max-calls` 计数，`api` / `doctor` 在 stderr 输出 `Host HTTP 429 (compression required)` 及 `Retry-After` 秒数（如有），便于与普通限流区分。
-  - 若为普通限流，只读 MCP 工具返回 `-32013`（附 `retry_after_seconds`）并退还本次计数。
+  - 若响应体为 `{"error": "compression required"}`，`mcp` 返回 `-32013`（`data.error = "compression_required"`，不附 `retry_after_seconds`）并退还本次 `--max-calls` 计数；`api` / `doctor` 在 stderr 输出 `Host HTTP 429 (compression required): check proxy forwarding of Accept-Encoding: gzip and response decoding`（不输出重试秒数），便于与普通限流区分。
+  - 若为普通限流，只读 MCP 工具返回 `-32013`（附 `retry_after_seconds`）并退还本次计数，其他 MCP 调用返回 `-32603`（`data.error = "rate_limited"`）；`api` / `doctor` 在 stderr 输出 `Host HTTP 429` 及 `; retry after <N>s`（当响应头含合法整数 `Retry-After` 时）。
 
 ## 4. 边界说明
 
-- 本仓库遵循 `AGENTS.md`，保留 4 条成员 CLI。运行时 `--project` 自动拦截参数未内置于 `mcp` 子命令。
+- 本仓库遵循 [AGENTS.md](../AGENTS.md)，保留 4 条成员 CLI。运行时 `--project` 自动拦截参数未内置于 `mcp` 子命令。
 - 服务端交付账本提交按 `/api/v4/projects` 契约通过 `api` 提交或另行适配。
