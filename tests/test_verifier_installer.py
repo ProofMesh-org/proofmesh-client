@@ -217,8 +217,10 @@ def test_format_maintenance_commands_posix_and_windows():
     "requested,existing,configured,is_dev,is_tty,answer,expected,expect_notice",
     [
         (True, False, False, False, False, "", True, True),
+        (False, False, False, False, False, "", False, False),
         (False, True, True, False, True, "", False, False),
         (False, False, False, True, False, "", False, False),
+        (None, False, False, True, False, "", False, False),
         (None, True, True, True, True, "y", False, False),
         (None, False, False, False, False, "", True, True),
         (None, False, True, False, False, "", False, False),
@@ -226,6 +228,8 @@ def test_format_maintenance_commands_posix_and_windows():
         (None, False, False, False, True, "", True, True),
         (None, False, False, False, True, "n", False, True),
         (None, False, False, False, True, "yes", True, True),
+        (None, False, True, False, True, "", True, True),
+        (None, False, True, False, True, " no ", False, True),
         (None, True, True, False, True, "", True, False),
         (None, True, True, False, True, "n", False, False),
     ],
@@ -246,32 +250,32 @@ def test_resolve_auto_upgrade_mode_matrix(
     )
     assert result is expected
     assert bool(notices) is expect_notice
+    if expect_notice:
+        assert "--no-auto-upgrade" in notices[0] and "-NoAutoUpgrade" in notices[0]
     if requested is None and not is_dev and is_tty:
         assert len(prompts) == 1
         assert "[Y/n]" in prompts[0]
+        if configured and not existing:
+            assert "当前使用固定版本" in prompts[0] and "回车" in prompts[0]
     else:
         assert not prompts
 
 
-def test_resolve_auto_upgrade_mode_rejects_dev_and_handles_eof():
+def test_resolve_auto_upgrade_mode_rejects_dev():
     with pytest.raises(ValueError, match="DEV"):
         vi.resolve_auto_upgrade_mode(True, existing_auto=False, is_dev=True, is_tty=False)
 
+
+@pytest.mark.parametrize("configured", [False, True])
+@pytest.mark.parametrize("existing", [False, True])
+def test_resolve_auto_upgrade_mode_defaults_to_yes_on_eof(configured, existing):
     def raise_eof(_prompt):
         raise EOFError
 
-    assert (
-        vi.resolve_auto_upgrade_mode(
-            None, existing_auto=True, is_dev=False, is_tty=True, prompt_fn=raise_eof
-        )
-        is True
-    )
-    assert (
-        vi.resolve_auto_upgrade_mode(
-            None, existing_auto=False, is_dev=False, is_tty=True, prompt_fn=raise_eof
-        )
-        is True
-    )
+    assert vi.resolve_auto_upgrade_mode(
+        None, existing_auto=existing, existing_configured=configured,
+        is_dev=False, is_tty=True, prompt_fn=raise_eof,
+    ) is True
 
 
 # ---------------------------------------------------------------------------
