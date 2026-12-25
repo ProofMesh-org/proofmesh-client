@@ -28,8 +28,10 @@ jobs:
           - os: macos-latest
             python: '3.11'
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install pytest
@@ -48,8 +50,10 @@ jobs:
   import-isolation:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
       - name: Report tracked client package size
@@ -57,14 +61,24 @@ jobs:
           report=$(python scripts/check_scope.py) || exit 1
           echo "$report"
           echo "$report" >> "$GITHUB_STEP_SUMMARY"
-      - name: Remote client must not import Engine modules
+      - name: Remote client must use stdlib only and never import Engine modules
         run: |
           python - <<'PY'
-          import sys
-          import proofmesh_client.stdio, proofmesh_client.cli, proofmesh_client.device_login, proofmesh_client.verifier_installer
+          import importlib, pathlib, sys
+          before = set(sys.modules)
+          for path in sorted(pathlib.Path("proofmesh_client").glob("*.py")):
+              if path.stem not in {"__main__", "bundle"}:
+                  name = "proofmesh_client" if path.stem == "__init__" else f"proofmesh_client.{path.stem}"
+                  importlib.import_module(name)
           leaked = sorted(m for m in sys.modules if m == "proofmesh" or m.startswith("proofmesh."))
-          assert not leaked, leaked
-          print("remote client import closure is Engine-free")
+          assert not leaked, f"Engine modules leaked: {leaked}"
+          allowed = {"proofmesh_client"} | sys.stdlib_module_names | set(sys.builtin_module_names)
+          third_party = sorted(
+              m for m in (set(sys.modules) - before)
+              if m.split(".", 1)[0] not in allowed
+          )
+          assert not third_party, f"non-stdlib modules imported: {third_party}"
+          print("remote client import closure is Engine-free and stdlib-only")
           PY
 
   engine-smoke:
@@ -83,62 +97,66 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/ProofMesh
-          ref: ff7e0eb2e5faaddbc4e914e8f45969ddd1ecc3f5
+          # Engine v4.2.1 main (advance to post-Wave-4 ProofMesh main SHA once merged)
+          ref: 42f7ba38ac8bab770290655664d4553bd2bb08de
           path: engine
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
       - run: python -m pip install 'psycopg[binary]>=3.2'
       - run: python -m proofmesh_client.bundle dist
-      - name: Client proxy against the pinned dev Engine
+      - name: Build pinned Rust pm-host binary
+        run: cargo build --locked --manifest-path engine/rust/Cargo.toml -p pm-host --bin pm-host
+      - name: Client proxy against the pinned Rust Engine Host
         env:
           PROOFMESH_E2E_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/proofmesh
-        run: python scripts/e2e_engine.py --engine engine --bundle dist/client.pyz
+        run: >-
+          python scripts/e2e_engine.py --engine engine
+          --host engine/rust/target/debug/pm-host --bundle dist/client.pyz
 
   participant-smoke:
     needs: [verify, import-isolation, engine-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/ProofMesh
-          ref: 595b83ec8a60ea915d27e42c3e66e82e1c77215b  # Engine #1145: participant-v3.3.1 + 780s drain compose
+          # Engine v4.2.1 main (participant-v3.4.0); advance to post-Wave-4 ProofMesh main SHA
+          # once ProofMesh merges lockstep compose.yml + --fallback-free e2e_participant.py.
+          ref: 42f7ba38ac8bab770290655664d4553bd2bb08de
           path: engine
-          persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          repository: ProofMesh-org/ProofMesh
-          ref: ff7e0eb2e5faaddbc4e914e8f45969ddd1ecc3f5
-          path: fallback
           persist-credentials: false
       - name: Resolve pinned independent ProofMesh-Verifier revision
         id: verifier
         run: |
           sha=$(jq -er '.verifier.commit | select(test("^[0-9a-f]{40}$"))' engine/tests/cross_repo/workbenches-v1.json)
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/ProofMesh-Verifier
           ref: ${{ steps.verifier.outputs.sha }}
           path: independent-verifier
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Install musl toolchain for static Linux pm-worker
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends musl-tools
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
         with:
           targets: x86_64-unknown-linux-musl
       # Stable promotion belongs to Engine after its production checks. A Client
@@ -170,10 +188,10 @@ jobs:
           cargo build --locked --manifest-path independent-verifier/Cargo.toml --bin pm-verifier-server
           image=$(awk '$1=="image:" {print $2}' engine/deploy/verifier/compose.yml)
           python engine/scripts/e2e_participant.py --host engine/rust/target/debug/pm-host \
-            --fallback fallback --client dist/client.pyz \
+            --client dist/client.pyz \
             --verifier-server independent-verifier/target/debug/pm-verifier-server \
             --image "$image"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'push'
         with:
           name: tested-dist
