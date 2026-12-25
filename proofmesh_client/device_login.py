@@ -29,6 +29,18 @@ from .verifier_installer import (
     WATCHTOWER_IMAGE,
 )
 
+
+class DeviceMismatch(ValueError):
+    """An existing credential is valid for the Host but not for this member/role."""
+
+
+def _reauthorize_hint(exc):
+    return (
+        f"{exc}；请重新运行安装并添加 --reauthorize（PowerShell 安装脚本为 -Reauthorize），"
+        "以重新授权并更新不匹配的旧凭据"
+    )
+
+
 VERIFIER_DEVICES = {"draft_verifier", "trusted_verifier"}
 VERIFIER_NOTICE = (
     "请使用菜单 4 通过 Docker 接入统一验证节点（默认验证草稿，管理员授权后自动接正式 L1）。"
@@ -244,7 +256,10 @@ def valid_device(url, path, member, role, expired=None):
         or identity.get("member_id") != member
         or not (role in granted or promoted)
     ):
-        raise ValueError(f"{path} 与当前身份不匹配")
+        if expired is not None:
+            # Snapshot the stale token so a later overwrite can reject concurrent edits.
+            expired[role] = token
+        raise DeviceMismatch(f"{path} 与当前身份不匹配")
     return True
 
 
@@ -263,12 +278,15 @@ def device_paths(args, url, install, roles):
             except ValueError:
                 cached_member = None
             if cached_member:
-                reused = {
-                    role: p
-                    for role in sorted(roles)
-                    if (p := folder / (role + ".token")).is_file()
-                    and valid_device(url, p, cached_member, role)
-                }
+                try:
+                    reused = {
+                        role: p
+                        for role in sorted(roles)
+                        if (p := folder / (role + ".token")).is_file()
+                        and valid_device(url, p, cached_member, role)
+                    }
+                except DeviceMismatch as exc:
+                    raise ValueError(_reauthorize_hint(exc)) from None
                 if len(reused) == len(roles):
                     print(f"已验证成员 {cached_member} 的现有设备凭据，跳过 GitHub 授权。")
                     return reused
@@ -316,11 +334,18 @@ def device_paths(args, url, install, roles):
         paths[role] = path
         if path.is_symlink() or (path.exists() and not install):
             raise ValueError(f"{path} 已存在，请另选路径")
-        if path.exists() and valid_device(url, path, member, role, expired):
-            extra = issued[role]
-            revoke_path = "/api/me/tokens/" + quote(extra["token_id"], safe="") + "/revoke"
-            request(url, revoke_path, extra["token"], b"{}")
-            continue
+        if path.exists():
+            try:
+                valid = valid_device(url, path, member, role, expired)
+            except DeviceMismatch as exc:
+                if not args.reauthorize:
+                    raise ValueError(_reauthorize_hint(exc)) from None
+                valid = False
+            if valid:
+                extra = issued[role]
+                revoke_path = "/api/me/tokens/" + quote(extra["token_id"], safe="") + "/revoke"
+                request(url, revoke_path, extra["token"], b"{}")
+                continue
         pending.append(role)
     if pending:
         for role in pending:
@@ -333,8 +358,15 @@ def device_paths(args, url, install, roles):
                 raise ValueError("Host 返回的设备凭据不匹配")
         for role in pending:
             try:
-                if role in expired and stdio.read_token_file(paths[role]) != expired[role]:
-                    raise ValueError("凭据文件已变化，请重新运行安装脚本")
+                if role in expired:
+                    current = None
+                    if not paths[role].is_symlink():
+                        try:
+                            current = stdio.read_token_file(paths[role])
+                        except ValueError:
+                            current = None
+                    if current != expired[role]:
+                        raise ValueError("凭据文件已变化，请重新运行安装脚本")
                 atomic_write(paths[role], issued[role]["token"] + "\n", replace=role in expired)
             except OSError as exc:
                 raise ValueError(
@@ -475,7 +507,11 @@ def add_login(commands):
     parser.add_argument("--url", required=True)
     parser.add_argument("--name", default="v3-" + uuid.uuid4().hex[:12])
     parser.add_argument("--token-out", type=Path)
-    parser.add_argument("--reauthorize", action="store_true", help="sign in again to switch GitHub accounts")
+    parser.add_argument(
+        "--reauthorize",
+        action="store_true",
+        help="sign in again to switch GitHub accounts or replace mismatched saved credentials",
+    )
     parser.add_argument(
         "--proxy",
         default=None,

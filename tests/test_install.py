@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from proofmesh_client import bundle, cli, device_login
-from fake_host import SETUP_TOKEN
+from fake_host import FakeHost, SETUP_TOKEN
 
 
 @pytest.fixture
@@ -941,3 +941,325 @@ def test_install_verifier_preserves_auto_upgrade_on_rerun(home, monkeypatch, cap
     assert "/var/run/docker.sock" not in out and "[Y/n]" not in out and "[y/N]" not in out
     assert any(c[-3:] == ["rm", "-sf", "watchtower"] for c in cmds)
     assert not auto_file.exists() and json.loads(meta_file.read_text())["auto_upgrade"] is False
+
+
+def _installed_tokens(home):
+    return {path.name: path for path in home.rglob("*.token")}
+
+
+def test_install_role_mismatch_guides_reauthorize_without_reuse(home, fake_host, capsys):
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 0
+        tokens = _installed_tokens(home)
+        planner, prover = tokens["planner.token"], tokens["prover.token"]
+        wrong = prover.read_text(encoding="utf-8").strip()
+        planner.write_text(wrong + "\n", encoding="utf-8")
+        host.requests.clear()
+        host.mcp_calls.clear()
+        host.mcp_auth.clear()
+        capsys.readouterr()
+        rc = cli.main(["login", "--url", host.origin, "--install", "3"])
+        captured = capsys.readouterr()
+    assert rc == 1
+    assert "--reauthorize" in captured.err
+    assert "与当前身份不匹配" in captured.err
+    assert wrong not in captured.out + captured.err
+    assert planner.read_text(encoding="utf-8").strip() == wrong
+    assert host.mcp_calls == [] and host.mcp_auth == []
+    assert [route for _, route, _ in host.requests] == ["/api/health"]
+
+
+def test_install_role_mismatch_after_authorization_guides_reauthorize(home, fake_host, capsys):
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 0
+        tokens = _installed_tokens(home)
+        planner, prover = tokens["planner.token"], tokens["prover.token"]
+        wrong = prover.read_text(encoding="utf-8").strip()
+        (planner.parent.parent / b"m2".hex()).mkdir()
+        planner.write_text(wrong + "\n", encoding="utf-8")
+        host.requests.clear()
+        host.mcp_calls.clear()
+        host.mcp_auth.clear()
+        capsys.readouterr()
+        rc = cli.main(["login", "--url", host.origin, "--install", "3"])
+        captured = capsys.readouterr()
+    assert rc == 1
+    assert "--reauthorize" in captured.err
+    assert "与当前身份不匹配" in captured.err
+    assert planner.read_text(encoding="utf-8").strip() == wrong
+    assert host.mcp_calls == [] and host.mcp_auth == []
+    assert any(route.endswith("/start") for _, route, _ in host.requests)
+    assert not any(route == "/mcp" for _, route, _ in host.requests)
+
+
+def test_reauthorize_overwrites_role_mismatched_planner_token(home, fake_host):
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 0
+        tokens = _installed_tokens(home)
+        planner, prover = tokens["planner.token"], tokens["prover.token"]
+        old_planner = planner.read_text(encoding="utf-8").strip()
+        prover_pat = prover.read_text(encoding="utf-8").strip()
+        reissued = "pmt_" + "r" * 24
+        host.device_pats["planner"]["token"] = reissued
+        planner.write_text(prover_pat + "\n", encoding="utf-8")
+        host.requests.clear()
+        host.mcp_auth.clear()
+        assert cli.main(["login", "--url", host.origin, "--install", "3", "--reauthorize"]) == 0
+        assert planner.read_text(encoding="utf-8").strip() == reissued
+        assert prover.read_text(encoding="utf-8").strip() == prover_pat
+        assert host.mcp_auth == ["Bearer " + reissued, "Bearer " + reissued]
+        assert "Bearer " + old_planner not in host.mcp_auth
+        assert "Bearer " + prover_pat not in host.mcp_auth
+
+
+def test_reauthorize_overwrites_multiple_mismatched_role_tokens(home, fake_host):
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 0
+        tokens = _installed_tokens(home)
+        planner, prover = tokens["planner.token"], tokens["prover.token"]
+        planner_pat = planner.read_text(encoding="utf-8").strip()
+        prover_pat = prover.read_text(encoding="utf-8").strip()
+        planner.write_text(prover_pat + "\n", encoding="utf-8")
+        prover.write_text(planner_pat + "\n", encoding="utf-8")
+        host.requests.clear()
+        host.mcp_auth.clear()
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3", "--reauthorize"]) == 0
+        assert planner.read_text(encoding="utf-8").strip() == planner_pat
+        assert prover.read_text(encoding="utf-8").strip() == prover_pat
+        assert host.mcp_auth == [
+            "Bearer " + planner_pat, "Bearer " + planner_pat,
+            "Bearer " + prover_pat, "Bearer " + prover_pat,
+        ]
+
+
+def test_reauthorize_preserves_valid_role_and_overwrites_mismatched_role(home, fake_host):
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 0
+        tokens = _installed_tokens(home)
+        planner, prover = tokens["planner.token"], tokens["prover.token"]
+        planner_pat = planner.read_text(encoding="utf-8").strip()
+        prover_pat = prover.read_text(encoding="utf-8").strip()
+        original_prover = prover.read_bytes()
+        planner.write_text(prover_pat + "\n", encoding="utf-8")
+        host.requests.clear()
+        host.mcp_auth.clear()
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3", "--reauthorize"]) == 0
+        assert planner.read_text(encoding="utf-8").strip() == planner_pat
+        assert prover.read_bytes() == original_prover
+        assert [route for _, route, _ in host.requests if route.endswith("/revoke")] == [
+            "/api/me/tokens/pat_prover/revoke"
+        ]
+        assert host.mcp_auth == [
+            "Bearer " + planner_pat, "Bearer " + planner_pat,
+            "Bearer " + prover_pat, "Bearer " + prover_pat,
+        ]
+
+
+def test_member_mismatched_token_guides_reauthorize_and_is_overwritten(home, fake_host, capsys):
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 0
+        tokens = _installed_tokens(home)
+        planner = tokens["planner.token"]
+        planner_pat = planner.read_text(encoding="utf-8").strip()
+        foreign = "pmt_" + "f" * 24
+        host.extra_pats[foreign] = {"member_id": "m2", "role": "planner"}
+        planner.write_text(foreign + "\n", encoding="utf-8")
+        host.requests.clear()
+        host.mcp_calls.clear()
+        host.mcp_auth.clear()
+        capsys.readouterr()
+        assert cli.main(["login", "--url", host.origin, "--install", "3"]) == 1
+        captured = capsys.readouterr()
+        assert "--reauthorize" in captured.err and "与当前身份不匹配" in captured.err
+        assert planner.read_text(encoding="utf-8").strip() == foreign
+        assert host.mcp_calls == [] and host.mcp_auth == []
+        assert not any(route == "/mcp" for _, route, _ in host.requests)
+        host.requests.clear()
+        host.mcp_auth.clear()
+        assert cli.main(["login", "--url", host.origin, "--install", "3", "--reauthorize"]) == 0
+        assert planner.read_text(encoding="utf-8").strip() == planner_pat
+        assert host.mcp_auth == ["Bearer " + planner_pat, "Bearer " + planner_pat]
+        assert "Bearer " + foreign not in host.mcp_auth
+
+
+def test_reauthorize_mismatch_does_not_overwrite_concurrently_changed_token(
+    home, fake_host, monkeypatch, capsys
+):
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 0
+        tokens = _installed_tokens(home)
+        planner, prover = tokens["planner.token"], tokens["prover.token"]
+        planner.write_text(prover.read_text(encoding="utf-8").strip() + "\n", encoding="utf-8")
+        external = "pmt_external_change"
+        original_valid_device = device_login.valid_device
+        changed = False
+
+        def valid_device_then_external_change(url, path, member, role, expired=None):
+            nonlocal changed
+            try:
+                return original_valid_device(url, path, member, role, expired)
+            finally:
+                if not changed and role == "planner":
+                    changed = True
+                    planner.write_text(external + "\n", encoding="utf-8")
+
+        monkeypatch.setattr(device_login, "valid_device", valid_device_then_external_change)
+        host.requests.clear()
+        host.mcp_auth.clear()
+        capsys.readouterr()
+        rc = cli.main(["login", "--url", host.origin, "--install", "3", "--reauthorize"])
+        captured = capsys.readouterr()
+    assert changed
+    assert rc == 1
+    assert "凭据文件已变化" in captured.err
+    assert planner.read_text(encoding="utf-8").strip() == external
+    assert host.mcp_auth == []
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "deleted",
+        "empty",
+        pytest.param("symlink", marks=pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")),
+    ],
+)
+def test_reauthorize_mismatch_rejects_stale_token_mutated_before_writeback(
+    mutation, home, fake_host, monkeypatch, tmp_path, capsys
+):
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 0
+        tokens = _installed_tokens(home)
+        planner, prover = tokens["planner.token"], tokens["prover.token"]
+        planner.write_text(prover.read_text(encoding="utf-8").strip() + "\n", encoding="utf-8")
+        external_target = tmp_path / "external.token"
+        external_target.write_text("pmt_external\n", encoding="utf-8")
+        original_valid_device = device_login.valid_device
+        mutated = False
+
+        def valid_device_then_mutate(url, path, member, role, expired=None):
+            nonlocal mutated
+            try:
+                return original_valid_device(url, path, member, role, expired)
+            finally:
+                if not mutated and role == "planner":
+                    mutated = True
+                    if mutation == "deleted":
+                        planner.unlink()
+                    elif mutation == "empty":
+                        planner.write_text("", encoding="utf-8")
+                    else:
+                        planner.unlink()
+                        planner.symlink_to(external_target)
+
+        monkeypatch.setattr(device_login, "valid_device", valid_device_then_mutate)
+        host.requests.clear()
+        host.mcp_auth.clear()
+        capsys.readouterr()
+        rc = cli.main(["login", "--url", host.origin, "--install", "3", "--reauthorize"])
+        captured = capsys.readouterr()
+    assert mutated
+    assert rc == 1
+    assert "凭据文件已变化" in captured.err
+    assert host.mcp_auth == []
+    if mutation == "deleted":
+        assert not planner.exists() and not planner.is_symlink()
+    elif mutation == "empty":
+        assert planner.read_text(encoding="utf-8") == ""
+    else:
+        assert planner.is_symlink()
+        assert external_target.read_text(encoding="utf-8") == "pmt_external\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
+@pytest.mark.parametrize("link_kind", ["token_file", "host_dir", "member_dir"])
+def test_reauthorize_rejects_symlinked_credential_paths(link_kind, home, tmp_path, capsys):
+    outside = tmp_path / f"outside_{link_kind}"
+    with FakeHost(roles=["planner"]) as host:
+        config_root = home / ".config/proofmesh"
+        host_dir = config_root / host.origin.encode().hex()
+        member_dir = host_dir / b"m1".hex()
+        token_path = member_dir / "planner.token"
+        if link_kind == "token_file":
+            assert cli.main(["login", "--url", host.origin, "--install", "3"]) == 0
+            capsys.readouterr()
+            token = token_path.read_text(encoding="utf-8").strip()
+            outside.write_bytes(token.encode() + b"\n")
+            token_path.unlink()
+            token_path.symlink_to(outside)
+            original = outside.read_bytes()
+        elif link_kind == "host_dir":
+            config_root.mkdir(parents=True)
+            outside.mkdir()
+            (outside / "sentinel.txt").write_text("keep-me", encoding="utf-8")
+            host_dir.symlink_to(outside, target_is_directory=True)
+            original = (outside / "sentinel.txt").read_bytes()
+        else:
+            host_dir.mkdir(parents=True)
+            outside.mkdir()
+            (outside / "sentinel.txt").write_text("keep-me", encoding="utf-8")
+            member_dir.symlink_to(outside, target_is_directory=True)
+            original = (outside / "sentinel.txt").read_bytes()
+        host.requests.clear()
+        host.mcp_auth.clear()
+        capsys.readouterr()
+        rc = cli.main(["login", "--url", host.origin, "--install", "3", "--reauthorize"])
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert host.mcp_auth == []
+        if link_kind == "token_file":
+            assert token_path.is_symlink()
+            assert outside.read_bytes() == original
+            assert token not in captured.out + captured.err
+        else:
+            assert (outside / "sentinel.txt").read_bytes() == original
+            assert sorted(p.name for p in outside.iterdir()) == ["sentinel.txt"]
+
+
+def test_reauthorize_keeps_promoted_trusted_verifier_pat(home, fake_host, monkeypatch):
+    device = {"member_id": "m1", "role": "draft_verifier", "token_id": "pat_v",
+              "token": "pmt_" + secrets.token_urlsafe(32)}
+    fake_host.device_pats = {"draft_verifier": device}
+    monkeypatch.setattr(device_login, "preflight_verifier", lambda url: None)
+    monkeypatch.setattr(device_login, "install_verifier", lambda url, path, auto_upgrade=None: None)
+    with fake_host as host:
+        args = ["login", "--url", host.origin, "--install", "4"]
+        assert cli.main(args) == 0
+        token_path = next(home.rglob("draft_verifier.token"))
+        original = token_path.read_bytes()
+        host.device_pats = {
+            "trusted_verifier": dict(device, role="trusted_verifier"),
+            "draft_verifier": {"member_id": "m1", "role": "draft_verifier",
+                               "token_id": "pat_new_draft",
+                               "token": "pmt_" + secrets.token_urlsafe(32)},
+        }
+        host.requests.clear()
+        assert cli.main(args + ["--reauthorize"]) == 0
+        assert token_path.read_bytes() == original
+        assert [route for _, route, _ in host.requests if route.endswith("/revoke")] == [
+            "/api/me/tokens/pat_new_draft/revoke"
+        ]
+        assert not any(route == "/mcp" for _, route, _ in host.requests)
+
+
+def test_token_out_existing_credential_is_not_overwritten_even_with_reauthorize(
+    home, fake_host, capsys
+):
+    target = home / "custom" / "prover.token"
+    target.parent.mkdir()
+    with fake_host as host:
+        args = ["login", "--url", host.origin, "--role", "prover", "--token-out", str(target)]
+        assert cli.main(args) == 0
+        original = target.read_text(encoding="utf-8").strip()
+        assert original == host.device_pats["prover"]["token"]
+        capsys.readouterr()
+        host.requests.clear()
+        assert cli.main(args + ["--reauthorize"]) == 1
+        captured = capsys.readouterr()
+        assert "已存在" in captured.err and "--token-out" in captured.err
+        assert target.read_text(encoding="utf-8").strip() == original
+        assert host.requests == []
+        fresh = home / "custom" / "fresh.token"
+        assert cli.main(["login", "--url", host.origin, "--role", "prover",
+                         "--token-out", str(fresh), "--reauthorize"]) == 0
+        assert fresh.read_text(encoding="utf-8").strip() == host.device_pats["prover"]["token"]

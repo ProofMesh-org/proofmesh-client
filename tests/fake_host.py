@@ -26,12 +26,16 @@ class FakeHost:
         self.device_pats = {role: {"member_id": "m1", "role": role, "token_id": "pat_" + role,
                                    "token": "pmt_" + role} for role in self.roles}
         self.device_roles = None
+        # Additional PATs accepted by /api/health but never issued by device/poll,
+        # so tests can model a file holding another member's or role's token.
+        self.extra_pats = {}
         self.draft_enroll = None
         self.tools_hash = "hash-1"
         self.tool_results = {}
         self.get_results = {}
         self.requests = []
         self.mcp_calls = []
+        self.mcp_auth = []
         self._server = None
         self._thread = None
         self._lock = threading.Lock()
@@ -72,6 +76,13 @@ class FakeHost:
                     for role, device in (owner.device_pats or {}).items():
                         if self.headers.get("Authorization") == "Bearer " + device["token"]:
                             payload = {"ok": True, "member_id": device["member_id"], "role": role}
+                            if "roles" in device:
+                                payload["roles"] = device["roles"]
+                            return self._send(200, payload)
+                    for token, device in (owner.extra_pats or {}).items():
+                        if self.headers.get("Authorization") == "Bearer " + token:
+                            payload = {"ok": True, "member_id": device.get("member_id", "m1"),
+                                       "role": device["role"]}
                             if "roles" in device:
                                 payload["roles"] = device["roles"]
                             return self._send(200, payload)
@@ -142,6 +153,8 @@ class FakeHost:
                         return self._send(200, {"worker_id": "draft1", "worker_alias": "draft-1234567890ab", "ready": True})
                     return self._send(401, {"error": "credential required"})
                 if path == "/mcp":
+                    with owner._lock:
+                        owner.mcp_auth.append(self.headers.get("Authorization"))
                     if not self._authorized():
                         return self._send(401, {"error": "credential required"})
                     if owner.mode == "rate_limit":
