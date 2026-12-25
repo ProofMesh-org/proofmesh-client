@@ -567,27 +567,30 @@ def test_01_first_install_up_failure_downs_and_cleans_next_files(tmp_path, monke
     _assert_no_next_files(tmp_path)
 
 
-def test_02_reinstall_pull_failure_t3_keeps_files_and_watchtower_untouched(tmp_path, monkeypatch):
+@pytest.mark.parametrize("timeout", [False, True])
+def test_02_reinstall_pull_failure_t3_keeps_files_and_watchtower_untouched(tmp_path, monkeypatch, timeout):
     tok = _make_token()
     s = _seed_prev(tmp_path, tok, auto=True)
     before = {
         p: (p.read_bytes(), p.stat().st_mode)
         for p in (s["compose"], s["overlay"], s["auto_file"], s["meta_file"])
     }
-    cmds = []
 
     def fake_run(argv, **kwargs):
-        cmds.append(argv)
         if argv[:3] == ["docker", "image", "inspect"]:
             return subprocess.CompletedProcess(argv, 1, "", "")
         if argv[-4:] == ["ps", "-a", "-q", "verifier"]:
             return subprocess.CompletedProcess(argv, 0, "", "")
-        if "pull" in argv:
+        if argv[-1] == "pull":
+            assert kwargs["timeout"] == vi.COMPOSE_PULL_TIMEOUT_S == 600
+            if timeout:
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
             raise subprocess.CalledProcessError(1, argv)
         raise AssertionError(f"unexpected: {argv}")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    with pytest.raises(ValueError, match="拉取 Verifier 镜像失败"):
+    reason = "超时（超过 600 秒）" if timeout else "失败"
+    with pytest.raises(ValueError, match="拉取 Verifier 镜像" + reason):
         vi.install_verifier(
             "https://example.org",
             s["token_path"],
@@ -595,9 +598,6 @@ def test_02_reinstall_pull_failure_t3_keeps_files_and_watchtower_untouched(tmp_p
             enroll_fn=_enroll_ok(),
             sleep_fn=lambda _: None,
         )
-    assert not any("rm" in c for c in cmds)
-    assert not any("up" in c for c in cmds)
-    assert not any("down" in c for c in cmds)
     for p, (data, mode) in before.items():
         assert p.read_bytes() == data and p.stat().st_mode == mode
     _assert_no_next_files(tmp_path)
