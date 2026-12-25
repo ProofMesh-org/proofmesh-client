@@ -133,7 +133,10 @@ def claim_window(name, arguments, response):
     name = resolve_tool(name, arguments)
     if name not in CLAIM_TOOLS or not request_succeeded(response):
         return None
-    data = tool_data(response)
+    return _claim_from_data(name, arguments, tool_data(response))
+
+
+def _claim_from_data(name, arguments, data):
     if name in DECOMPOSITION_TOOLS:
         data = data.get("kept_claim") if isinstance(data, dict) else None
     if not isinstance(data, dict) or data.get("dispatched") is False:
@@ -178,6 +181,51 @@ class LeaseTracker:
                     or digest_args([args.get("proof_body"), args.get("helpers", "")]) in self.verified.get(key, ()))
         return self.claims.get(key, {}).get("lease_epoch") == args["lease_epoch"] and verified
 
+    def _observe_glue_error(self, name, args, response):
+        # Native Host returns an MCP tool error after its inline wait expires.
+        # Only its job reference for this epoch can protect a lease on exit.
+        claim = self.claims.get(self.resolve_key(args))
+        if not claim or args.get("lease_epoch", claim["lease_epoch"]) != claim["lease_epoch"]:
+            return
+        result = response.get("result") if isinstance(response, dict) else None
+        if not isinstance(result, dict) or not result.get("isError"):
+            return
+        try:
+            text = result["content"][0]["text"]
+        except (IndexError, KeyError, TypeError):
+            return
+        if not isinstance(text, str):
+            return
+        match = re.match(r"glue verification pending \(job_id=(vj_[0-9a-f]{32}), lease_epoch=([0-9]+)\)", text)
+        if match and match[2] == str(claim["lease_epoch"]):
+            self.pending[match[1]] = (name, claim)
+            return
+        # Retrying the original split may return a terminal Lean rejection.
+        data = tool_data(response)
+        if isinstance(data, dict) and data.get("ok") is False and isinstance(data.get("job_id"), str):
+            self.pending.pop(data["job_id"], None)
+
+    def _settled_job(self, args, reply):
+        if reply.get("pending"):
+            return None
+        # Lookup by submission key returns the job ID in the reply.
+        job_id = args.get("job_id") or reply.get("job_id")
+        original = self.pending.pop(job_id, None) if isinstance(job_id, str) else None
+        result = reply.get("result")
+        if original is None or not isinstance(result, dict) or result.get("ok") is False:
+            return None
+        name, submitted = original
+        if name in DECOMPOSITION_TOOLS:
+            # A direct retry may already have transferred or released this lease.
+            current = self.claims.get(self.resolve_key(submitted))
+            if not current or current["lease_epoch"] != submitted["lease_epoch"]:
+                return None
+            # Job results wrap the outcome, committed receipts return it directly.
+            result = result.get("decomposition", result)
+            if not isinstance(result, dict) or result.get("status") not in ("DECOMPOSED", "VERIFIED"):
+                return None
+        return name, submitted, result
+
     def observe(self, name, args, response):
         if not isinstance(args, dict):
             return
@@ -187,27 +235,20 @@ class LeaseTracker:
             if isinstance(res, dict) and res.get("isError") and "retired" in json.dumps(res.get("content", "")).lower():
                 self.draft_retired = True
         if not request_succeeded(response):
+            if name in DECOMPOSITION_TOOLS:
+                self._observe_glue_error(name, args, response)
             return
-        if name in DECOMPOSITION_TOOLS:
-            # A rejected glue proof is a successful RPC but leaves the parent leased.
-            data = tool_data(response)
-            if not isinstance(data, dict) or data.get("ok") is False or data.get("pending"):
-                return
         if name == "report_failure" and args.get("release") is False:
             return
-        if name in ("verify_draft", "submit_proof", "get_verification_job"):
+        if name in (*DECOMPOSITION_TOOLS, "verify_draft", "submit_proof", "get_verification_job"):
             data = tool_data(response)
             if not isinstance(data, dict):
                 return
             if name == "get_verification_job":
-                if data.get("pending"):
+                settled = self._settled_job(args, data)
+                if settled is None:
                     return
-                job_id = args.get("job_id")
-                original = self.pending.pop(job_id, None) if isinstance(job_id, str) else None
-                if original is None:
-                    return
-                name, args = original
-                data = data.get("result") or {}
+                name, args, data = settled
             elif data.get("pending"):
                 claim = self.claims.get(self.resolve_key(args))
                 job_id = data.get("job_id")
@@ -215,7 +256,10 @@ class LeaseTracker:
                     # Bind a result polled later to the lease at enqueue time.
                     self.pending[job_id] = (name, {**claim, **args})
                 return
-            if not isinstance(data, dict) or not data.get("ok"):
+            if name in DECOMPOSITION_TOOLS:
+                if data.get("ok") is False:
+                    return
+            elif not data.get("ok"):
                 return
         key = self.resolve_key(args)
         current = self.claims.get(key)
@@ -227,7 +271,10 @@ class LeaseTracker:
                     self.receipts.add(digest_args(args))
                 self.claims.pop(key)
                 self.verified.pop(key, None)
-        claim = claim_window(name, args, response)
+        if name in DECOMPOSITION_TOOLS:
+            claim = _claim_from_data(name, args, data)
+        else:
+            claim = claim_window(name, args, response)
         if claim:
             key = self.key(claim)
             if self.claims.get(key) != claim:
@@ -472,7 +519,7 @@ def main(argv=None):
                 sys.stdout.buffer.flush()
     finally:
         submitting = {(leases.key(arguments), arguments.get("lease_epoch"))
-                      for name, arguments in leases.pending.values() if name == "submit_proof"}
+                      for name, arguments in leases.pending.values() if name in TERMINAL_TOOLS}
         for active_claim in leases.claims.values() if args.auto_release else ():
             if (leases.key(active_claim), active_claim["lease_epoch"]) in submitting:
                 continue

@@ -378,3 +378,60 @@ def test_auto_release_follows_retained_lease(fake_host, name, options, outcome, 
                     if m["params"]["name"] == "save_checkpoint"]
         assert [(r["node_id"], r["lease_epoch"]) for r in releases] == expected
         assert all(r["release"] is True and r["agent_id"] == "a1" for r in releases)
+
+
+@pytest.mark.parametrize(("settlement", "expected"), [
+    ("still_pending", []),
+    ("job_id", [("child", 1)]),
+    ("submission_id", [("child", 1)]),
+    ("failed", [("n1", 3)]),
+    ("retry_rejected", [("n1", 3)]),
+    ("retry_then_release", [("child", 1)]),
+    ("old_epoch", [("n1", 3)]),
+])
+def test_slow_decomposition_protects_parent_until_settlement(fake_host, settlement, expected):
+    job_id = "vj_" + "a" * 32
+    epoch = 2 if settlement == "old_epoch" else 3
+    fake_host.tool_errors["decompose_node"] = (
+        f"glue verification pending (job_id={job_id}, lease_epoch={epoch}). "
+        "Retry with the original parameters and submission_id, or poll get_verification_job"
+    )
+    submit = {"node_id": "n1", "lease_epoch": 3, "submission_id": "split", "agent_id": "a1"}
+    outcome = {"status": "DECOMPOSED", "kept_claim": {"node_id": "child", "lease_epoch": 1}}
+    with fake_host as host:
+        proc = _proxy(host.origin, "--auto-release")
+
+        def call(name, arguments):
+            return _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                "params": {"name": name, "arguments": arguments}})
+
+        try:
+            call("claim_node", {"agent_id": "a1"})
+            split = {**submit, "mode": "skeleton", "keep_hole": "h"}
+            assert call("decompose_node", split)["result"]["isError"]
+            if settlement == "retry_rejected":
+                host.tool_errors["decompose_node"] = json.dumps({"ok": False, "job_id": job_id})
+                call("decompose_node", split)
+            elif settlement != "old_epoch":
+                if settlement == "retry_then_release":
+                    host.tool_errors.pop("decompose_node")
+                    host.tool_results["decompose_node"] = outcome
+                    call("decompose_node", split)
+                    call("save_checkpoint", {"node_id": "child", "lease_epoch": 1, "release": True})
+                poll = {"job_id": job_id}
+                reply = {"job_id": job_id, "pending": settlement == "still_pending"}
+                if settlement == "submission_id":
+                    poll = {**submit, "operation": "submit_skeleton"}
+                    reply.update(status="succeeded", result=outcome)
+                elif settlement in ("job_id", "retry_then_release"):
+                    reply.update(status="DONE", result={"ok": True, "decomposition": outcome})
+                elif settlement == "failed":
+                    reply.update(status="DONE", result={"ok": False})
+                host.tool_results["get_verification_job"] = reply
+                call("get_verification_job", poll)
+        finally:
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
+        releases = [m["params"]["arguments"] for m in host.mcp_calls
+                    if m["params"]["name"] == "save_checkpoint"]
+        assert [(r["node_id"], r["lease_epoch"]) for r in releases] == expected
