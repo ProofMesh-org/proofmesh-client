@@ -15,7 +15,7 @@ python -I dist/client.pyz --version
 sh -n dist/install.sh
 ```
 
-范围检查统计 HEAD 下所有受跟踪的客户端包文件 Git blob，包含安装器、脚本、空行和数据。以 2849eef 的 6,256 行为基准报告有符号行数差值。包总行数超过 1,800 行时给出警告，供审查评估。读取或检查错误仍使检查失败。禁止将运行时逻辑移到开发脚本绕开检查。架构边界见 AGENTS.md。
+范围检查默认统计工作区中所有受跟踪文件（含安装器、脚本、空行和数据；传 `--head` 可对照 HEAD Git blob），以 2849eef 的 6,256 行为基准报告有符号行数差值，并对 `proofmesh_client/`、`proofmesh_build/`、`scripts/`、`tests/` 目录上限与包内单文件 550 行上限执行硬门禁（超限或读取错误均返回退出码 1）。禁止将运行时逻辑移到开发脚本绕开检查。架构边界见 AGENTS.md。
 
 CI 的 engine-smoke 使用 PostgreSQL 16 和固定提交的 v4 Rust Engine（`pm-host`），后端为 mock。设置 PROOFMESH_E2E_DATABASE_URL 并安装 psycopg 后运行
 `python scripts/e2e_engine.py --host PATH/TO/pm-host --bundle dist/client.pyz`（或 `--engine PATH` 使用已构建的 `pm-host`）。
