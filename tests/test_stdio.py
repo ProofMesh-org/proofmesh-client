@@ -39,9 +39,12 @@ def _call(proc, message):
     return json.loads(line)
 
 
+def ok_json(payload):
+    return {"result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}
+
+
 def test_claim_window_and_lease_tracker():
-    response = {"result": {"content": [{"type": "text", "text": json.dumps(
-        {"node_id": "n1", "lease_epoch": 4, "dispatched": True})}]}}
+    response = ok_json({"node_id": "n1", "lease_epoch": 4, "dispatched": True})
     claim = claim_window("claim_node", {"agent_id": "a1"}, response)
     assert claim == {"node_id": "n1", "lease_epoch": 4, "agent_id": "a1"}
     tracker = LeaseTracker()
@@ -167,23 +170,26 @@ def test_local_db_mode_is_not_shipped():
     assert "unrecognized arguments" in result.stderr or "required" in result.stderr
 
 
-def test_proxy_does_not_auto_release_a_pending_submission(fake_host):
-    fake_host.tool_results["submit_proof"] = {"pending": True, "job_id": "test-job"}
+def _submit_and_close(fake_host, name, **fields):
+    args = {"agent_id": "a1", "node_id": "n1", "lease_epoch": 3, **fields}
     with fake_host as host:
         proc = _proxy(host.origin, "--auto-release")
-        _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                     "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}})
-        reply = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                             "params": {"name": "submit_proof", "arguments": {
-                                 "agent_id": "a1", "node_id": "n1", "lease_epoch": 3,
-                                 "submission_id": "s1", "proof_body": "by trivial"}}})
-        assert reply["result"]
-        proc.stdin.close()
-        proc.wait(timeout=10)
-        releases = [message for message in host.mcp_calls
-                    if message.get("method") == "tools/call"
-                    and (message.get("params") or {}).get("name") == "save_checkpoint"]
-        assert not releases
+        try:
+            _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}})
+            reply = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                 "params": {"name": name, "arguments": args}})
+            assert reply["result"]
+        finally:
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
+        return [m["params"]["arguments"] for m in host.mcp_calls
+                if (m.get("params") or {}).get("name") == "save_checkpoint"]
+
+
+def test_proxy_does_not_auto_release_a_pending_submission(fake_host):
+    fake_host.tool_results["submit_proof"] = {"pending": True, "job_id": "test-job"}
+    assert not _submit_and_close(fake_host, "submit_proof", submission_id="s1", proof_body="by trivial")
 
 
 def test_proxy_reads_a_private_token_file(tmp_path, fake_host):
@@ -224,7 +230,7 @@ def test_async_verification_and_exact_submit_retry(fake_host, ok):
             call("claim_node", {"agent_id": "a1"})
             call("verify_draft", args)
             assert call("submit_proof", submit)["error"]["code"] == -32010
-            host.tool_results["get_verification_job"] = {"pending": False, "result": {"ok": ok}}
+            host.tool_results["get_verification_job"] = {"status": "DONE", "pending": False, "result": {"ok": ok}}
             call("get_verification_job", {"job_id": "draft"})
             if ok:
                 assert "result" in call("submit_proof", submit)
@@ -279,50 +285,29 @@ def test_retired_exploration_and_toolkit_tools_removed():
 
 def test_submit_refinement_and_skeleton_commit_decomposition_and_auto_release(fake_host):
     tracker = LeaseTracker()
-    claim_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
-        {"node_id": "n1", "lease_epoch": 5, "dispatched": True})}]}}
-    tracker.observe("claim_node", {"agent_id": "a1"}, claim_reply)
+    tracker.observe("claim_node", {"agent_id": "a1"}, ok_json({"node_id": "n1", "lease_epoch": 5, "dispatched": True}))
 
     # Direct McpDecompositionOutcome::Rejected keeps parent lease intact and tracks no child.
-    rejected_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
-        {"ok": False, "error": "rejected"})}]}}
-    tracker.observe("decompose_node", {"mode": "refinement", "agent_id": "a1", "node_id": "n1", "lease_epoch": 5}, rejected_reply)
+    parent = {"mode": "refinement", "agent_id": "a1", "node_id": "n1", "lease_epoch": 5}
+    tracker.observe("decompose_node", parent, ok_json({"ok": False, "error": "rejected"}))
     assert tracker.claims == {("a1", "n1"): {"node_id": "n1", "lease_epoch": 5, "agent_id": "a1"}}
 
     # Direct sync CommitDecompositionOutcome (real wire shape: status="DECOMPOSED", NO "ok" key).
-    decomposed_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
-        {"node_id": "n1", "status": "DECOMPOSED", "kept_claim": {"node_id": "n1_c1", "lease_epoch": 6}})}]}}
-    tracker.observe("decompose_node", {"mode": "refinement", "agent_id": "a1", "node_id": "n1", "lease_epoch": 5}, decomposed_reply)
+    decomposed = {"node_id": "n1", "status": "DECOMPOSED", "kept_claim": {"node_id": "n1_c1", "lease_epoch": 6}}
+    tracker.observe("decompose_node", parent, ok_json(decomposed))
     assert ("a1", "n1") not in tracker.claims
     assert tracker.claims[("a1", "n1_c1")] == {"node_id": "n1_c1", "lease_epoch": 6, "agent_id": "a1"}
 
     # End-to-end proxy: sync submit_refinement with kept_claim causes --auto-release to release n1_c1.
-    fake_host.tool_results["decompose_node"] = {
-        "node_id": "n1", "status": "DECOMPOSED", "kept_claim": {"node_id": "n1_c1", "lease_epoch": 6}
-    }
-    with fake_host as host:
-        proc = _proxy(host.origin, "--auto-release")
-        try:
-            _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                         "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}})
-            _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                         "params": {"name": "decompose_node", "arguments": {
-                             "mode": "refinement", "agent_id": "a1", "node_id": "n1", "lease_epoch": 3}}})
-        finally:
-            proc.stdin.close()
-            assert proc.wait(timeout=10) == 0
-        releases = [m["params"]["arguments"] for m in host.mcp_calls
-                    if (m.get("params") or {}).get("name") == "save_checkpoint"]
-        assert len(releases) == 1
-        assert releases[0]["node_id"] == "n1_c1"
-        assert releases[0]["lease_epoch"] == 6
-        assert releases[0]["release"] is True
+    fake_host.tool_results["decompose_node"] = decomposed
+    releases = _submit_and_close(fake_host, "decompose_node", mode="refinement")
+    assert len(releases) == 1
+    assert releases[0]["node_id"] == "n1_c1"
+    assert releases[0]["lease_epoch"] == 6
+    assert releases[0]["release"] is True
 
 
 def test_async_decomposition_and_870_receipt_settlement(fake_host):
-    def ok_json(payload):
-        return {"result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}
-
     tracker = LeaseTracker()
     tracker.observe("claim_node", {"agent_id": "a1"}, ok_json({"node_id": "n1", "lease_epoch": 5, "dispatched": True}))
 
@@ -390,18 +375,7 @@ def test_async_decomposition_and_870_receipt_settlement(fake_host):
 
     # Proxy must NOT auto-release a pending submit_refinement or submit_skeleton job on exit.
     fake_host.tool_results["decompose_node"] = {"pending": True, "job_id": "job-async-decomp"}
-    with fake_host as host:
-        proc = _proxy(host.origin, "--auto-release")
-        try:
-            _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                         "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}})
-            _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                         "params": {"name": "decompose_node", "arguments": {
-                             "mode": "refinement", "agent_id": "a1", "node_id": "n1", "lease_epoch": 3}}})
-        finally:
-            proc.stdin.close()
-            assert proc.wait(timeout=10) == 0
-        assert not any((m.get("params") or {}).get("name") == "save_checkpoint" for m in host.mcp_calls)
+    assert not _submit_and_close(fake_host, "decompose_node", mode="refinement")
 
 
 def test_v4_planner_budget_and_blocked_calls_do_not_inflate_count(fake_host):
@@ -435,8 +409,7 @@ def test_v4_planner_budget_and_blocked_calls_do_not_inflate_count(fake_host):
 
 def test_verify_draft_not_configured_unblocks_final_submit():
     tracker = LeaseTracker()
-    claim_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
-        {"node_id": "n1", "lease_epoch": 5, "dispatched": True})}]}}
+    claim_reply = ok_json({"node_id": "n1", "lease_epoch": 5, "dispatched": True})
     tracker.observe("claim_node", {"agent_id": "a1"}, claim_reply)
     submit = {"agent_id": "a1", "node_id": "n1", "lease_epoch": 5,
               "submission_id": "sub-1", "proof_body": "by decide", "mode": "final"}
@@ -499,8 +472,7 @@ def test_v4_orthogonal_tools_budget_and_lease_tracking(fake_host):
 
 def test_v4_submit_proof_draft_and_retired_draft_unblocks_final_submit():
     tracker = LeaseTracker()
-    claim_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
-        {"node_id": "n1", "lease_epoch": 5, "dispatched": True})}]}}
+    claim_reply = ok_json({"node_id": "n1", "lease_epoch": 5, "dispatched": True})
     tracker.observe("claim_node", {"agent_id": "a1"}, claim_reply)
     submit = {"agent_id": "a1", "node_id": "n1", "lease_epoch": 5,
               "submission_id": "sub-1", "proof_body": "by decide", "mode": "final"}
@@ -516,8 +488,7 @@ def test_v4_submit_proof_draft_and_retired_draft_unblocks_final_submit():
     assert not tracker.allow_submit({**submit, "lease_epoch": 99})
 
     # Canonical decompose_node(mode="skeleton") tracks kept_claim like submit_skeleton.
-    skel_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
-        {"ok": True, "kept_claim": {"node_id": "n1_child", "lease_epoch": 6}})}]}}
+    skel_reply = ok_json({"ok": True, "kept_claim": {"node_id": "n1_child", "lease_epoch": 6}})
     tracker.observe("decompose_node", {"mode": "skeleton", "agent_id": "a1", "node_id": "n1", "lease_epoch": 5}, skel_reply)
     assert ("a1", "n1") not in tracker.claims
     assert tracker.claims[("a1", "n1_child")]["lease_epoch"] == 6
@@ -526,8 +497,7 @@ def test_v4_submit_proof_draft_and_retired_draft_unblocks_final_submit():
 def test_claim_without_agent_id_tracks_claimed_by_across_explicit_and_implicit_calls(fake_host):
     # Regression: claim_node without agent_id receives claimed_by from Host; both
     # explicit agent_id=claimed_by and implicit (omitted) agent_id must match the lease.
-    claim_reply = {"result": {"content": [{"type": "text", "text": json.dumps(
-        {"node_id": "n1", "lease_epoch": 7, "dispatched": True, "claimed_by": "member-1"})}]}}
+    claim_reply = ok_json({"node_id": "n1", "lease_epoch": 7, "dispatched": True, "claimed_by": "member-1"})
     assert claim_window("claim_node", {}, claim_reply) == {
         "node_id": "n1", "lease_epoch": 7, "agent_id": "member-1",
     }
@@ -537,7 +507,7 @@ def test_claim_without_agent_id_tracks_claimed_by_across_explicit_and_implicit_c
     assert tracker.claims[("member-1", "n1")]["lease_epoch"] == 7
 
     # Draft verified without agent_id unlocks final submit with explicit agent_id=claimed_by
-    ok_reply = {"result": {"content": [{"type": "text", "text": json.dumps({"ok": True})}]}}
+    ok_reply = ok_json({"ok": True})
     tracker.observe("submit_proof", {"mode": "draft", "node_id": "n1", "proof_body": "by decide"}, ok_reply)
     assert tracker.allow_submit({
         "node_id": "n1", "agent_id": "member-1", "lease_epoch": 7,
@@ -643,3 +613,45 @@ def test_session_close_skips_only_the_pending_submission_epoch(monkeypatch):
     assert len(requests) == 1
     assert requests[0]["node_id"] == "n2"
     assert requests[0]["lease_epoch"] == 5 and requests[0]["release"] is True
+
+
+@pytest.mark.parametrize("mode,operation", [
+    ("final", "submit_proof"), ("skeleton", "submit_skeleton"), ("refinement", "submit_refinement")])
+@pytest.mark.parametrize("status", ["queued", "running", "not_found", "succeeded", "failed", "rejected", "offline", "reclaim", None])
+@pytest.mark.parametrize("retry", [False, True])
+def test_auto_release_after_uncertain_submission(monkeypatch, mode, operation, status, retry):
+    session = _session(auto_release=True)
+    claim = {"agent_id": "a", "node_id": "n", "lease_epoch": 3}
+    session.leases.claims["a", "n"] = claim
+    calls = []
+
+    def remote(url, token, message, timeout=None):
+        calls.append(message["params"])
+        if calls[-1]["name"] == name:
+            assert session.leases.pending
+            if status == "rejected" or len(calls) > 1:
+                return {"result": {"isError": True}}, {"tools_hash": None}
+            raise ConnectionRefusedError() if status == "offline" else stdio.IncompleteRead(b"")
+        return ok_json({"status": status}), {}
+
+    monkeypatch.setattr(stdio, "remote", remote)
+    name = "submit_proof" if mode == "final" else "decompose_node"
+    args = dict(claim, mode=mode, submission_id="s", helpers="private")
+    request = {"method": "tools/call", "id": 1, "params": {"name": name, "arguments": args}}
+    reply, _ = session.process_message(request)
+    if status != "rejected":
+        assert reply["error"]["code"] == -32603
+    if retry:
+        session.process_message(request)  # A rejected replay cannot cancel the earlier unknown write.
+    if status == "reclaim":
+        session.leases.observe("claim_node", claim, ok_json(dict(claim, lease_epoch=4)))
+    session.close()
+    expected = [request["params"]] * (2 if retry else 1)
+    if status not in ("rejected", "offline", "reclaim"):
+        expected.append({"name": "get_verification_job", "arguments": dict(claim, operation=operation, submission_id="s")})
+    if status in ("failed", "rejected", "offline", "reclaim"):
+        release = calls.pop()
+        assert release["name"] == "save_checkpoint"
+        assert release["arguments"]["lease_epoch"] == (4 if status == "reclaim" else 3)
+    assert calls == expected
+    assert bool(session.leases.claims) == (status != "succeeded")
