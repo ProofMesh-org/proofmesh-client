@@ -29,6 +29,7 @@ class FakeHost:
         self.draft_enroll = None
         self.tools_hash = "hash-1"
         self.tool_results = {}
+        self.tool_errors = {}
         self.get_results = {}
         self.requests = []
         self.mcp_calls = []
@@ -168,7 +169,10 @@ class FakeHost:
                 elif method == "tools/call":
                     params = message.get("params") or {}
                     name = params.get("name")
-                    if name in owner.tool_results:
+                    if name in owner.tool_errors:
+                        reply = {"jsonrpc": "2.0", "id": message.get("id"), "result": {
+                            "isError": True, "content": [{"type": "text", "text": owner.tool_errors[name]}]}}
+                    elif name in owner.tool_results:
                         reply = {"jsonrpc": "2.0", "id": message.get("id"), "result": {
                             "content": [{"type": "text", "text": json.dumps(owner.tool_results[name])}]}}
                     elif name == "claim_node":
