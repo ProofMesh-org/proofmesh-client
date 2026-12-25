@@ -237,16 +237,11 @@ def test_format_maintenance_commands_posix_and_windows():
 def test_resolve_auto_upgrade_mode_matrix(
     requested, existing, configured, is_dev, is_tty, answer, expected, expect_notice
 ):
-    notices = []
-    prompts = []
+    notices, prompts = [], []
     result = vi.resolve_auto_upgrade_mode(
-        requested,
-        existing_auto=existing,
-        existing_configured=configured,
-        is_dev=is_dev,
-        is_tty=is_tty,
+        requested, existing_auto=existing, existing_configured=configured,
+        is_dev=is_dev, is_tty=is_tty, notice_fn=notices.append,
         prompt_fn=lambda q: (prompts.append(q), answer)[1],
-        notice_fn=notices.append,
     )
     assert result is expected
     assert bool(notices) is expect_notice

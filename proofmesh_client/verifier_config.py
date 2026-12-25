@@ -91,10 +91,9 @@ def resolve_auto_upgrade_mode(
         except EOFError:
             answer = ""
         return answer not in ("n", "no")
-    if requested is None:
-        auto = False if is_dev else (bool(existing_auto) if existing_configured else True)
-    else:
-        auto = bool(requested)
+    auto = bool(requested)
+    if requested is None and not is_dev:
+        auto = bool(existing_auto) if existing_configured else True
     if auto and notice_fn:
         notice_fn(AUTO_NOTICE)
     return auto
