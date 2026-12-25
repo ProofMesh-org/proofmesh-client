@@ -97,7 +97,7 @@ def test_pending_drafts_expire_with_their_lease(release):
     pending = ok_json({"pending": True, "job_id": "new"})
     tracker.observe("submit_proof", dict(submit, mode="draft"), pending)
     tracker.observe("submit_proof", dict(submit, mode="draft", helpers="changed"), pending)
-    lookup = dict(claim, lease_epoch=4, operation="verify_draft", submission_id="d")
+    lookup = dict(claim, lease_epoch=4, operation=stdio.receipt_operation("submit_proof", draft), submission_id="d")
     tracker.observe("get_verification_job", lookup, settled)
     assert tracker.allow_submit(submit)
     assert not tracker.allow_submit(dict(submit, helpers="changed"))
@@ -178,7 +178,7 @@ def test_proxy_maps_maintenance_and_upgrade(fake_host):
 def test_proxy_budget_blocks_only_budgeted_tools(fake_host):
     with fake_host as host, _tool_proxy(host.origin, "--max-calls", "1") as call:
         assert call("claim_node", {"agent_id": "a1"})["result"]
-        assert call("verify_draft", {}, 2)["error"]["code"] == -32010
+        assert call("submit_proof", {"mode": "draft"}, 2)["error"]["code"] == -32010
 
 
 def test_proxy_auto_releases_a_claim_on_exit(fake_host):
@@ -243,13 +243,13 @@ def test_proxy_reads_a_private_token_file(tmp_path, fake_host):
 def test_async_verification_and_exact_submit_retry(fake_host, ok):
     args = {"node_id": "n1", "agent_id": "a1", "proof_body": "by trivial"}
     submit = {**args, "lease_epoch": 3, "submission_id": "test-submit"}
-    fake_host.tool_results.update(verify_draft={"pending": True, "job_id": "draft"},
+    fake_host.tool_results.update(submit_proof_draft={"pending": True, "job_id": "draft"},
                                   submit_proof={"pending": True, "job_id": "submit"})
 
     with fake_host as host:
         with _tool_proxy(host.origin, "--max-calls", "2", "--auto-release") as call:
             call("claim_node", {"agent_id": "a1"})
-            call("verify_draft", args)
+            call("submit_proof", dict(args, mode="draft"))
             assert call("submit_proof", submit)["error"]["code"] == -32010
             host.tool_results["get_verification_job"] = {"status": "DONE", "pending": False, "result": {"ok": ok}}
             call("get_verification_job", {"job_id": "draft"})
@@ -269,7 +269,7 @@ def test_refused_calls_refund_budget_and_tools_change_notifies(fake_host):
         request = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                    "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}}
         host.mode = "rate_limit"
-        query = {**request, "params": {"name": "list_tasks", "arguments": {}}}
+        query = {**request, "params": {"name": "list_work", "arguments": {"view": "tasks"}}}
         assert _call(proc, query)["error"]["code"] == -32013
         for mode, code in [("maintenance", -32012), ("upgrade", -32011)]:
             host.mode = mode
@@ -294,7 +294,7 @@ def test_retired_exploration_and_toolkit_tools_removed():
     assert not (retired & set(BUDGETED_TOOLS))
 
 
-def test_submit_refinement_and_skeleton_commit_decomposition_and_auto_release(fake_host):
+def test_refinement_keeps_child_for_auto_release(fake_host):
     tracker = LeaseTracker()
     tracker.observe("claim_node", {"agent_id": "a1"}, ok_json({"node_id": "n1", "lease_epoch": 5, "dispatched": True}))
 
@@ -309,7 +309,7 @@ def test_submit_refinement_and_skeleton_commit_decomposition_and_auto_release(fa
     assert ("a1", "n1") not in tracker.claims
     assert tracker.claims[("a1", "n1_c1")] == {"node_id": "n1_c1", "lease_epoch": 6, "agent_id": "a1"}
 
-    # End-to-end proxy: sync submit_refinement with kept_claim causes --auto-release to release n1_c1.
+    # End-to-end proxy: sync refinement with kept_claim causes --auto-release to release n1_c1.
     fake_host.tool_results["decompose_node"] = decomposed
     releases = _submit_and_close(fake_host, "decompose_node", mode="refinement")
     assert len(releases) == 1
@@ -323,7 +323,7 @@ def test_async_decomposition_and_870_receipt_settlement(fake_host, generated):
     tracker = LeaseTracker()
     tracker.observe("claim_node", {"agent_id": "a1"}, ok_json({"node_id": "n1", "lease_epoch": 5, "dispatched": True}))
 
-    # Pending submit_refinement captures server-generated submission_id for #870 lookup.
+    # Pending refinement captures server-generated submission_id for #870 lookup.
     tracker.observe(
         "decompose_node",
         {"mode": "refinement", "agent_id": "a1", "node_id": "n1", "lease_epoch": 5},
@@ -340,7 +340,7 @@ def test_async_decomposition_and_870_receipt_settlement(fake_host, generated):
     # #870 receipt-only get_verification_job (job_id=None, looked up via submission_id tuple).
     tracker.observe(
         "get_verification_job",
-        {"operation": "submit_refinement", "node_id": "n1", "lease_epoch": 5, "submission_id": "srv-sub-1"},
+        {"operation": stdio.receipt_operation("decompose_node", {"mode": "refinement"}), "node_id": "n1", "lease_epoch": 5, "submission_id": "srv-sub-1"},
         ok_json({
             "status": "succeeded",
             "pending": False,
@@ -389,7 +389,7 @@ def test_async_decomposition_and_870_receipt_settlement(fake_host, generated):
     assert tracker.allow_submit(submit_args)
     assert not tracker.allow_submit(dict(submit_args, proof_body="different"))
 
-    # Proxy must NOT auto-release a pending submit_refinement or submit_skeleton job on exit.
+    # Proxy must NOT auto-release a pending decomposition on exit.
     fake_host.tool_results["decompose_node"] = {"pending": True, "job_id": "job-async-decomp"}
     assert not _submit_and_close(fake_host, "decompose_node", mode="refinement")
 
@@ -450,8 +450,8 @@ def test_v4_orthogonal_tools_budget_and_lease_tracking(fake_host):
 
 
 @pytest.mark.parametrize("reason", [
-    "verify_draft has been retired on this Host",
-    "external verifier is not configured for verify_draft",
+    "built-in draft queue retired",
+    "external verifier is not configured for " + stdio.receipt_operation("submit_proof", {"mode": "draft"}),
 ])
 def test_v4_submit_proof_draft_and_retired_draft_unblocks_final_submit(reason):
     tracker = LeaseTracker()
@@ -470,7 +470,7 @@ def test_v4_submit_proof_draft_and_retired_draft_unblocks_final_submit(reason):
     assert not tracker.allow_submit({**submit, "proof_body": "   "})
     assert not tracker.allow_submit({**submit, "lease_epoch": 99})
 
-    # Canonical decompose_node(mode="skeleton") tracks kept_claim like submit_skeleton.
+    # Canonical decompose_node(mode="skeleton") tracks kept_claim.
     skel_reply = ok_json({"ok": True, "kept_claim": {"node_id": "n1_child", "lease_epoch": 6}})
     tracker.observe("decompose_node", {"mode": "skeleton", "agent_id": "a1", "node_id": "n1", "lease_epoch": 5}, skel_reply)
     assert ("a1", "n1") not in tracker.claims
@@ -578,13 +578,13 @@ def test_session_preserves_http_error_and_observes_failed_tools(monkeypatch):
     monkeypatch.setattr(stdio, "remote", fail)
     monkeypatch.setattr(session.leases, "observe", lambda *args: observed.append(args))
     request = {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
-               "params": {"name": "verify_draft", "arguments": {}}}
+               "params": {"name": "submit_proof", "arguments": {"mode": "draft"}}}
     reply, notify = session.process_message(request)
     assert not notify
     assert reply["id"] == 9
     assert reply["error"]["data"] == {"http_status": 403, "error": "forbidden"}
     assert body.closed
-    assert observed == [("verify_draft", {}, reply)]
+    assert observed == [("submit_proof", {"mode": "draft"}, reply)]
 
 
 def test_session_close_skips_only_the_pending_submission_epoch(monkeypatch):
@@ -610,11 +610,10 @@ def test_session_close_skips_only_the_pending_submission_epoch(monkeypatch):
     assert requests[0]["lease_epoch"] == 5 and requests[0]["release"] is True
 
 
-@pytest.mark.parametrize("mode,operation", [
-    ("final", "submit_proof"), ("skeleton", "submit_skeleton"), ("refinement", "submit_refinement")])
+@pytest.mark.parametrize("mode", ["final", "skeleton", "refinement"])
 @pytest.mark.parametrize("status", ["queued", "running", "not_found", "succeeded", "failed", "rejected", "offline", "reclaim", None])
 @pytest.mark.parametrize("retry", [False, True])
-def test_auto_release_after_uncertain_submission(monkeypatch, mode, operation, status, retry):
+def test_auto_release_after_uncertain_submission(monkeypatch, mode, status, retry):
     session = _session(auto_release=True)
     claim = {"agent_id": "a", "node_id": "n", "lease_epoch": 3}
     session.leases.claims["a", "n"] = claim
@@ -643,6 +642,7 @@ def test_auto_release_after_uncertain_submission(monkeypatch, mode, operation, s
     session.close()
     expected = [request["params"]] * (2 if retry else 1)
     if status not in ("rejected", "offline", "reclaim"):
+        operation = "submit_proof" if mode == "final" else f"submit_{mode}"
         expected.append({"name": "get_verification_job", "arguments": dict(claim, operation=operation, submission_id="s")})
     if status in ("failed", "rejected", "offline", "reclaim"):
         release = calls.pop()

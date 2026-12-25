@@ -155,22 +155,20 @@ def test_smoke_proxy_uses_canonical_mcp_tools():
     assert [msg["method"] for msg in seen] == ["initialize", "tools/list", "tools/call"]
 
 
-def test_smoke_proxy_rejects_legacy_only_catalog_and_tool_errors():
-    def legacy_catalog(message):
+def test_smoke_proxy_rejects_incomplete_catalog_and_tool_errors():
+    def incomplete_catalog(message):
         if message["method"] == "initialize":
             return {"result": {"serverInfo": {"name": "ProofMesh"}}}
         return {
             "result": {
                 "tools": [
-                    {"name": "list_tasks"},
-                    {"name": "claim_next_node"},
                     {"name": "submit_proof"},
                 ]
             }
         }
 
     with pytest.raises(AssertionError):
-        smoke_proxy(legacy_catalog)
+        smoke_proxy(incomplete_catalog)
 
     def failing_list_work(message):
         if message["method"] == "initialize":

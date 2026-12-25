@@ -11,8 +11,8 @@ def denied(delay):
     return HTTPError("https://example.test", 429, "rate limit", {"Retry-After": delay}, io.BytesIO())
 
 
-def tool(name):
-    return {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": name}, "id": 8}
+def tool(name, **arguments):
+    return {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": name, "arguments": arguments}, "id": 8}
 
 
 def test_retry_is_bounded_and_exposes_cooldown(monkeypatch):
@@ -21,20 +21,23 @@ def test_retry_is_bounded_and_exposes_cooldown(monkeypatch):
     opener = Mock()
     monkeypatch.setattr(stdio, "opener", opener)
     opener.open.side_effect = [denied("1"), denied("60")]
-    reply, meta = stdio.remote("https://example.test", None, tool("get_task_summary"))
+    reply, meta = stdio.remote("https://example.test", None, tool("inspect_task", view="summary"))
     sleep.assert_called_once_with(1)
     assert opener.open.call_count == 2
     assert reply["error"]["data"] == {"http_status": 429, "retry_after_seconds": 60}
     assert meta["refused"]
 
 
-@pytest.mark.parametrize("name", ["submit_proof", "claim_node", "renew_lease", "unknown"])
-def test_never_replay_other_tools(monkeypatch, name):
+@pytest.mark.parametrize("request_message", [
+    tool("submit_proof"), tool("claim_node"), tool("manage_lease", action="renew"), tool("unknown"),
+    tool("replan_node", action="execute"), tool("task_notes", action="post"), tool("notices", action="ack"),
+])
+def test_never_replay_other_tools(monkeypatch, request_message):
     opener = Mock()
     monkeypatch.setattr(stdio, "opener", opener)
     opener.open.side_effect = denied("1")
     with pytest.raises(HTTPError):
-        stdio.remote("https://example.test", None, tool(name))
+        stdio.remote("https://example.test", None, request_message)
     assert opener.open.call_count == 1
 
 
@@ -54,30 +57,30 @@ def test_notification_and_short_timeout_never_retry(monkeypatch):
     opener = Mock()
     monkeypatch.setattr(stdio, "opener", opener)
     opener.open.side_effect = [denied("1"), denied("2")]
-    notification = tool("list_tasks")
+    notification = tool("list_work", view="tasks")
     del notification["id"]
     with pytest.raises(HTTPError):
         stdio.remote("https://example.test", None, notification)
-    reply, _ = stdio.remote("https://example.test", None, tool("list_tasks"), timeout=1)
+    reply, _ = stdio.remote("https://example.test", None, tool("list_work", view="tasks"), timeout=1)
     assert reply["error"]["code"] == -32013
     assert opener.open.call_count == 2
 
 
-@pytest.mark.parametrize("name", [
-    "list_notes",
-    "list_open_nodes",
-    "list_active_leases",
-    "get_lease_status",
-    "list_replan_proposals",
-    "search_verified_lemmas",
-    "list_global_notices",
+@pytest.mark.parametrize("request_message", [
+    tool("task_notes", action="list"),
+    tool("list_work", view="open_nodes", task_id="t"),
+    tool("manage_lease", action="list"),
+    tool("manage_lease", action="status"),
+    tool("replan_node", action="list"),
+    tool("search_knowledge", scope="lemmas"),
+    tool("notices", action="list"),
 ])
-def test_read_poll_tools_retry_once_and_return_cooldown(monkeypatch, name):
+def test_read_poll_tools_retry_once_and_return_cooldown(monkeypatch, request_message):
     monkeypatch.setattr(stdio.time, "sleep", Mock())
     opener = Mock()
     monkeypatch.setattr(stdio, "opener", opener)
     opener.open.side_effect = [denied("1"), denied("45")]
-    reply, meta = stdio.remote("https://example.test", None, tool(name))
+    reply, meta = stdio.remote("https://example.test", None, request_message)
     assert opener.open.call_count == 2
     assert reply["error"]["code"] == -32013
     assert reply["error"]["data"] == {"http_status": 429, "retry_after_seconds": 45}
@@ -151,7 +154,7 @@ def test_compression_required_429_is_structured_and_not_replayed(monkeypatch, ca
     err = capsys.readouterr().err
     assert "Host HTTP 429 (compression required)" in err and "Accept-Encoding: gzip" in err
     assert "retry after" not in err
-    poll, _ = stdio.remote("https://example.test", None, tool("list_tasks"))
+    poll, _ = stdio.remote("https://example.test", None, tool("list_work", view="tasks"))
     assert poll["error"]["data"] == reply["error"]["data"]
     assert opener.open.call_count == 3
     stdio.time.sleep.assert_not_called()

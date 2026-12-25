@@ -18,42 +18,28 @@ from urllib.request import HTTPRedirectHandler, Request
 
 from . import __version__, network
 from .http_transport import build_opener
-from .submissions import PendingJobs, digest_args, lease_key
+from .submissions import PendingJobs, digest_args, is_draft, lease_key, receipt_operation
 
-POLL_TOOLS = (
-    "get_task_overview", "get_cluster_verifiers", "get_leaderboard", "get_dispatch_queue",
-    "list_tasks", "get_task_summary", "list_notes", "list_open_nodes", "list_active_leases",
-    "get_lease_status", "list_replan_proposals", "search_verified_lemmas", "list_global_notices",
-)
-BUDGETED_TOOLS = (
-    "claim_next_node", "claim_node", "renew_lease", "verify_draft",
-    "submit_refinement", "submit_skeleton", "decompose_node",
-    "create_task", "update_task_policy", "manage_task",
-    "set_node_guidance", "set_node_routing", "set_node_dispatch", "force_release_node", "update_node",
-    "replan_node", "propose_replan",
-)
-BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(release=True) or report_failure and stop"
-CLAIM_TOOLS = ("claim_node", "claim_next_node", "submit_skeleton", "submit_refinement")
-SUBMISSIONS = ("submit_proof", "submit_skeleton", "submit_refinement")
-TERMINAL_TOOLS = (*SUBMISSIONS, "decompose_node", "report_failure")
-
-_ORTHO = {
-    "list_work": (None, "list_tasks"), "inspect_task": (None, "get_task_summary"), "search_knowledge": (None, "search_verified_lemmas"),
-    "manage_lease": ("action", {"renew": "renew_lease", "status": "get_lease_status", "list": "list_active_leases"}),
-    "submit_proof": ("mode", {"draft": "verify_draft"}),
-    "manage_task": ("action", {"create": "create_task", "update_policy": "update_task_policy"}),
-    "update_node": ("action", {"guidance": "set_node_guidance", "routing": "set_node_routing",
-                               "dispatch": "set_node_dispatch", "force_release": "force_release_node"}),
-    "decompose_node": ("mode", {"skeleton": "submit_skeleton", "refinement": "submit_refinement"}),
-    "replan_node": ("action", {"list": "list_replan_proposals", "propose": "propose_replan", "execute": "replan_node"}),
-    "task_notes": ("action", {"list": "list_notes"}), "notices": ("action", {"list": "list_global_notices"}),
+POLL_TOOLS = ("list_work", "inspect_task", "search_knowledge")
+POLL_ACTIONS = {
+    "manage_lease": ("status", "list"),
+    "replan_node": ("list",),
+    "task_notes": ("list",),
+    "notices": ("list",),
 }
+BUDGETED_TOOLS = ("claim_node", "decompose_node", "manage_task", "update_node")
+BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(release=True) or report_failure and stop"
+SUBMISSIONS = ("submit_proof", "decompose_node")
 
 
-def resolve_tool(name, arguments):
-    field, target = _ORTHO.get(name, (None, name))
-    choice = arguments.get(field) if isinstance(arguments, dict) else None
-    return target.get(choice, name) if field else target
+def is_polling_call(name, args):
+    if name in POLL_TOOLS:
+        return True
+    return isinstance(args, dict) and isinstance(name, str) and args.get("action") in POLL_ACTIONS.get(name, ())
+
+
+def is_submission(name, args):
+    return name in SUBMISSIONS and not is_draft(name, args)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -132,12 +118,11 @@ def tool_data(response):
 
 def claim_window(name, arguments, response, *, data=None):
     """Return the node lease carried by a claim reply, if the reply grants one."""
-    name = resolve_tool(name, arguments)
-    if name not in CLAIM_TOOLS or not request_succeeded(response):
+    if name not in ("claim_node", "decompose_node") or not request_succeeded(response):
         return None
     if data is None:
         data = tool_data(response)
-    if name in ("submit_skeleton", "submit_refinement") and isinstance(data, dict):
+    if name == "decompose_node" and isinstance(data, dict):
         nested = data.get("decomposition")
         data = (nested if isinstance(nested, dict) else data).get("kept_claim")
     if not isinstance(data, dict) or data.get("dispatched") is False:
@@ -187,18 +172,17 @@ class LeaseTracker:
     def observe(self, name, args, response):
         if not isinstance(args, dict):
             return
-        name = resolve_tool(name, args)
         if not request_succeeded(response):
             res = response.get("result") if isinstance(response, dict) else None
             rejected = isinstance(res, dict) and res.get("isError")
-            if name == "verify_draft" and rejected:
+            if is_draft(name, args) and rejected:
                 err_text = json.dumps(res.get("content", "")).lower()
-                if "retired" in err_text or "not configured for verify_draft" in err_text:
+                if "retired" in err_text or f"not configured for {receipt_operation(name, args)}" in err_text:
                     self.draft_retired = True
             return rejected or isinstance(response, dict) and "error" in response
         data = None
         digest = None
-        if name in (*SUBMISSIONS, "verify_draft", "get_verification_job"):
+        if name in (*SUBMISSIONS, "get_verification_job"):
             data = tool_data(response)
             if not isinstance(data, dict):
                 return
@@ -213,7 +197,7 @@ class LeaseTracker:
                 self.track(name, args, data)
                 return
             elif data.get("ok") is not True:
-                if name in ("submit_skeleton", "submit_refinement"):
+                if name == "decompose_node":
                     if data.get("ok") is False or data.get("status") != "DECOMPOSED":
                         return data.get("ok") is False
                 elif not isinstance(result := data.get("result"), dict) or result.get("ok") is not True:
@@ -227,9 +211,9 @@ class LeaseTracker:
                     return
                 if receipt.get("released", args.get("release") is not False) is not True:
                     return
-            if name == "verify_draft":
+            if is_draft(name, args):
                 self.verified.setdefault(key, set()).add(digest or digest_args(args, draft=True))
-            if name in TERMINAL_TOOLS or (name == "save_checkpoint" and args.get("release") is True):
+            elif name in (*SUBMISSIONS, "report_failure") or (name == "save_checkpoint" and args.get("release") is True):
                 if name == "submit_proof" and args.get("submission_id") and args.get("lease_epoch"):
                     self.receipts.add(digest or digest_args(args))
                 self.forget(key)
@@ -299,7 +283,7 @@ def remote(url, token, message, timeout=1100):
     req = Request(url, data=json.dumps(message).encode(), headers=headers)
     params = message.get("params") if isinstance(message, dict) else None
     polling = (isinstance(params, dict) and message.get("method") == "tools/call"
-               and "id" in message and resolve_tool(params.get("name"), params.get("arguments")) in POLL_TOOLS)
+               and "id" in message and is_polling_call(params.get("name"), params.get("arguments")))
     try:
         response = open_query(req, timeout, retryable=polling)
     except HTTPError as exc:
@@ -428,7 +412,11 @@ class ProxySession:
                       and time.monotonic() - self.started >= self.args.max_minutes * 60))
         if not capped:
             return None
+        action = args.get("action") if isinstance(args, dict) else None
         if (name in BUDGETED_TOOLS
+                or (name == "manage_lease" and action == "renew")
+                or (name == "replan_node" and action != "list")
+                or is_draft(name, args)
                 or (name == "save_checkpoint" and (not isinstance(args, dict) or args.get("release") is not True))
                 or (name == "submit_proof" and not self.leases.allow_submit(args))):
             return budget_exceeded_message(self.args, self.started, self.calls)
@@ -447,10 +435,10 @@ class ProxySession:
         guard = None
         if isinstance(params, dict):
             args = params.get("arguments", {})
-            name = resolve_tool(params.get("name"), args)
+            name = params.get("name")
             if budget_message := self.budget_error(name, args):
                 return error(message, -32010, budget_message), False
-            if self.args.auto_release and name in SUBMISSIONS:
+            if self.args.auto_release and is_submission(name, args):
                 guard = self.leases.track(name, args, {})
         if method == "tools/call":
             self.calls += 1
@@ -487,16 +475,18 @@ class ProxySession:
             return
         for key, (name, args) in list(self.leases.pending.items()):
             claim = self.leases.claims.get(lease_key(args))
-            if name not in SUBMISSIONS or not isinstance(key, tuple) or not claim or claim["lease_epoch"] != args["lease_epoch"]:
+            if not is_submission(name, args) or not isinstance(key, tuple):
+                continue
+            if not claim or claim["lease_epoch"] != args["lease_epoch"]:
                 continue
             if isinstance(args.get("submission_id"), str):
-                lookup = dict(claim, operation=name, submission_id=args["submission_id"])
+                lookup = dict(claim, operation=receipt_operation(name, args), submission_id=args["submission_id"])
                 self.leases.observe("get_verification_job", lookup, self._close_call("get_verification_job", lookup))
             if key in self.leases.pending:
                 print("Auto-release skipped. Check get_verification_job with the original submission key.", file=sys.stderr)
         submitting = {(lease_key(arguments), arguments.get("lease_epoch"))
                       for name, arguments in self.leases.pending.values()
-                      if name in SUBMISSIONS}
+                      if is_submission(name, arguments)}
         for active_claim in self.leases.claims.values():
             if (lease_key(active_claim), active_claim["lease_epoch"]) in submitting:
                 continue
