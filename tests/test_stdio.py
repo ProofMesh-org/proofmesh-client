@@ -24,13 +24,20 @@ from proofmesh_client.stdio import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _proxy(origin, *extra):
-    return subprocess.Popen(
+@contextmanager
+def _proxy(origin, *extra, token_file=None):
+    credentials = ("--token-file", str(token_file)) if token_file else ("--token", "member-token")
+    proc = subprocess.Popen(
         [sys.executable, "-m", "proofmesh_client.stdio", "--url", origin + "/mcp",
-         "--token", "member-token", *extra],
+         *credentials, *extra],
         cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, bufsize=1,
     )
+    try:
+        yield proc
+    finally:
+        proc.stdin.close()
+        assert proc.wait(timeout=10) == 0
 
 
 def _call(proc, message):
@@ -43,17 +50,12 @@ def _call(proc, message):
 
 @contextmanager
 def _tool_proxy(origin, *extra):
-    proc = _proxy(origin, *extra)
-
     def call(name, arguments, request_id=1):
         return _call(proc, {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
                             "params": {"name": name, "arguments": arguments}})
 
-    try:
+    with _proxy(origin, *extra) as proc:
         yield call
-    finally:
-        proc.stdin.close()
-        assert proc.wait(timeout=10) == 0
 
 
 def ok_json(payload):
@@ -67,6 +69,42 @@ def test_claim_window_and_lease_tracker():
     tracker = LeaseTracker()
     tracker.observe("claim_node", {"agent_id": "a1"}, response)
     assert tracker.claims[("a1", "n1")]["lease_epoch"] == 4
+
+
+@pytest.mark.parametrize("release", [True, False])
+def test_pending_drafts_expire_with_their_lease(release):
+    tracker = LeaseTracker()
+    claim = {"node_id": "n", "lease_epoch": 3, "agent_id": "a"}
+    tracker.observe("claim_node", claim, ok_json(claim))
+    draft = dict(claim, mode="draft", submission_id="d", proof_body="x" * 32768, helpers="private")
+    tracker.observe("submit_proof", draft, ok_json({"pending": True, "job_id": "old"}))
+    tracker.observe("submit_proof", dict(draft, mode="final"), ok_json({"pending": True, "job_id": "final"}))
+    for _, bound in tracker.pending.values():
+        assert "proof_body" not in bound and "helpers" not in bound
+    tracker.observe("report_failure", claim, ok_json({"released": False}))
+    assert set(tracker.pending) == {"old", "final"}
+    if release:
+        tracker.observe("save_checkpoint", dict(claim, release=True), ok_json({"released": True}))
+        assert set(tracker.pending) == {"final"}
+    tracker.observe("claim_node", claim, ok_json(dict(claim, lease_epoch=4)))
+    assert set(tracker.pending) == {"final"}
+    assert not tracker.pending.drafts
+    assert len(tracker.pending.by_submission) == 1
+    settled = ok_json({"status": "succeeded"})
+    tracker.observe("get_verification_job", {"job_id": "old"}, settled)
+    submit = dict(draft, lease_epoch=4, mode="final")
+    assert not tracker.allow_submit(submit)
+    pending = ok_json({"pending": True, "job_id": "new"})
+    tracker.observe("submit_proof", dict(submit, mode="draft"), pending)
+    tracker.observe("submit_proof", dict(submit, mode="draft", helpers="changed"), pending)
+    lookup = dict(claim, lease_epoch=4, operation="verify_draft", submission_id="d")
+    tracker.observe("get_verification_job", lookup, settled)
+    assert tracker.allow_submit(submit)
+    assert not tracker.allow_submit(dict(submit, helpers="changed"))
+    assert set(tracker.pending) == {"final"}
+    tracker.observe("get_verification_job", {"job_id": "final"}, settled)
+    assert not tracker.pending.by_submission and not tracker.pending
+    assert tracker.allow_submit(submit)
 
 
 def test_mcp_url_accepts_root_or_full_endpoint():
@@ -113,38 +151,28 @@ def test_token_file_rejects_group_readable_permissions(tmp_path):
 
 
 def test_proxy_initialize_and_tools_list(fake_host):
-    with fake_host as host:
-        proc = _proxy(host.origin)
-        try:
-            reply = _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            assert reply["result"]["serverInfo"]["name"] == "fake"
-            reply = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-            assert [tool["name"] for tool in reply["result"]["tools"]] == ["claim_node", "save_checkpoint"]
-        finally:
-            proc.stdin.close()
-            proc.wait(timeout=10)
+    with fake_host as host, _proxy(host.origin) as proc:
+        reply = _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        assert reply["result"]["serverInfo"]["name"] == "fake"
+        reply = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        assert [tool["name"] for tool in reply["result"]["tools"]] == ["claim_node", "save_checkpoint"]
 
 
 def test_proxy_maps_maintenance_and_upgrade(fake_host):
-    with fake_host as host:
-        proc = _proxy(host.origin)
-        try:
-            host.mode = "maintenance"
-            reply = _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
-            assert reply["error"]["code"] == -32012
-            assert reply["error"]["data"]["error"] == "host_maintenance"
-            host.mode = "upgrade"
-            reply = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "initialize"})
-            assert reply["error"]["code"] == -32011
-            assert "Host upgrade in progress" in reply["error"]["message"]
-            assert "deprecated" in reply["error"]["message"].lower()
-            assert "-32012" in reply["error"]["message"]
-            assert reply["error"]["data"]["deprecated"] is True
-            assert reply["error"]["data"]["replacement_code"] == -32012
-            assert reply["error"]["data"]["retry_after_seconds"] == 3
-        finally:
-            proc.stdin.close()
-            proc.wait(timeout=10)
+    with fake_host as host, _proxy(host.origin) as proc:
+        host.mode = "maintenance"
+        reply = _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        assert reply["error"]["code"] == -32012
+        assert reply["error"]["data"]["error"] == "host_maintenance"
+        host.mode = "upgrade"
+        reply = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "initialize"})
+        assert reply["error"]["code"] == -32011
+        assert "Host upgrade in progress" in reply["error"]["message"]
+        assert "deprecated" in reply["error"]["message"].lower()
+        assert "-32012" in reply["error"]["message"]
+        assert reply["error"]["data"]["deprecated"] is True
+        assert reply["error"]["data"]["replacement_code"] == -32012
+        assert reply["error"]["data"]["retry_after_seconds"] == 3
 
 
 def test_proxy_budget_blocks_only_budgeted_tools(fake_host):
@@ -205,20 +233,10 @@ def test_proxy_reads_a_private_token_file(tmp_path, fake_host):
     token = tmp_path / "token"
     token.write_text("member-token\n")
     token.chmod(0o600)
-    host = fake_host
-    host.protected = True
-    with host:
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "proofmesh_client.stdio", "--url", host.origin + "/mcp",
-             "--token-file", str(token)],
-            cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, bufsize=1)
-        try:
-            reply = _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
-            assert reply["result"]["serverInfo"]["name"] == "fake"
-        finally:
-            proc.stdin.close()
-            proc.wait(timeout=10)
+    fake_host.protected = True
+    with fake_host as host, _proxy(host.origin, token_file=token) as proc:
+        reply = _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        assert reply["result"]["serverInfo"]["name"] == "fake"
 
 
 @pytest.mark.parametrize("ok", [True, False])
@@ -246,27 +264,20 @@ def test_async_verification_and_exact_submit_retry(fake_host, ok):
 
 
 def test_refused_calls_refund_budget_and_tools_change_notifies(fake_host):
-    with fake_host as host:
-        proc = _proxy(host.origin, "--max-calls", "1")
-        try:
-            _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-            request = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                       "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}}
-            host.mode = "rate_limit"
-            query = {**request, "params": {"name": "list_tasks", "arguments": {}}}
-            assert _call(proc, query)["error"]["code"] == -32013
-            for mode, code in [("maintenance", -32012), ("upgrade", -32011)]:
-                host.mode = mode
-                assert _call(proc, request)["error"]["code"] == code
-            host.mode = "ok"
-            host.tools_hash = "hash-2"
-            assert "result" in _call(proc, request)
-            proc.stdin.close()
-            proc.wait(timeout=10)
-            assert json.loads(proc.stdout.read())["method"] == "notifications/tools/list_changed"
-        finally:
-            proc.stdin.close()
-            proc.wait(timeout=10)
+    with fake_host as host, _proxy(host.origin, "--max-calls", "1") as proc:
+        _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        request = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}}
+        host.mode = "rate_limit"
+        query = {**request, "params": {"name": "list_tasks", "arguments": {}}}
+        assert _call(proc, query)["error"]["code"] == -32013
+        for mode, code in [("maintenance", -32012), ("upgrade", -32011)]:
+            host.mode = mode
+            assert _call(proc, request)["error"]["code"] == code
+        host.mode = "ok"
+        host.tools_hash = "hash-2"
+        assert "result" in _call(proc, request)
+    assert json.loads(proc.stdout.read())["method"] == "notifications/tools/list_changed"
 
 
 def test_retired_exploration_and_toolkit_tools_removed():
@@ -307,7 +318,8 @@ def test_submit_refinement_and_skeleton_commit_decomposition_and_auto_release(fa
     assert releases[0]["release"] is True
 
 
-def test_async_decomposition_and_870_receipt_settlement(fake_host):
+@pytest.mark.parametrize("generated", [False, True])
+def test_async_decomposition_and_870_receipt_settlement(fake_host, generated):
     tracker = LeaseTracker()
     tracker.observe("claim_node", {"agent_id": "a1"}, ok_json({"node_id": "n1", "lease_epoch": 5, "dispatched": True}))
 
@@ -363,7 +375,10 @@ def test_async_decomposition_and_870_receipt_settlement(fake_host):
         "agent_id": "a1", "node_id": "n1_c2", "lease_epoch": 7,
         "submission_id": "sub-proof-1", "proof_body": "by trivial",
     }
-    tracker.observe("submit_proof", submit_args, ok_json({"pending": True, "job_id": "job-proof-3"}))
+    submitted = submit_args.copy()
+    if generated:
+        submitted.pop("submission_id")
+    tracker.observe("submit_proof", submitted, ok_json({"pending": True, "job_id": "job-proof-3", "submission_id": "sub-proof-1"}))
     tracker.observe(
         "get_verification_job",
         {"operation": "submit_proof", "node_id": "n1_c2", "lease_epoch": 7, "submission_id": "sub-proof-1"},
@@ -372,6 +387,7 @@ def test_async_decomposition_and_870_receipt_settlement(fake_host):
     assert not tracker.pending
     assert not tracker.claims
     assert tracker.allow_submit(submit_args)
+    assert not tracker.allow_submit(dict(submit_args, proof_body="different"))
 
     # Proxy must NOT auto-release a pending submit_refinement or submit_skeleton job on exit.
     fake_host.tool_results["decompose_node"] = {"pending": True, "job_id": "job-async-decomp"}
@@ -399,24 +415,19 @@ def test_v4_planner_budget_and_blocked_calls_do_not_inflate_count(fake_host):
 
 
 def test_tools_hash_watch_notifies_on_change_and_skips_on_tools_list(fake_host):
-    with fake_host as host:
-        proc = _proxy(host.origin)
-        try:
-            _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            # Changing hash during tools/list must NOT emit a redundant list_changed notification.
-            host.tools_hash = "hash-2"
-            reply = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-            assert "result" in reply
-            # Changing hash during tools/call MUST emit notifications/tools/list_changed.
-            host.tools_hash = "hash-3"
-            reply = _call(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                                 "params": {"name": "list_work", "arguments": {"view": "tasks"}}})
-            assert "result" in reply
-            note = json.loads(proc.stdout.readline())
-            assert note == {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
-        finally:
-            proc.stdin.close()
-            assert proc.wait(timeout=10) == 0
+    with fake_host as host, _proxy(host.origin) as proc:
+        _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        # Changing hash during tools/list must NOT emit a redundant list_changed notification.
+        host.tools_hash = "hash-2"
+        reply = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        assert "result" in reply
+        # Changing hash during tools/call MUST emit notifications/tools/list_changed.
+        host.tools_hash = "hash-3"
+        reply = _call(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                             "params": {"name": "list_work", "arguments": {"view": "tasks"}}})
+        assert "result" in reply
+        note = json.loads(proc.stdout.readline())
+        assert note == {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
 
 
 def test_v4_orthogonal_tools_budget_and_lease_tracking(fake_host):

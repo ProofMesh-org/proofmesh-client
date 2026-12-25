@@ -1,8 +1,8 @@
 """Line-delimited remote MCP proxy with local budgets and lease tracking."""
 
 import argparse
+from contextlib import suppress
 from http.client import HTTPException, IncompleteRead
-import hashlib
 import json
 import math
 import os
@@ -18,7 +18,7 @@ from urllib.request import HTTPRedirectHandler, Request
 
 from . import network
 from .http_transport import build_opener
-from .submissions import PendingJobs
+from .submissions import PendingJobs, digest_args, lease_key
 
 POLL_TOOLS = (
     "get_task_overview", "get_cluster_verifiers", "get_leaderboard", "get_dispatch_queue",
@@ -149,22 +149,14 @@ def claim_window(name, arguments, response, *, data=None):
     return {"node_id": node_id, "lease_epoch": epoch, **({"agent_id": agent_id} if agent_id is not None else {})}
 
 
-def digest_args(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).digest()
-
-
 class LeaseTracker:
     """Track verified drafts and durable submission receipts inside one proxy process."""
 
     def __init__(self):
         self.claims, self.verified, self.receipts, self.pending, self.draft_retired = {}, {}, set(), PendingJobs(), False
 
-    @staticmethod
-    def key(args):
-        return args.get("agent_id"), args.get("node_id")
-
     def resolve_key(self, args):
-        key = self.key(args)
+        key = lease_key(args)
         if key in self.claims or args.get("agent_id") is not None:
             return key
         matches = [k for k in self.claims if k[1] == key[1]]
@@ -179,12 +171,18 @@ class LeaseTracker:
             return False
         key = self.resolve_key(args)
         verified = (self.draft_retired and isinstance(args.get("proof_body"), str) and bool(args["proof_body"].strip())
-                    or digest_args([args.get("proof_body"), args.get("helpers", "")]) in self.verified.get(key, ()))
+                    or digest_args(args, draft=True) in self.verified.get(key, ()))
         return self.claims.get(key, {}).get("lease_epoch") == args["lease_epoch"] and verified
 
     def track(self, name, args, data):
         if isinstance(args, dict) and all(isinstance(args.get(k, ""), str) for k in ("node_id", "agent_id", "submission_id")):
             return self.pending.track(name, self.claims.get(self.resolve_key(args)), args, data)
+
+    def forget(self, key):
+        self.claims.pop(key, None)
+        self.verified.pop(key, None)
+        for job in self.pending.drafts.pop(key, ()):
+            self.pending.discard(job)
 
     def observe(self, name, args, response):
         if not isinstance(args, dict):
@@ -199,6 +197,7 @@ class LeaseTracker:
                     self.draft_retired = True
             return rejected or isinstance(response, dict) and "error" in response
         data = None
+        digest = None
         if name in (*SUBMISSIONS, "verify_draft", "get_verification_job"):
             data = tool_data(response)
             if not isinstance(data, dict):
@@ -208,6 +207,7 @@ class LeaseTracker:
                 if not original:
                     return
                 name, args = original
+                digest = args.get("digest")
                 data = data.get("result", {})
             elif data.get("pending"):
                 self.track(name, args, data)
@@ -228,16 +228,15 @@ class LeaseTracker:
                 if receipt.get("released", args.get("release") is not False) is not True:
                     return
             if name == "verify_draft":
-                self.verified.setdefault(key, set()).add(digest_args([args.get("proof_body"), args.get("helpers", "")]))
+                self.verified.setdefault(key, set()).add(digest or digest_args(args, draft=True))
             if name in TERMINAL_TOOLS or (name == "save_checkpoint" and args.get("release") is True):
                 if name == "submit_proof" and args.get("submission_id") and args.get("lease_epoch"):
-                    self.receipts.add(digest_args(args))
-                self.claims.pop(key)
-                self.verified.pop(key, None)
+                    self.receipts.add(digest or digest_args(args))
+                self.forget(key)
         if claim := claim_window(name, args, response, data=data):
-            key = self.key(claim)
+            key = lease_key(claim)
             if self.claims.get(key) != claim:
-                self.verified.pop(key, None)
+                self.forget(key)
             self.claims[key] = claim
         return True
 
@@ -273,16 +272,13 @@ def http_error_details(exc):
     elif code == 429 and error_json(exc).get("error") == "compression required":
         data["error"] = "compression_required"
         msg = "Host HTTP 429 (compression required): check proxy forwarding of Accept-Encoding: gzip and response decoding"
-    elif code == 429:
-        data["error"] = "rate_limited"
+    elif code == 429 or 500 <= code < 600:
+        data["error"] = "rate_limited" if code == 429 else "server_error"
+        msg = f"Host HTTP {code} ({data['error'].replace('_', ' ')})"
         if retry is not None:
             data["retry_after_seconds"] = retry
-        msg = f"Host HTTP 429 (rate limited); retry after {retry}s" if retry is not None else "Host HTTP 429 (rate limited)"
-    elif 500 <= code < 600:
-        data["error"] = "server_error"
-        if retry is not None:
-            data["retry_after_seconds"] = retry
-        msg = f"Host HTTP {code} (server error)"
+            if code == 429:
+                msg += f"; retry after {retry}s"
     else:
         msg = f"Host HTTP {code}"
     return msg, data
@@ -323,8 +319,8 @@ def remote(url, token, message, timeout=1100):
                 details["replacement_code"] = -32012
             else:
                 raise
-            if "error" not in details and re.fullmatch(r"[0-9]{1,9}", delay := (exc.headers or {}).get("Retry-After", "").strip()):
-                details["retry_after_seconds"] = int(delay)
+            if "error" not in details and "retry_after_seconds" in mapped:
+                details["retry_after_seconds"] = mapped["retry_after_seconds"]
         reply = error(message, code, reason, data=details)
         return reply, {"version": None, "tools_hash": None, "refused": True}
     with response:
@@ -394,10 +390,8 @@ def proxy_failure(message, url, exc):
     """Convert a transport failure to a JSON-RPC error without losing HTTP details."""
     if isinstance(exc, HTTPError):
         detail, data = http_error_details(exc)
-        try:
+        with suppress(OSError):
             exc.close()
-        except OSError:
-            pass
         print(f"Proxy error: HTTPError - {detail}", file=sys.stderr)
         return error(message, -32603, detail, data=data)
     hint = network.format_network_error(exc, url, active_mode=active_proxy_mode)
@@ -478,7 +472,7 @@ class ProxySession:
         if not self.args.auto_release:
             return
         for key, (name, args) in list(self.leases.pending.items()):
-            claim = self.leases.claims.get(self.leases.key(args))
+            claim = self.leases.claims.get(lease_key(args))
             if name not in SUBMISSIONS or not isinstance(key, tuple) or not claim or claim["lease_epoch"] != args["lease_epoch"]:
                 continue
             if isinstance(args.get("submission_id"), str):
@@ -486,11 +480,11 @@ class ProxySession:
                 self.leases.observe("get_verification_job", lookup, self._close_call("get_verification_job", lookup))
             if key in self.leases.pending:
                 print("Auto-release skipped. Check get_verification_job with the original submission key.", file=sys.stderr)
-        submitting = {(self.leases.key(arguments), arguments.get("lease_epoch"))
+        submitting = {(lease_key(arguments), arguments.get("lease_epoch"))
                       for name, arguments in self.leases.pending.values()
                       if name in SUBMISSIONS}
         for active_claim in self.leases.claims.values():
-            if (self.leases.key(active_claim), active_claim["lease_epoch"]) in submitting:
+            if (lease_key(active_claim), active_claim["lease_epoch"]) in submitting:
                 continue
             arguments = dict(active_claim, release=True, submission_id="auto-release-" + uuid.uuid4().hex[:16])
             if (reply := self._close_call("save_checkpoint", arguments)) is not None and not request_succeeded(reply):
@@ -532,10 +526,8 @@ def main(argv=None):
         raise SystemExit(0)
 
     for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
+        with suppress(ValueError, OSError):
             signal.signal(sig, terminate)
-        except (ValueError, OSError):
-            pass
     try:
         for line in sys.stdin.buffer:
             response, notify = session.process_line(line)
