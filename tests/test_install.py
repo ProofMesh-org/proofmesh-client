@@ -278,7 +278,7 @@ def test_verifier_compose_defaults_and_secret_mount(verifier_install, home):
         "PM_VERIFY_URL": "https://example.org",
         "PM_VERIFY_WORKER_ID": "draft-1234567890ab",
         "PM_VERIFY_WORKER_TOKEN_FILE": "/run/secrets/draft_pat",
-        "PM_VERIFY_HEARTBEAT_FILE": "/tmp/participant-ready",
+        "PM_VERIFY_HEARTBEAT_FILE": "/tmp/proofmesh-heartbeat",
     }
     assert verifier["secrets"] == ["draft_pat"]
     assert overlay["secrets"] == {"draft_pat": {"file": str(path.resolve())}}

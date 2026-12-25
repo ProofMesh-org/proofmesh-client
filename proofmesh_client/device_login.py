@@ -68,27 +68,21 @@ def enrollment_token(setup, role, name):
     return "pm_device_" + base64.urlsafe_b64encode(mac).rstrip(b"=").decode()
 
 
+_POLLABLE_STATIC = frozenset({
+    "/api/tasks", "/api/dispatch/queue", "/api/cluster/live",
+    "/api/leaderboard", "/api/verifiers", "/api/v4/projects",
+})
+
+
 def _pollable_path(ep):
-    if ep in (
-        "/api/tasks",
-        "/api/dispatch/queue",
-        "/api/cluster/live",
-        "/api/leaderboard",
-        "/api/verifiers",
-        "/api/research/projects",
-        "/api/v4/projects",
-    ):
+    if ep in _POLLABLE_STATIC:
         return True
     if ep.startswith("/api/tasks/"):
         t = ep[11:]
-        return bool(t) and not t.startswith("/") and (
-            "/" not in t or (t.count("/") == 1 and t.endswith(("/explorations", "/notes")))
-        )
+        return bool(t) and not t.startswith("/") and ("/" not in t or (t.count("/") == 1 and t.endswith("/notes")))
     if ep.startswith("/api/v4/projects/"):
         p = ep[17:].split("/")
-        return all(p) and (
-            len(p) == 1 or (len(p) in (2, 3) and p[1] in ("work", "deliveries", "knowledge"))
-        )
+        return all(p) and (len(p) == 1 or (len(p) in (2, 3) and p[1] in ("work", "deliveries", "knowledge")))
     return False
 
 
