@@ -146,21 +146,10 @@ def test_proxy_budget_blocks_only_budgeted_tools(fake_host):
 
 
 def test_proxy_auto_releases_a_claim_on_exit(fake_host):
-    with fake_host as host:
-        proc = _proxy(host.origin, "--auto-release")
-        reply = _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                             "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}})
-        assert reply["result"]
-        proc.stdin.close()
-        proc.wait(timeout=10)
-        releases = [message for message in host.mcp_calls
-                    if message.get("method") == "tools/call"
-                    and (message.get("params") or {}).get("name") == "save_checkpoint"]
-        assert releases
-        arguments = releases[-1]["params"]["arguments"]
-        assert arguments["release"] is True
-        assert arguments["node_id"] == "n1"
-        assert arguments["lease_epoch"] == 3
+    arguments, = _submit_and_close(fake_host)
+    assert arguments["release"] is True
+    assert arguments["node_id"] == "n1"
+    assert arguments["lease_epoch"] == 3
 
 
 def test_local_db_mode_is_not_shipped():
@@ -170,21 +159,41 @@ def test_local_db_mode_is_not_shipped():
     assert "unrecognized arguments" in result.stderr or "required" in result.stderr
 
 
-def _submit_and_close(fake_host, name, **fields):
+def _submit_and_close(fake_host, name=None, **fields):
     args = {"agent_id": "a1", "node_id": "n1", "lease_epoch": 3, **fields}
     with fake_host as host:
         proc = _proxy(host.origin, "--auto-release")
         try:
-            _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                         "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}})
-            reply = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                                 "params": {"name": name, "arguments": args}})
+            reply = _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                 "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}})
             assert reply["result"]
+            if name:
+                reply = _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                     "params": {"name": name, "arguments": args}})
+                assert reply["result"]
         finally:
             proc.stdin.close()
             assert proc.wait(timeout=10) == 0
         return [m["params"]["arguments"] for m in host.mcp_calls
-                if (m.get("params") or {}).get("name") == "save_checkpoint"]
+                if m.get("method") == "tools/call" and (m.get("params") or {}).get("name") == "save_checkpoint"]
+
+
+@pytest.mark.parametrize("options, receipt, expected", [
+    ({"release": False}, {"node_id": "n1", "lease_epoch": 3, "released": False}, 1),
+    ({"release": True}, {"released": True}, 0),
+    ({}, {"released": True}, 0),
+    ({"release": True}, {"released": False}, 1),
+    ({"release": False}, {"released": True}, 0),
+    ({"release": False}, {}, 1),
+    ({}, {}, 0),
+    ({"lease_epoch": 2}, {"released": True}, 1),
+    ({}, {"lease_epoch": 2, "released": True, "replayed": True}, 1),
+    ({}, {"node_id": "other", "released": True}, 1),
+])
+def test_report_failure_auto_release(fake_host, options, receipt, expected):
+    fake_host.tool_results["report_failure"] = receipt
+    releases = _submit_and_close(fake_host, "report_failure", failure_class="LOCAL_STUCK", **options)
+    assert [(r["node_id"], r["lease_epoch"], r["release"]) for r in releases] == [("n1", 3, True)] * expected
 
 
 def test_proxy_does_not_auto_release_a_pending_submission(fake_host):
@@ -407,20 +416,6 @@ def test_v4_planner_budget_and_blocked_calls_do_not_inflate_count(fake_host):
             assert proc.wait(timeout=10) == 0
 
 
-def test_verify_draft_not_configured_unblocks_final_submit():
-    tracker = LeaseTracker()
-    claim_reply = ok_json({"node_id": "n1", "lease_epoch": 5, "dispatched": True})
-    tracker.observe("claim_node", {"agent_id": "a1"}, claim_reply)
-    submit = {"agent_id": "a1", "node_id": "n1", "lease_epoch": 5,
-              "submission_id": "sub-1", "proof_body": "by decide", "mode": "final"}
-    assert not tracker.allow_submit(submit)
-    not_configured = {"result": {"isError": True, "content": [
-        {"type": "text", "text": "external verifier is not configured for verify_draft"}]}}
-    tracker.observe("submit_proof", {"mode": "draft", "agent_id": "a1", "node_id": "n1", "proof_body": "by decide"}, not_configured)
-    assert tracker.draft_retired is True
-    assert tracker.allow_submit(submit)
-
-
 def test_tools_hash_watch_notifies_on_change_and_skips_on_tools_list(fake_host):
     with fake_host as host:
         proc = _proxy(host.origin)
@@ -470,7 +465,11 @@ def test_v4_orthogonal_tools_budget_and_lease_tracking(fake_host):
         assert not any((m.get("params") or {}).get("name") == "save_checkpoint" for m in host.mcp_calls)
 
 
-def test_v4_submit_proof_draft_and_retired_draft_unblocks_final_submit():
+@pytest.mark.parametrize("reason", [
+    "verify_draft has been retired on this Host",
+    "external verifier is not configured for verify_draft",
+])
+def test_v4_submit_proof_draft_and_retired_draft_unblocks_final_submit(reason):
     tracker = LeaseTracker()
     claim_reply = ok_json({"node_id": "n1", "lease_epoch": 5, "dispatched": True})
     tracker.observe("claim_node", {"agent_id": "a1"}, claim_reply)
@@ -480,7 +479,7 @@ def test_v4_submit_proof_draft_and_retired_draft_unblocks_final_submit():
 
     # Canonical submit_proof(mode="draft") returning retired unlocks final submit for the active claim.
     retired_reply = {"result": {"isError": True, "content": [
-        {"type": "text", "text": "verify_draft has been retired on this Host"}]}}
+        {"type": "text", "text": reason}]}}
     tracker.observe("submit_proof", {"mode": "draft", "agent_id": "a1", "node_id": "n1", "proof_body": "by decide"}, retired_reply)
     assert tracker.draft_retired is True
     assert tracker.allow_submit(submit)
@@ -509,19 +508,13 @@ def test_claim_without_agent_id_tracks_claimed_by_across_explicit_and_implicit_c
     # Draft verified without agent_id unlocks final submit with explicit agent_id=claimed_by
     ok_reply = ok_json({"ok": True})
     tracker.observe("submit_proof", {"mode": "draft", "node_id": "n1", "proof_body": "by decide"}, ok_reply)
-    assert tracker.allow_submit({
-        "node_id": "n1", "agent_id": "member-1", "lease_epoch": 7,
-        "submission_id": "sub-1", "proof_body": "by decide",
-    })
-    assert tracker.allow_submit({
-        "node_id": "n1", "lease_epoch": 7,
-        "submission_id": "sub-1", "proof_body": "by decide",
-    })
+    submit = {"node_id": "n1", "lease_epoch": 7, "submission_id": "sub-1", "proof_body": "by decide"}
+    assert tracker.allow_submit(dict(submit, agent_id="member-1"))
+    assert tracker.allow_submit(submit)
     # Different explicit agent_id must NOT match member-1's claim.
-    assert not tracker.allow_submit({
-        "node_id": "n1", "agent_id": "other-agent", "lease_epoch": 7,
-        "submission_id": "sub-1", "proof_body": "by decide",
-    })
+    assert not tracker.allow_submit(dict(submit, agent_id="other-agent"))
+    tracker.observe("report_failure", {"node_id": "n1", "release": False}, ok_json({"released": False}))
+    assert tracker.allow_submit(submit)
 
     # Releasing via save_checkpoint(agent_id="member-1", release=True) clears the tracked lease.
     tracker.observe("save_checkpoint", {"node_id": "n1", "agent_id": "member-1", "lease_epoch": 7, "release": True}, ok_reply)

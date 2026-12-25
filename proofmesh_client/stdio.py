@@ -51,10 +51,9 @@ _ORTHO = {
 
 
 def resolve_tool(name, arguments):
-    spec = _ORTHO.get(name)
-    if not spec:
-        return name
-    return spec[1].get(arguments.get(spec[0]) if isinstance(arguments, dict) else None, name) if spec[0] else spec[1]
+    field, target = _ORTHO.get(name, (None, name))
+    choice = arguments.get(field) if isinstance(arguments, dict) else None
+    return target.get(choice, name) if field else target
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -222,6 +221,12 @@ class LeaseTracker:
         key = self.resolve_key(args)
         current = self.claims.get(key)
         if current and args.get("lease_epoch", current["lease_epoch"]) == current["lease_epoch"]:
+            if name == "report_failure":
+                receipt = tool_data(response)
+                if not isinstance(receipt, dict) or any(receipt.get(k, v) != v for k, v in current.items()):
+                    return
+                if receipt.get("released", args.get("release") is not False) is not True:
+                    return
             if name == "verify_draft":
                 self.verified.setdefault(key, set()).add(digest_args([args.get("proof_body"), args.get("helpers", "")]))
             if name in TERMINAL_TOOLS or (name == "save_checkpoint" and args.get("release") is True):
@@ -229,8 +234,7 @@ class LeaseTracker:
                     self.receipts.add(digest_args(args))
                 self.claims.pop(key)
                 self.verified.pop(key, None)
-        claim = claim_window(name, args, response, data=data)
-        if claim:
+        if claim := claim_window(name, args, response, data=data):
             key = self.key(claim)
             if self.claims.get(key) != claim:
                 self.verified.pop(key, None)
@@ -420,14 +424,10 @@ class ProxySession:
                       and time.monotonic() - self.started >= self.args.max_minutes * 60))
         if not capped or not isinstance(params, dict):
             return None
-        name = params.get("name")
         arguments = params.get("arguments")
-        resolved = resolve_tool(name, arguments)
-        blocked = (resolved in BUDGETED_TOOLS
-                   or (resolved == "submit_proof" and not self.leases.allow_submit(arguments)))
-        if blocked:
+        name = resolve_tool(params.get("name"), arguments)
+        if name in BUDGETED_TOOLS or (name == "submit_proof" and not self.leases.allow_submit(arguments)):
             return budget_exceeded_message(self.args, self.started, self.calls)
-        return None
 
     def process_line(self, line):
         try:
