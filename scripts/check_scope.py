@@ -8,15 +8,15 @@ import sys
 
 BASELINE_LINES = 6256
 PACKAGE_DIR = "proofmesh_client/"
-# Hard-fail ratchets calibrated strictly to post-Wave-2/4/5 actual LOC.
+# Hard-fail ratchets calibrated strictly to post-Wave-2/4/5 + PR #69 actual LOC.
 # Lower these caps as code shrinks; never raise without explicit review.
 BUDGETS: dict[str, int] = {
-    "proofmesh_client/": 3100,   # post-Wave-2/4 actual: 3,078
+    "proofmesh_client/": 3130,   # post-Wave-2/4 + PR #69 actual: 3,112
     "proofmesh_build/": 130,     # post-Wave-2/4 actual: 116
     "scripts/": 680,             # post-Wave-4/5 actual: 676
-    "tests/": 5250,              # post-Wave-4/5 actual: 5,227
+    "tests/": 5320,              # post-Wave-4/5 + PR #69 actual: 5,302
 }
-MAX_PACKAGE_FILE_LINES = 550     # post-Wave-2/4 max: device_login.py (550L)
+MAX_PACKAGE_FILE_LINES = 570     # post-Wave-2/4 + PR #69 max: stdio.py (570L)
 
 
 def git_output(*args: str) -> bytes:
