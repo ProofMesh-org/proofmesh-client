@@ -350,3 +350,31 @@ def test_claim_without_agent_id_tracks_claimed_by_across_explicit_and_implicit_c
             assert proc.wait(timeout=10) == 0
         releases = [m for m in host.mcp_calls if (m.get("params") or {}).get("name") == "save_checkpoint"]
         assert len(releases) == 1
+
+
+@pytest.mark.parametrize(("name", "options", "outcome", "expected"), [
+    ("decompose_node", {"mode": "refinement", "keep_child_id": "c1"},
+     {"status": "DECOMPOSED", "kept_claim": {"node_id": "c1", "claimed_by": "a1", "lease_epoch": 1}},
+     [("c1", 1)]),
+    ("decompose_node", {"mode": "skeleton"}, {"ok": False, "verified": False}, [("n1", 3)]),
+    ("submit_refinement", {}, {"ok": False, "verified": False}, [("n1", 3)]),
+    ("report_failure", {"release": False}, {"status": "LEASED", "released": False}, [("n1", 3)]),
+    ("report_failure", {}, {"status": "OPEN", "released": True}, []),
+])
+def test_auto_release_follows_retained_lease(fake_host, name, options, outcome, expected):
+    fake_host.tool_results[name] = outcome
+    with fake_host as host:
+        proc = _proxy(host.origin, "--auto-release")
+        try:
+            _call(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": "claim_node", "arguments": {"agent_id": "a1"}}})
+            arguments = {"agent_id": "a1", "node_id": "n1", "lease_epoch": 3, **options}
+            _call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                         "params": {"name": name, "arguments": arguments}})
+        finally:
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
+        releases = [m["params"]["arguments"] for m in host.mcp_calls
+                    if m["params"]["name"] == "save_checkpoint"]
+        assert [(r["node_id"], r["lease_epoch"]) for r in releases] == expected
+        assert all(r["release"] is True and r["agent_id"] == "a1" for r in releases)

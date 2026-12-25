@@ -31,8 +31,9 @@ BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft"
 FINAL_HANDOFF_FIELDS = {"work_id", "agent_id", "epoch", "content", "category", "tokens_used", "model_id", "harness"}
 BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(release=True) or report_failure and stop"
 RESEARCH_BUDGET_MESSAGE = "Local participant budget exceeded; publish a final exploration handoff and stop"
-CLAIM_TOOLS = ("claim_node", "claim_next_node", "submit_skeleton")
-TERMINAL_TOOLS = ("submit_proof", "submit_refinement", "submit_skeleton", "decompose_node", "report_failure")
+DECOMPOSITION_TOOLS = ("submit_skeleton", "submit_refinement")
+CLAIM_TOOLS = ("claim_node", "claim_next_node", *DECOMPOSITION_TOOLS)
+TERMINAL_TOOLS = ("submit_proof", "report_failure", *DECOMPOSITION_TOOLS)
 
 
 _ORTHO = {
@@ -133,7 +134,7 @@ def claim_window(name, arguments, response):
     if name not in CLAIM_TOOLS or not request_succeeded(response):
         return None
     data = tool_data(response)
-    if name == "submit_skeleton":
+    if name in DECOMPOSITION_TOOLS:
         data = data.get("kept_claim") if isinstance(data, dict) else None
     if not isinstance(data, dict) or data.get("dispatched") is False:
         return None
@@ -186,6 +187,13 @@ class LeaseTracker:
             if isinstance(res, dict) and res.get("isError") and "retired" in json.dumps(res.get("content", "")).lower():
                 self.draft_retired = True
         if not request_succeeded(response):
+            return
+        if name in DECOMPOSITION_TOOLS:
+            # A rejected glue proof is a successful RPC but leaves the parent leased.
+            data = tool_data(response)
+            if not isinstance(data, dict) or data.get("ok") is False or data.get("pending"):
+                return
+        if name == "report_failure" and args.get("release") is False:
             return
         if name in ("verify_draft", "submit_proof", "get_verification_job"):
             data = tool_data(response)
