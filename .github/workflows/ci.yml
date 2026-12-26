@@ -117,6 +117,13 @@ jobs:
         with:
           python-version: '3.11'
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
+        with:
+          toolchain: stable
+      - name: Cache compatibility Host dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine/rust -> target
+          save-if: ${{ github.event_name == 'push' }}
       - run: python -m pip install 'psycopg[binary]>=3.2'
       - run: python -m proofmesh_client.bundle dist
       - name: Build pinned Rust pm-host binary
@@ -129,7 +136,11 @@ jobs:
           --host engine/rust/target/debug/pm-host --bundle dist/client.pyz
 
   participant-smoke:
-    needs: [verify, import-isolation, engine-smoke]
+    # This candidate has a different Engine pin from the compatibility smoke.
+    # Run both in parallel. Only tested-dist may export a fully verified bundle.
+    needs: import-isolation
+    outputs:
+      manifest: ${{ steps.bundle.outputs.manifest }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -161,18 +172,29 @@ jobs:
         with:
           python-version: '3.12'
       - name: Check the packaged participant template before building the worker
+        id: bundle
         run: |
           set -euo pipefail
           python -m proofmesh_client.bundle dist
           python scripts/check_bundle.py dist
           unzip -p dist/client.pyz proofmesh_client/installers/compose.yml | cmp - engine/deploy/verifier/compose.yml
+          echo "manifest=$(sha256sum dist/client-bundle.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Install musl toolchain for static Linux pm-worker
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends musl-tools
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
         with:
+          toolchain: stable
           targets: x86_64-unknown-linux-musl
+      - name: Cache participant Host, verifier and musl Worker dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            engine/rust -> target
+            independent-verifier -> target
+          key: participant-x86_64-unknown-linux-musl
+          save-if: ${{ github.event_name == 'push' }}
       # Stable promotion belongs to Engine after its production checks. A Client
       # merge must be testable before the corresponding public image exists.
       - name: Build the pinned participant candidate for integration tests
@@ -192,20 +214,44 @@ jobs:
           project_rev=$(jq -er '.goldbach_baseline.commit | select(test("^[0-9a-f]{40}$"))' engine/deploy/production/release.json)
           docker build --network=none --build-arg TARGETARCH=amd64 \
             --build-arg "PROJECT_REVISION=$project_rev" \
-            -f engine/deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
+            -f engine/deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker" &
+          image_pid=$!
+          trap 'kill "$image_pid" 2>/dev/null || true' EXIT
+          # The Docker context only contains the staged Worker and entrypoint.
+          cargo build --locked --manifest-path engine/rust/Cargo.toml -p pm-host --bin pm-host
+          cargo build --locked --manifest-path independent-verifier/Cargo.toml --bin pm-verifier-server
+          wait "$image_pid"
+          trap - EXIT
       - name: Exercise the packaged client with real v4 Host, Lean and Mathlib
         run: |
           set -euo pipefail
           python -m pip install 'psycopg[binary]>=3.2'
-          cargo build --locked --manifest-path engine/rust/Cargo.toml -p pm-host --bin pm-host
-          cargo build --locked --manifest-path independent-verifier/Cargo.toml --bin pm-verifier-server
           image=$(awk '$1=="image:" {print $2}' engine/deploy/verifier/compose.yml)
           python engine/scripts/e2e_participant.py --host engine/rust/target/debug/pm-host \
             --client dist/client.pyz \
             --verifier-server independent-verifier/target/debug/pm-verifier-server \
             --image "$image"
+
+  tested-dist:
+    needs: [verify, import-isolation, engine-smoke, participant-smoke]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Reproduce the smoke-tested bundle after all platforms pass
+        env:
+          EXPECTED_MANIFEST: ${{ needs.participant-smoke.outputs.manifest }}
+        run: |
+          set -euo pipefail
+          python -m proofmesh_client.bundle dist
+          python scripts/check_bundle.py dist
+          test "$(sha256sum dist/client-bundle.json | cut -d' ' -f1)" = "$EXPECTED_MANIFEST"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'push'
         with:
           name: tested-dist
           path: dist/
