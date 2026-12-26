@@ -3,10 +3,8 @@
 Requires a compiled `pm-host` binary (or ProofMesh Engine checkout with built
 `pm-host`) and PostgreSQL. It migrates a temporary schema via `pm-host --migrate`,
 seeds the public `even_sum_bound` demo task via `psycopg`, starts `pm-host` in
-mock-verifier mode bound strictly to `127.0.0.1`, and exercises `initialize`,
-`tools/list` (`list_work`, `claim_node`, `submit_proof`), and
-`list_work(view="tasks")` over the stdio proxy. No Lean or team credentials are
-used.
+mock-verifier mode on loopback, and exercises discovery, task listing and
+lease handoff over the stdio proxy. No Lean or team credentials are used.
 """
 
 import argparse
@@ -165,16 +163,23 @@ def smoke_proxy(exchange):
     assert initialized["result"]["serverInfo"]["name"] == "ProofMesh", initialized
     tools = exchange({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     names = {tool["name"] for tool in tools["result"]["tools"]}
-    assert {"list_work", "claim_node", "submit_proof"} <= names, sorted(names)
-    tasks = exchange({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {"name": "list_work", "arguments": {"view": "tasks"}},
-    })
-    assert not tasks["result"].get("isError"), tasks
-    text = tasks["result"]["content"][0]["text"]
-    assert "even_sum_bound" in text, text[:200]
+    assert {"list_work", "claim_node", "submit_proof", "save_checkpoint"} <= names, sorted(names)
+
+    def call(request_id, name, **arguments):
+        reply = exchange({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                          "params": {"name": name, "arguments": arguments}})
+        assert "result" in reply and not reply["result"].get("isError"), reply
+        return reply["result"]["content"][0]["text"]
+
+    tasks = call(3, "list_work", view="tasks")
+    assert "even_sum_bound" in tasks, tasks[:200]
+    claim = json.loads(call(4, "claim_node", agent_id="m1", node_id="demo_root",
+                            model_id="gpt-6.2-sol", harness="codex"))
+    assert claim["node_id"] == "demo_root" and claim["task_id"] == "even_sum_bound", claim
+    released = json.loads(call(5, "save_checkpoint", agent_id="m1", node_id=claim["node_id"],
+                               lease_epoch=claim["lease_epoch"], submission_id="smoke-release",
+                               release=True, note="Smoke test"))
+    assert released["released"] is True, released
     return len(names)
 
 
@@ -247,31 +252,20 @@ def seed_demo_task(database_url, schema):
     _validate_schema_name(schema)
     import psycopg
 
+    imports = json.dumps(["Mathlib.Data.Nat.Prime.Basic"])
+    statement = "2 + 2 ≤ 8"
     with psycopg.connect(database_url) as conn:
         with conn.transaction():
             conn.execute(f'SET LOCAL search_path TO "{schema}", public')
             conn.execute(
                 "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, allowed_imports) "
                 "VALUES (%s, %s, %s, %s, %s, %s)",
-                (
-                    "even_sum_bound",
-                    "Conjectures.Demo.EvenSumBound",
-                    "2 + 2 ≤ 8",
-                    '["Mathlib.Data.Nat.Prime.Basic"]',
-                    "lean",
-                    '["Mathlib.Data.Nat.Prime.Basic"]',
-                ),
+                ("even_sum_bound", "Conjectures.Demo.EvenSumBound", statement, imports, "lean", imports),
             )
             conn.execute(
                 "INSERT INTO nodes(task_id, node_id, status, statement, imports) "
                 "VALUES (%s, %s, %s, %s, %s)",
-                (
-                    "even_sum_bound",
-                    "demo_root",
-                    "OPEN",
-                    "2 + 2 ≤ 8",
-                    '["Mathlib.Data.Nat.Prime.Basic"]',
-                ),
+                ("even_sum_bound", "demo_root", "OPEN", statement, imports),
             )
 
 

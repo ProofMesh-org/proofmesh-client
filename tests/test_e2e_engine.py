@@ -121,71 +121,54 @@ def test_process_log_retries_a_windows_sharing_violation(tmp_path, monkeypatch):
     assert not path.exists()
 
 
+SMOKE_TOOLS = ("list_work", "claim_node", "submit_proof", "save_checkpoint")
+
+
+def smoke_exchange(message, tools=SMOKE_TOOLS):
+    if message["method"] == "initialize":
+        return {"result": {"serverInfo": {"name": "ProofMesh"}}}
+    if message["method"] == "tools/list":
+        return {"result": {"tools": [{"name": name} for name in tools]}}
+    assert message["method"] == "tools/call"
+    params = message["params"]
+    args = params["arguments"]
+    if params["name"] == "list_work":
+        assert args == {"view": "tasks"}
+        payload = {"tasks": [{"task_id": "even_sum_bound"}]}
+    elif params["name"] == "claim_node":
+        assert args["node_id"] == "demo_root" and args["agent_id"] == "m1"
+        payload = {"node_id": "demo_root", "task_id": "even_sum_bound", "lease_epoch": 6}
+    else:
+        assert params["name"] == "save_checkpoint"
+        assert args["node_id"] == "demo_root" and args["agent_id"] == "m1"
+        assert args["lease_epoch"] == 6 and args["release"] is True and args["submission_id"]
+        payload = {"released": True}
+    return {"result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}
+
+
 def test_smoke_proxy_uses_canonical_mcp_tools():
     seen = []
 
     def exchange(message):
-        seen.append(message)
-        method = message["method"]
-        if method == "initialize":
-            return {"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "ProofMesh"}}}
-        if method == "tools/list":
-            return {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "result": {
-                    "tools": [
-                        {"name": "list_work"},
-                        {"name": "claim_node"},
-                        {"name": "submit_proof"},
-                        {"name": "manage_task"},
-                    ]
-                },
-            }
-        if method == "tools/call":
-            assert message["params"] == {"name": "list_work", "arguments": {"view": "tasks"}}
-            return {
-                "jsonrpc": "2.0",
-                "id": 3,
-                "result": {"content": [{"type": "text", "text": json.dumps({"tasks": [{"task_id": "even_sum_bound"}]})}]},
-            }
-        raise AssertionError(f"unexpected method: {method}")
+        seen.append(message.get("params", {}).get("name", message["method"]))
+        return smoke_exchange(message)
 
-    assert smoke_proxy(exchange) == 4
-    assert [msg["method"] for msg in seen] == ["initialize", "tools/list", "tools/call"]
+    assert smoke_proxy(exchange) == len(SMOKE_TOOLS)
+    assert seen == ["initialize", "tools/list", "list_work", "claim_node", "save_checkpoint"]
 
 
-def test_smoke_proxy_rejects_legacy_only_catalog_and_tool_errors():
-    def legacy_catalog(message):
-        if message["method"] == "initialize":
-            return {"result": {"serverInfo": {"name": "ProofMesh"}}}
-        return {
-            "result": {
-                "tools": [
-                    {"name": "list_tasks"},
-                    {"name": "claim_next_node"},
-                    {"name": "submit_proof"},
-                ]
-            }
-        }
-
+@pytest.mark.parametrize("missing", SMOKE_TOOLS)
+def test_smoke_proxy_rejects_incomplete_catalog(missing):
+    tools = [name for name in SMOKE_TOOLS if name != missing]
     with pytest.raises(AssertionError):
-        smoke_proxy(legacy_catalog)
+        smoke_proxy(lambda message: smoke_exchange(message, tools))
 
+
+def test_smoke_proxy_rejects_tool_errors():
     def failing_list_work(message):
-        if message["method"] == "initialize":
-            return {"result": {"serverInfo": {"name": "ProofMesh"}}}
-        if message["method"] == "tools/list":
-            return {
-                "result": {
-                    "tools": [
-                        {"name": "list_work"},
-                        {"name": "claim_node"},
-                        {"name": "submit_proof"},
-                    ]
-                }
-            }
-        return {"result": {"isError": True, "content": [{"type": "text", "text": "even_sum_bound denied"}]}}
+        if message["method"] == "tools/call":
+            return {"result": {"isError": True, "content": [{"type": "text", "text": "even_sum_bound denied"}]}}
+        return smoke_exchange(message)
 
     with pytest.raises(AssertionError):
         smoke_proxy(failing_list_work)
@@ -321,23 +304,7 @@ def test_run_migrates_first_seeds_via_psycopg_and_starts_pm_host(tmp_path, monke
     def fake_start_proxy(command):
         events.append(("proxy", command))
 
-        def exchange(message):
-            if message["method"] == "initialize":
-                return {"result": {"serverInfo": {"name": "ProofMesh"}}}
-            if message["method"] == "tools/list":
-                return {
-                    "result": {
-                        "tools": [
-                            {"name": "list_work"},
-                            {"name": "claim_node"},
-                            {"name": "submit_proof"},
-                        ]
-                    }
-                }
-            assert message["params"] == {"name": "list_work", "arguments": {"view": "tasks"}}
-            return {"result": {"content": [{"type": "text", "text": "even_sum_bound"}]}}
-
-        yield exchange
+        yield smoke_exchange
 
     monkeypatch.setattr(e2e_engine, "free_port", lambda: 45123)
     monkeypatch.setattr(e2e_engine.subprocess, "run", fake_run)
@@ -359,7 +326,7 @@ def test_run_migrates_first_seeds_via_psycopg_and_starts_pm_host(tmp_path, monke
     insert_sql = [sql for sql, _ in executed_sql if sql.startswith("INSERT INTO ")]
     assert len(insert_sql) == 2
     assert all("%s" in sql and "?" not in sql for sql in insert_sql)
-    assert "e2e ok: Host 4.2.1 tools=3 task=even_sum_bound" in capsys.readouterr().out
+    assert "e2e ok: Host 4.2.1 tools=4 task=even_sum_bound" in capsys.readouterr().out
 
 
 @pytest.mark.skipif(not ((HOST_BIN or ENGINE) and DATABASE),

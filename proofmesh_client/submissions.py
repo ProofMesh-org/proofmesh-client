@@ -13,8 +13,22 @@ def lease_key(args):
     return args.get("agent_id"), args.get("node_id")
 
 
-def submission_key(name, args):
-    return name, *lease_key(args), args.get("lease_epoch"), args.get("submission_id")
+def is_draft(name, args):
+    return name == "submit_proof" and isinstance(args, dict) and args.get("mode") == "draft"
+
+
+def receipt_operation(name, args):
+    """Host receipts use a verb and the submitted artifact, even for multi-mode tools."""
+    mode = args.get("mode")
+    if is_draft(name, args):
+        return f"verify_{mode}"
+    if name == "decompose_node" and mode in ("skeleton", "refinement"):
+        return f"submit_{mode}"
+    return name
+
+
+def submission_key(operation, args):
+    return operation, *lease_key(args), args.get("lease_epoch"), args.get("submission_id")
 
 
 class PendingJobs(dict):
@@ -29,25 +43,29 @@ class PendingJobs(dict):
             return
         sid = args.get("submission_id", data.get("submission_id"))
         bound = dict(claim, submission_id=sid if isinstance(sid, str) else None)
-        key = submission_key(name, bound)
+        operation = receipt_operation(name, args)
+        key = submission_key(operation, bound)
+        if operation != name:
+            bound["mode"] = args["mode"]
         job = data["job_id"] if isinstance(data.get("job_id"), str) else key
         if job in self or key in self.by_submission:
             return
-        if name in ("submit_proof", "verify_draft"):
-            bound["digest"] = digest_args(dict(args, submission_id=bound["submission_id"]), draft=name == "verify_draft")
+        if name == "submit_proof":
+            bound["digest"] = digest_args(dict(args, submission_id=bound["submission_id"]), draft=is_draft(name, args))
         self[job] = (name, bound)
-        if job != (guard := submission_key(name, {**claim, **args})):
+        if job != (guard := submission_key(operation, {**claim, **args})):
             self.discard(guard)
         if job != key and bound["submission_id"] is not None:
             self.by_submission[key] = job
-        if name == "verify_draft":
+        if is_draft(name, args):
             self.drafts.setdefault(lease_key(claim), set()).add(job)
         return job
 
     def discard(self, job):
         if original := self.pop(job, None):
-            self.by_submission.pop(submission_key(*original), None)
-            self.drafts.get(lease_key(original[1]), set()).discard(job)
+            name, bound = original
+            self.by_submission.pop(submission_key(receipt_operation(name, bound), bound), None)
+            self.drafts.get(lease_key(bound), set()).discard(job)
             return original
 
     def settle(self, args, data):

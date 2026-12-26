@@ -38,7 +38,8 @@ Host 侧 v4 身份迁移与成员公告以 [ProofMesh 成员接入与 v4 升级]
 - `install`、`register`、`run`、`clients`、`connect`、`upgrade`、`--restart` 和自动卸载退出；客户端仅保留 `login`、`doctor`、`api`、`mcp` 四条命令，并输出标准启动参数由用户或其 Agent 注册。
 - `provide`、`prover-prompt`、`--agent-slot` 与无效的 `--allow-agent-approve-replan` 退出；Agent 自行调度，权限由 Host 决定。
 - Verifier 部署已随 ProofMesh v4（Cutover-3B）迁至独立服务 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier)（`pm-worker --service`）；原 `worker.pyz` 与直连 `pm-host` 的 Docker/Direct 路径退役（`--direct` 给出迁移提示）。菜单 4 自动通过 Docker Compose v2 以 `PM_VERIFY_WORKER_TOKEN_FILE` 运行统一验证节点（详见 [README 独立验证节点](../README.md#独立验证节点)）；旧 `participant-v3.1/v3.2` 容器由服务端兼容层平滑承载。
-- MCP stdio 代理兼容 v4 正交工具集（`list_work`、`inspect_task`、`search_knowledge`、`manage_lease`、`submit_proof(mode=draft|final)`、`decompose_node(mode=skeleton|refinement)`、`task_notes`、`notices`、`manage_task`、`replan_node`），并在 Host 退役内置 `verify_draft` 时放行当前有效租约的 `submit_proof` 提交；`api` 对 `/api/v4/projects` 等只读路径支持有界 429 重试（见[研究项目指引](RESEARCH_PROJECTS.md#3-gzip-压缩与-http-429-行为)）。
+- MCP stdio 代理使用 v4 正交工具集（`list_work`、`inspect_task`、`search_knowledge`、`manage_lease`、`submit_proof(mode=draft|final)`、`decompose_node(mode=skeleton|refinement)`、`task_notes`、`notices`、`manage_task`、`replan_node`）；草稿验证统一通过 `submit_proof(mode="draft")`，正式提交复用同一工具的 `mode="final"`。内置草稿队列退役时，仍允许持有有效租约的成员提交正式证明；`api` 对 `/api/v4/projects` 等只读路径支持有界 429 重试（见[研究项目指引](RESEARCH_PROJECTS.md#3-gzip-压缩与-http-429-行为)）。
+- 迁移旧 MCP 调用时，按 `tools/list` 返回的参数模式改用正交工具，例如用 `manage_lease(action="renew")` 续租。按提交键查询 `get_verification_job` 时，`operation` 沿用 Host 保存的操作标识。需回退到旧调用时，配套恢复支持旧别名的 Host、客户端和调用方。
 - `status`、`planner-watch`、`live`、`dispatch-queue`、`tiers`、`search-toolkit`、`notes`、`proposals`、`credits`、`leaderboard`、`verifiers`、`metacognition`、`reflect`、`red-team` 及其别名改用 Web、MCP 或 `api`；`api` 不提供轮询、报表格式化及 `export-merged` / `certificate` 文件导出。
 
 ## 分发渠道
