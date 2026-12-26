@@ -51,6 +51,7 @@ from .verifier_docker import (
     _rollback_verifier as _rollback_verifier_impl,
     _stop_watchtower_safely,
     _up_cmd,
+    _watchtower_absent,
     _write_secret_volume,
 )
 
@@ -179,6 +180,10 @@ def install_verifier(
     )
     prev_image_id, restart_verifier = (
         _inspect_verifier(prev_dc, env) if prev_uses_floating else (None, True)
+    )
+    # After compose down the files remain, but up may create both services.
+    remove_watchtower = (
+        auto and not restart_verifier and not prev_image_id and _watchtower_absent(prev_dc, env)
     )
 
     vol_mutated = False
@@ -325,6 +330,7 @@ def install_verifier(
             prev_image=prev_image,
             prev_image_id=prev_image_id,
             restart_verifier=restart_verifier,
+            remove_watchtower=remove_watchtower,
             target=target,
             vol_name=vol_name,
             vol_mutated=vol_mutated,

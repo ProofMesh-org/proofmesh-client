@@ -211,6 +211,15 @@ def _inspect_verifier(dc, env):
     raise ValueError("无法确认旧 Verifier 镜像 ID 或容器状态，请检查 Docker 后重试。")
 
 
+def _watchtower_absent(dc, env):
+    cid = _docker_query(dc + ["ps", "-a", "-q", "watchtower"], env)
+    if cid == "":
+        return True
+    if cid and _CONTAINER_ID_RE.fullmatch(cid):
+        return False
+    raise ValueError("无法确认旧 Watchtower 容器状态，请检查 Docker 后重试。")
+
+
 def _run_quietly(cmd, env, timeout):
     try:
         result = subprocess.run(
@@ -273,6 +282,7 @@ def _rollback_verifier(
     url,
     worker,
     token,
+    remove_watchtower=False,
     atomic_write_fn=atomic_write,
     restore_file_fn=restore_file,
 ):
@@ -372,9 +382,10 @@ def _rollback_verifier(
 
     rb_env = _legacy_rollback_env(env, snaps, compose, overlay, url, worker, token)
     if not restart_verifier and not prev_image_id:
-        if _run_quietly(prev_dc + ["rm", "-sf", "verifier"], rb_env, DOWN_TIMEOUT_SECS):
+        services = ["verifier", "watchtower"] if remove_watchtower else ["verifier"]
+        if _run_quietly(prev_dc + ["rm", "-sf", *services], rb_env, DOWN_TIMEOUT_SECS):
             return ("cleaned", "安装前没有旧 Verifier 容器，已清理候选容器并保留旧配置。")
-        return ("cleanup_failed", f"未能清理候选 Verifier 容器，请手动核查：{manual_cmd}")
+        return ("cleanup_failed", f"未能清理候选容器（{', '.join(services)}），请手动核查：{manual_cmd}")
 
     if prev_image_id:
         try:

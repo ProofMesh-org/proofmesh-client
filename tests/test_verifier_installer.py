@@ -1430,6 +1430,8 @@ def test_21_unknown_image_aborts_before_pull_or_mutation(tmp_path, monkeypatch, 
         ("rollback_stopped", ["up", "ps", "inspect"], "容器运行状态与回滚前不符"),
         ("stopped", ["create", "ps", "inspect"], "容器保持停止"),
         ("absent", ["rm"], "已清理候选"),
+        ("existing_watchtower", ["rm"], "已清理候选"),
+        ("unknown_watchtower", [], "无法确认旧 Watchtower"),
         ("cleanup_failed", ["rm"], "未能清理候选"),
         ("rollback_missing", ["up", "ps"], "核对旧镜像 ID 失败"),
     ],
@@ -1442,11 +1444,15 @@ def test_22_auto_upgrade_rollback_pins_image_and_checks_previous_state(
     rb_override = tmp_path / "participant.rollback.next.yml"
     image_b = "sha256:" + "b" * 64
     events = []
-    absent = case in ("absent", "cleanup_failed")
+    absent = case in ("absent", "cleanup_failed", "existing_watchtower", "unknown_watchtower")
 
     def fake_run(argv, **kwargs):
         inspecting_rollback = "pull" in events
         cid = "123456abcdef" if inspecting_rollback else _CID
+        if argv[-4:] == ["ps", "-a", "-q", "watchtower"]:
+            events.append("watchtower")
+            prior = _CID if case == "existing_watchtower" else ""
+            return subprocess.CompletedProcess(argv, int(case == "unknown_watchtower"), prior, "")
         if argv[-4:] == _PS:
             events.append("ps")
             missing = absent or (inspecting_rollback and case == "rollback_missing")
@@ -1468,8 +1474,12 @@ def test_22_auto_upgrade_rollback_pins_image_and_checks_previous_state(
             return subprocess.CompletedProcess(argv, 0, "", "")
         elif "up" in argv and str(tmp_path / "participant.next.yml") in argv:
             events.append("up")
+            if case == "absent":
+                return subprocess.CompletedProcess(argv, 0, "", "")
             raise subprocess.CalledProcessError(1, argv)
-        elif argv[-3:] == ["rm", "-sf", "verifier"]:
+        elif "rm" in argv:
+            services = ["verifier"] if case == "existing_watchtower" else ["verifier", "watchtower"]
+            assert argv[argv.index("rm"):] == ["rm", "-sf", *services]
             events.append("rm")
             return subprocess.CompletedProcess(argv, int(case == "cleanup_failed"), "", "")
         else:
@@ -1496,12 +1506,14 @@ def test_22_auto_upgrade_rollback_pins_image_and_checks_previous_state(
     monkeypatch.setattr(vi, "atomic_write", fake_atomic_write)
     with pytest.raises(ValueError) as exc_info:
         vi.install_verifier(
-            "https://example.org", s["token_path"], auto_upgrade=True, enroll_fn=_enroll_ok()
+            "https://example.org", s["token_path"], auto_upgrade=True,
+            enroll_fn=_enroll_ok(ready=case != "absent"), sleep_fn=lambda _: None,
         )
     msg = str(exc_info.value)
     assert {p: util.snapshot_file(p) for p in tmp_path.iterdir()} == before
-    probes = ["ps"] if absent else ["ps", "inspect"]
-    assert events == probes + ["pull", "up"] + rollback
+    probes = ["ps", "watchtower"] if absent else ["ps", "inspect"]
+    candidate = [] if case == "unknown_watchtower" else ["pull", "up"]
+    assert events == probes + candidate + rollback
     assert expected in msg
     assert " up -d" not in msg
     assert ("已恢复旧配置并重新启动旧 Verifier 服务" in msg) is (case == "restored")
