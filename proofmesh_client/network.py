@@ -234,14 +234,21 @@ def _probe_dual(url, proxy_url, *, route, extra_handlers, timeout):
 
 
 def _select_auto(proxy_res, direct_res, proxy_source, extra_handlers, *, diagnostic=False):
-    """Choose the faster working route from completed probes, or return None if neither works."""
+    """Prefer a 2xx response, then use latency to break ties between reachable routes."""
     if proxy_res and proxy_res.ok and direct_res and direct_res.ok:
-        if proxy_res.elapsed_ms - direct_res.elapsed_ms >= 100 and direct_res.elapsed_ms * 1.5 <= proxy_res.elapsed_ms:
+        proxy_2xx = proxy_res.status is not None and 200 <= proxy_res.status < 300
+        direct_2xx = direct_res.status is not None and 200 <= direct_res.status < 300
+        reason = None
+        if direct_2xx and not proxy_2xx:
+            reason = f"代理返回 HTTP {proxy_res.status}，直连返回 HTTP {direct_res.status}"
+        elif proxy_2xx == direct_2xx and (
+            proxy_res.elapsed_ms - direct_res.elapsed_ms >= 100
+            and direct_res.elapsed_ms * 1.5 <= proxy_res.elapsed_ms
+        ):
             reason = f"直连更快（直连 {direct_res.elapsed_ms} ms < 代理 {proxy_res.elapsed_ms} ms）"
+        if reason:
             return NetworkSelection("auto", "direct", None, "direct",
                                     build_proxy_opener("direct", extra_handlers), reason)
-        return NetworkSelection("auto", "system", proxy_res.proxy, None,
-                                build_proxy_opener("system", extra_handlers))
     if proxy_res and proxy_res.ok:
         return NetworkSelection("auto", "system", proxy_res.proxy, None,
                                 build_proxy_opener("system", extra_handlers))
