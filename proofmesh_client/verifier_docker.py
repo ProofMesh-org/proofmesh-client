@@ -39,16 +39,7 @@ def _can_bind_secret(image, token_file):
         "-c",
         "test -r /run/secrets/draft_pat",
     ]
-    try:
-        result = subprocess.run(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=30,
-        )
-        return result.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+    return _run_quietly(cmd, env=None, timeout=30)
 
 
 def _write_secret_volume(
@@ -72,23 +63,18 @@ def _write_secret_volume(
         raise ValueError("无效的凭据属主格式")
 
     payload = token if isinstance(token, bytes) else (token + "\n").encode("utf-8")
+    script = (
+        "umask 077 && tmp=$(mktemp /secret/.pat.XXXXXX) && "
+        "trap 'rm -f \"$tmp\"' EXIT && "
+        f'cat >"$tmp" && chown {owner} "$tmp" && chmod {mode} "$tmp" && '
+    )
     if snapshot:
-        script = (
-            "umask 077 && tmp=$(mktemp /secret/.pat.XXXXXX) && "
-            "trap 'rm -f \"$tmp\"' EXIT && "
-            f'cat >"$tmp" && chown {owner} "$tmp" && chmod {mode} "$tmp" && '
+        script += (
             "{ if [ -f /secret/draft_pat ]; then "
             "stat -c '%a:%u:%g' /secret/draft_pat && cat /secret/draft_pat || exit 1; "
             "fi; } && "
-            'mv -f "$tmp" /secret/draft_pat'
         )
-    else:
-        script = (
-            "umask 077 && tmp=$(mktemp /secret/.pat.XXXXXX) && "
-            "trap 'rm -f \"$tmp\"' EXIT && "
-            f'cat >"$tmp" && chown {owner} "$tmp" && chmod {mode} "$tmp" && '
-            'mv -f "$tmp" /secret/draft_pat'
-        )
+    script += 'mv -f "$tmp" /secret/draft_pat'
 
     cmd = [
         "docker",
@@ -158,19 +144,25 @@ def _restore_secret_volume(image, vol_name, snap):
         return False
 
 
-def _redact_logs(dc, env, token):
-    """Fetch recent container logs with current and pattern-matched PATs redacted."""
+def _capture_docker(cmd, env, timeout):
     try:
-        logs = subprocess.run(
-            dc + ["logs", "--no-color", "--tail", "15"],
+        return subprocess.run(
+            cmd,
             env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10,
+            timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _redact_logs(dc, env, token):
+    """Fetch recent container logs with current and pattern-matched PATs redacted."""
+    logs = _capture_docker(dc + ["logs", "--no-color", "--tail", "15"], env, timeout=10)
+    if logs is None:
         return ""
     output = (logs.stdout or "") + (logs.stderr or "")
     if token:
@@ -180,19 +172,8 @@ def _redact_logs(dc, env, token):
 
 def _docker_query(cmd, env):
     """Keep a successful empty listing distinct from a failed Docker query."""
-    try:
-        result = subprocess.run(
-            cmd,
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if result.returncode != 0 or result.stdout is None:
+    result = _capture_docker(cmd, env, timeout=15)
+    if result is None or result.returncode != 0 or result.stdout is None:
         return None
     return result.stdout.strip()
 
@@ -287,6 +268,11 @@ def _rollback_verifier(
     restore_file_fn=restore_file,
 ):
     """Clean up a failed first install or safely roll back a failed reinstall."""
+    def restore_configs():
+        if not commit_started:
+            return []
+        return [path for path, snap in snaps.items() if not restore_file_fn(path, snap)]
+
     if not has_prev:
         if container_touched:
             cleanup_files = []
@@ -302,13 +288,8 @@ def _rollback_verifier(
         else:
             down_ok = True
 
-        if commit_started:
-            failed_files = [p for p, s in snaps.items() if not restore_file_fn(p, s)]
-            files_ok = not failed_files
-        else:
-            failed_files = []
-            files_ok = True
-
+        failed_files = restore_configs()
+        files_ok = not failed_files
         if down_ok and files_ok:
             return ("cleaned", "")
 
@@ -359,12 +340,7 @@ def _rollback_verifier(
     else:
         cred_ok = True
 
-    if commit_started:
-        failed_files = [p for p, s in snaps.items() if not restore_file_fn(p, s)]
-        files_ok = not failed_files
-    else:
-        files_ok = True
-
+    files_ok = not restore_configs()
     prev_dc = _compose_cmd(project, prev_files)
     # A manual up with the restored floating tag could start the failed image again.
     manual_cmd = _format_cmd(prev_dc) + (
