@@ -139,9 +139,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/ProofMesh
-          # Match the packaged participant-v3.5.0 template to Engine v4.3.1.
+          # Match the packaged participant-v3.5.1 template to the Engine v4.4.0 candidate.
           # Keep engine-smoke on v4.2.1 for backwards compatibility.
-          ref: 7dedcf8d998d9e9c5207f07263d48955cb9a361e
+          ref: be5bfa6f416122eb76f90b8c0eef2ce00fdc3b7e
           path: engine
           persist-credentials: false
       - name: Check the participant template against the pinned Engine

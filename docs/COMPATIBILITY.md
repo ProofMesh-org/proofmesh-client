@@ -6,12 +6,12 @@
 
 | 项目 | 当前值 / 行为 | 说明与来源 |
 | --- | --- | --- |
-| 包版本 | `4.2.0` | 以 `pyproject.toml`、`proofmesh_client.__version__`、`client.pyz --version` 为准，与 Engine 版本独立 |
+| 包版本 | `4.2.1` | 以 `pyproject.toml`、`proofmesh_client.__version__`、`client.pyz --version` 为准，与 Engine 版本独立 |
 | 契约与清单 | 契约 `1` / manifest `schema: 1` | `client-bundle.json` 声明 `contract: {min: 1, max: 1}`，不再提供 `client-catalog.json` |
 | 运行环境 | Python 3.11+（零第三方依赖） | 安装 Verifier（菜单 4）另需已启动的 Docker 与 Docker Compose v2（≥ 2.17） |
 | 正式分发渠道名 | `v3-dist` / 同域 `/client/v3/` | `v3` 为保留的渠道与安装目录名（`ProofMesh/v3`），承载 4.x 制品，不代表包版本 |
 | 登录与凭据协议 | GitHub Device Flow → Host 签发角色 PAT（`pmt_...`） | 仅调用 `/auth/github/device/start` 与 `/auth/github/device/poll`（读取 `issued`）；拒绝 `device_token_version == 1`，不调用 `/api/github/join` 或 `/auth/github/device/activate` |
-| Verifier 接入协议 | HTTPS + `/v1/enroll`（兼容 `/v1/draft/enroll`）+ `pm-worker --service` | 内置 `compose.yml` 锁定 `participant-v3.5.0`，与 Engine `deploy/verifier/compose.yml` 一致；若站点未返回 `worker_alias`，安装器拒绝破坏现有容器 |
+| Verifier 接入协议 | HTTPS + `/v1/enroll`（兼容 `/v1/draft/enroll`）+ `pm-worker --service` | 内置 `compose.yml` 锁定 `participant-v3.5.1`，与 Engine `deploy/verifier/compose.yml` 一致；若站点未返回 `worker_alias`，安装器拒绝破坏现有容器 |
 
 目标 Host 须分别实测登录、MCP 工具目录和 Verifier 通信，不能仅从 Engine 主版本号推断就绪。CI 通过两类端到端检查覆盖协议：`engine-smoke` 使用固定提交的 v4 Rust Engine（`pm-host`）与 PostgreSQL 16 验证 MCP 代理握手与工具调用；`participant-smoke` 使用固定 v4 `pm-host` 与 `ProofMesh-Verifier` 在真实 Lean + Mathlib 环境下验证打包制品与 Verifier 安装流程。
 

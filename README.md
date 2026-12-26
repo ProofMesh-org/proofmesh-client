@@ -2,7 +2,7 @@
 
 通过 MCP 让本机 Agent 参与 Lean 证明，或通过 Docker 运行统一验证节点。客户端需要 Python 3.11+，仅依赖标准库。请始终使用团队提供的可信 HTTPS 地址。
 
-当前包版本为 **4.2.0**（以 [pyproject.toml](pyproject.toml)、`proofmesh_client.__version__` 及 `client.pyz --version` 为准），通信契约版本为 `1`。命令与路径中的 `v3`、`v3-dist`、`/client/v3`、`ProofMesh/v3`（以及 DEV 渠道的 `v3-dev-dist`、`ProofMesh/v3-dev`）均为保留的分发渠道和目录名，**不代表包版本**。
+当前包版本为 **4.2.1**（以 [pyproject.toml](pyproject.toml)、`proofmesh_client.__version__` 及 `client.pyz --version` 为准），通信契约版本为 `1`。命令与路径中的 `v3`、`v3-dist`、`/client/v3`、`ProofMesh/v3`（以及 DEV 渠道的 `v3-dev-dist`、`ProofMesh/v3-dev`）均为保留的分发渠道和目录名，**不代表包版本**。
 
 4.x 客户端要求目标 Host 在 GitHub 设备授权轮询中直接签发按角色隔离的个人令牌（`pmt_...`），不再支持旧版 v1 设备激活。版本支持矩阵、旧版迁移与回滚见[兼容、迁移与回滚说明](docs/COMPATIBILITY.md)。
 
@@ -82,7 +82,7 @@ $installer = [scriptblock]::Create((irm https://raw.githubusercontent.com/ProofM
 在已启用独立验证服务（`/v1/enroll`，兼容回退 `/v1/draft/enroll`）的 HTTPS 站点，启动 Docker（含 Compose v2 ≥ 2.17），运行一键安装命令选择 `4`（或传入 `verifier`，也可同时选择其他角色）。安装器复用或申请 `draft_verifier` 令牌，拉取预编译 Lean + Mathlib 镜像（首次约数 GB），等待容器健康检查与 `/v1/enroll`（或 `/v1/draft/enroll`）就绪确认。
 
 - **正式渠道新装默认启用 Watchtower 自动升级**。Watchtower 挂载 `/var/run/docker.sock`，具备等同宿主机 root 级别的 Docker 管理权限。它每小时检查当前 Compose 项目的 Verifier，跟踪浮动标签 `participant-v3`，升级时最长等待 780 秒排空。
-  - **需要固定版本时**，每次运行安装脚本都传入 `verifier --no-auto-upgrade`（PowerShell 用 `-NoAutoUpgrade verifier`）。安装器使用 [`compose.yml`](proofmesh_client/installers/compose.yml) 锁定的镜像（当前为 `participant-v3.5.0`），后续重跑脚本手动升级。
+  - **需要固定版本时**，每次运行安装脚本都传入 `verifier --no-auto-upgrade`（PowerShell 用 `-NoAutoUpgrade verifier`）。安装器使用 [`compose.yml`](proofmesh_client/installers/compose.yml) 锁定的镜像（当前为 `participant-v3.5.1`），后续重跑脚本手动升级。
   - **正式渠道交互安装或重装**时，未指定开关会显示 `[Y/n]`。回车或读到 EOF 都会启用自动升级，即使上次选择了固定版本。输入 `n` 或 `no` 可关闭。
   - **正式渠道非交互安装**时，未指定开关则新装启用，重装沿用原选择。安装器检查凭据目录中的文件。有 `participant.auto-upgrade.yml` 表示开启，仅有 `participant.json` 而无该文件表示关闭，两者都没有则按新装处理。
   - 显式开启用 `verifier --auto-upgrade`（PowerShell 用 `-AutoUpgrade verifier`）。显式开关会跳过询问。DEV 渠道仅支持固定镜像，拒绝开启自动升级。
