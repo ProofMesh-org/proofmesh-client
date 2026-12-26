@@ -539,7 +539,7 @@ def add_login(commands):
         dest="auto_upgrade",
         action="store_true",
         default=None,
-        help="opt in to hourly Watchtower auto-upgrades",
+        help="enable hourly Watchtower updates (default for new stable Verifier installs)",
     )
     up.add_argument(
         "--no-auto-upgrade",
