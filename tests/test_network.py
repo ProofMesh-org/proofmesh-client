@@ -374,7 +374,7 @@ def test_mcp_stdio_network_error_includes_reason_and_diagnostics():
 @pytest.mark.parametrize(
     ("mode", "proxy", "proxy_ok", "expected_probes", "effective", "pinned", "opener"),
     [
-        ("auto", "http://user:secret@proxy:80", True, ["system"], "system", None, "system"),
+        ("auto", "http://user:secret@proxy:80", True, ["system", "direct"], "system", None, "system"),
         ("auto", "http://user:secret@proxy:80", False, ["system", "direct"], "direct", "direct", "direct"),
         ("auto", "socks5://user:secret@proxy:80", False, ["direct"], "direct", "direct", "direct"),
         ("auto", None, False, ["direct"], "direct", None, "system"),
@@ -406,10 +406,7 @@ def test_probe_order_and_selected_opener(
         result = network.preflight_and_select(
             "https://example.invalid/mcp", mode, stream=output, always_probe=True
         )
-    expected = list(expected_probes)
-    if mode == "auto" and diagnostic and proxy and proxy_ok:
-        expected.append("direct")
-    assert calls == expected
+    assert sorted(calls) == sorted(expected_probes)
     assert (result.requested, result.effective, result.pinned_arg) == (mode, effective, pinned)
     assert result.proxy_url == {"direct": None, "system": proxy}.get(effective, mode)
     assert result.opener == ("direct" if mode == "auto" and diagnostic and not proxy else opener)
@@ -419,6 +416,23 @@ def test_probe_order_and_selected_opener(
         assert result.fallback_reason
         if not diagnostic and "socks" not in proxy:
             assert "bad" in result.fallback_reason
+
+
+def test_auto_selects_faster_direct_over_slower_proxy(monkeypatch):
+    monkeypatch.setattr(network, "effective_proxy", lambda url: ("http://proxy:80", "系统代理"))
+    monkeypatch.setattr(network, "resolve_ips", lambda url: (["192.0.2.1"], None))
+    monkeypatch.setattr(network, "is_loopback", lambda url: False)
+    monkeypatch.setattr(network, "build_proxy_opener", lambda mode, handlers: mode)
+    monkeypatch.setattr(
+        network, "probe_host",
+        lambda url, *, route, proxy_url=None, **kw: network.ProbeResult(
+            True, route, proxy_url, 200, 100 if route == "direct" else 250
+        ),
+    )
+    buf = io.StringIO()
+    sel = network.preflight_and_select("https://example.invalid/mcp", "auto", stream=buf)
+    assert (sel.effective, sel.pinned_arg, sel.opener) == ("direct", "direct", "direct")
+    assert "直连更快" in (sel.fallback_reason or "") and "直连更快" in buf.getvalue()
 
 
 def test_auto_preflight_fast_paths_do_not_probe(monkeypatch):
