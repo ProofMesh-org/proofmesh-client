@@ -1,6 +1,9 @@
 import multiprocessing
 import os
+import sys
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -288,7 +291,7 @@ def test_multi_role_write_failure_rolls_back_already_written_credentials(
             _write_token(prover_path, "pmt_m2_prover")
             prover_bytes = prover_path.read_bytes()
 
-        orig_write = device_login.compare_and_replace
+        orig_write = util.compare_and_replace
         calls = 0
 
         def fail_second_write(path, content, expected, *, mode=0o600):
@@ -298,7 +301,7 @@ def test_multi_role_write_failure_rolls_back_already_written_credentials(
                 raise OSError("disk full")
             return orig_write(path, content, expected, mode=mode)
 
-        monkeypatch.setattr(device_login, "compare_and_replace", fail_second_write)
+        monkeypatch.setattr(util, "compare_and_replace", fail_second_write)
         assert cli.main(["login", "--url", host.origin, "--install", "1", "3", "--reauthorize"]) == 1
         captured = _assert_no_token_leak(capsys)
         assert "无法写入" in captured.err
@@ -378,7 +381,7 @@ def test_post_snapshot_pre_write_external_modification_rejected(
         old_bytes = planner_path.read_bytes()
         old_ino = planner_path.stat().st_ino
         new_ino = None
-        orig_capture = device_login.capture_file_state
+        orig_capture = util.capture_file_state
         mutated = False
 
         def mutate_after_snapshot(path):
@@ -401,7 +404,7 @@ def test_post_snapshot_pre_write_external_modification_rejected(
                     planner_path.symlink_to(outside)
             return state
 
-        monkeypatch.setattr(device_login, "capture_file_state", mutate_after_snapshot)
+        monkeypatch.setattr(util, "capture_file_state", mutate_after_snapshot)
         rc = cli.main(["login", "--url", host.origin, "--install", "3", "--reauthorize"])
         assert rc == 1
         captured = _assert_no_token_leak(capsys)
@@ -471,7 +474,7 @@ def test_multi_role_post_snapshot_edit_on_second_role_rolls_back_first(
         planner_path = _write_token(_token_path(home, host.origin, "m1", "planner"), "pmt_m2_planner")
         prover_path = _write_token(_token_path(home, host.origin, "m1", "prover"), "pmt_m2_prover")
         planner_bytes = planner_path.read_bytes()
-        orig_car = device_login.compare_and_replace
+        orig_car = util.compare_and_replace
         calls = 0
 
         def mutate_prover_after_first_write(path, content, expected, *, mode=0o600):
@@ -482,7 +485,7 @@ def test_multi_role_post_snapshot_edit_on_second_role_rolls_back_first(
                 device_login.atomic_write(prover_path, b"pmt_external_prover\n")
             return res
 
-        monkeypatch.setattr(device_login, "compare_and_replace", mutate_prover_after_first_write)
+        monkeypatch.setattr(util, "compare_and_replace", mutate_prover_after_first_write)
         rc = cli.main(["login", "--url", host.origin, "--install", "1", "3", "--reauthorize"])
         assert rc == 1
         captured = _assert_no_token_leak(capsys)
@@ -518,7 +521,7 @@ def test_multi_role_rollback_refuses_to_clobber_external_edit_on_first_role(
             _write_token(planner_path, "pmt_m2_planner")
         prover_path = _write_token(_token_path(home, host.origin, "m1", "prover"), "pmt_m2_prover")
         prover_bytes = prover_path.read_bytes()
-        orig_car = device_login.compare_and_replace
+        orig_car = util.compare_and_replace
         calls = 0
 
         def mutate_first_then_fail_second(path, content, expected, *, mode=0o600):
@@ -531,7 +534,7 @@ def test_multi_role_rollback_refuses_to_clobber_external_edit_on_first_role(
                 device_login.atomic_write(planner_path, b"pmt_external_after_write\n")
             return res
 
-        monkeypatch.setattr(device_login, "compare_and_replace", mutate_first_then_fail_second)
+        monkeypatch.setattr(util, "compare_and_replace", mutate_first_then_fail_second)
         rc = cli.main(["login", "--url", host.origin, "--install", "1", "3", "--reauthorize"])
         assert rc == 1
         captured = _assert_no_token_leak(capsys)
@@ -558,3 +561,229 @@ def test_lock_directory_serializes_cooperating_processes(tmp_path):
     second_enter, second_exit = intervals[1]
     assert first_enter < first_exit <= second_enter < second_exit
     assert list(target_dir.iterdir()) == []
+
+
+def test_compare_and_replace_quarantine_preserves_external_write_after_precheck(
+    home, fake_host, monkeypatch, capsys, tmp_path
+):
+    old_token = fake_host.device_pats["prover"]["token"]
+    fake_host.device_pats["planner"]["token"] = "pmt_new_planner"
+
+    with fake_host as host:
+        planner_path = _write_token(_token_path(home, host.origin, "m1", "planner"), old_token)
+        orig_capture = util.capture_file_state
+        orig_car = util.compare_and_replace
+        orig_move = util._move_no_clobber
+        in_car = False
+        car_capture_calls = 0
+
+        def wrapped_car(path, content, expected, *, mode=0o600):
+            nonlocal in_car, car_capture_calls
+            in_car = True
+            car_capture_calls = 0
+            try:
+                return orig_car(path, content, expected, mode=mode)
+            finally:
+                in_car = False
+
+        def capture_with_race(path):
+            nonlocal car_capture_calls
+            state = orig_capture(path)
+            if in_car:
+                car_capture_calls += 1
+                if car_capture_calls == 1 and Path(path) == planner_path:
+                    util.atomic_write(planner_path, b"pmt_external_after_precheck\n")
+            return state
+
+        with monkeypatch.context() as m:
+            m.setattr(util, "compare_and_replace", wrapped_car)
+            m.setattr(util, "capture_file_state", capture_with_race)
+            rc = cli.main(["login", "--url", host.origin, "--install", "3", "--reauthorize"])
+        assert rc == 1
+        captured = _assert_no_token_leak(capsys)
+        assert "已变化" in captured.err
+        assert planner_path.read_bytes() == b"pmt_external_after_precheck\n"
+        remaining = sorted(
+            p.name for p in planner_path.parent.iterdir()
+            if not (os.name == "nt" and p.name == ".proofmesh.lock")
+        )
+        assert remaining == ["planner.token"]
+
+        _write_token(planner_path, old_token)
+
+        def move_with_occupant(src, dst):
+            if Path(dst) == planner_path:
+                util.atomic_write(planner_path, b"pmt_occupant\n")
+            return orig_move(src, dst)
+
+        with monkeypatch.context() as m:
+            m.setattr(util, "compare_and_replace", wrapped_car)
+            m.setattr(util, "capture_file_state", capture_with_race)
+            m.setattr(util, "_move_no_clobber", move_with_occupant)
+            rc = cli.main(["login", "--url", host.origin, "--install", "3", "--reauthorize"])
+        assert rc == 1
+        captured = _assert_no_token_leak(capsys)
+        assert "已变化" in captured.err
+        assert "已保留冲突副本" in captured.err
+        assert planner_path.read_bytes() == b"pmt_occupant\n"
+        conflicts = [
+            p for p in planner_path.parent.iterdir() if p.name.startswith(".planner.token.conflict-")
+        ]
+        assert len(conflicts) == 1
+        assert conflicts[0].read_bytes() == b"pmt_external_after_precheck\n"
+
+    sub = tmp_path / "case_c"
+    sub.mkdir()
+    target = sub / "target.token"
+    expected = util.compare_and_replace(target, "pmt_orig\n", None)
+    orig_rename = util.os.rename
+    injected = False
+
+    def rename_then_place_occupant(src, dst):
+        nonlocal injected
+        orig_rename(src, dst)
+        if not injected and Path(src) == target:
+            injected = True
+            util.atomic_write(target, b"pmt_new_occupant\n")
+
+    with monkeypatch.context() as m:
+        m.setattr(util.os, "rename", rename_then_place_occupant)
+        with pytest.raises(util.FileStateConflictError) as exc_info:
+            util.compare_and_replace(target, "pmt_replacement\n", expected)
+    assert exc_info.value.preserved is None
+    assert target.read_bytes() == b"pmt_new_occupant\n"
+    assert [p.name for p in sub.iterdir()] == ["target.token"]
+
+
+def test_restore_new_file_quarantine_preserves_external_write_after_precheck(tmp_path, monkeypatch):
+    orig_capture = util.capture_file_state
+    orig_move = util._move_no_clobber
+
+    dir_a = tmp_path / "a"
+    dir_a.mkdir()
+    target = dir_a / "target.token"
+    written = util.compare_and_replace(target, "pmt_created\n", None)
+    calls_a = 0
+
+    def mutate_after_precheck_a(path):
+        nonlocal calls_a
+        state = orig_capture(path)
+        calls_a += 1
+        if calls_a == 1 and Path(path) == target:
+            util.atomic_write(target, b"pmt_external_before_unlink\n")
+        return state
+
+    with monkeypatch.context() as m:
+        m.setattr(util, "capture_file_state", mutate_after_precheck_a)
+        assert util.restore_file_if_matches(target, None, written) is False
+    assert target.exists()
+    assert target.read_bytes() == b"pmt_external_before_unlink\n"
+    assert [p.name for p in dir_a.iterdir()] == ["target.token"]
+
+    dir_b = tmp_path / "b"
+    dir_b.mkdir()
+    target2 = dir_b / "target.token"
+    written2 = util.compare_and_replace(target2, "pmt_created\n", None)
+    calls_b = 0
+
+    def mutate_after_precheck_b(path):
+        nonlocal calls_b
+        state = orig_capture(path)
+        calls_b += 1
+        if calls_b == 1 and Path(path) == target2:
+            util.atomic_write(target2, b"pmt_external_before_unlink\n")
+        return state
+
+    def move_with_occupant(src, dst):
+        if Path(dst) == target2:
+            util.atomic_write(target2, b"pmt_occupant\n")
+        return orig_move(src, dst)
+
+    conflicts = []
+    with monkeypatch.context() as m:
+        m.setattr(util, "capture_file_state", mutate_after_precheck_b)
+        m.setattr(util, "_move_no_clobber", move_with_occupant)
+        assert util.restore_file_if_matches(target2, None, written2, conflicts=conflicts) is False
+    assert len(conflicts) == 1
+    assert Path(conflicts[0]).read_bytes() == b"pmt_external_before_unlink\n"
+    assert target2.read_bytes() == b"pmt_occupant\n"
+
+
+def test_windows_lock_preserves_existing_lock_file_and_token_out_never_touches_lock(
+    home, fake_host, monkeypatch, capsys, tmp_path
+):
+    if os.name != "nt":
+        lock_calls = []
+        fake_msvcrt = SimpleNamespace(
+            LK_LOCK=1,
+            LK_UNLCK=0,
+            locking=lambda fd, mode, nbytes: lock_calls.append((fd, mode, nbytes)),
+        )
+        monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+
+    lock_dir = tmp_path / "nt-existing"
+    lock_dir.mkdir()
+    existing_lock = lock_dir / ".proofmesh.lock"
+    existing_lock.write_bytes(b"existing-lock-sentinel")
+    with util._lock_directory_nt(lock_dir):
+        assert existing_lock.exists()
+    assert existing_lock.exists()
+    assert existing_lock.read_bytes() == b"existing-lock-sentinel"
+
+    fresh_lock_dir = tmp_path / "nt-fresh"
+    fresh_lock_dir.mkdir()
+    with util._lock_directory_nt(fresh_lock_dir):
+        assert (fresh_lock_dir / ".proofmesh.lock").exists()
+    assert (fresh_lock_dir / ".proofmesh.lock").exists()
+
+    lock_dir_called = []
+    orig_lock_dir = util.lock_directory
+
+    def spy_lock_dir(path, *, nofollow=True):
+        lock_dir_called.append(path)
+        return orig_lock_dir(path, nofollow=nofollow)
+
+    monkeypatch.setattr(util, "lock_directory", spy_lock_dir)
+
+    with fake_host as host:
+        out_with_lock = tmp_path / "out-with-lock"
+        out_with_lock.mkdir()
+        sentinel = out_with_lock / ".proofmesh.lock"
+        sentinel.write_bytes(b"existing-lock-sentinel")
+        rc = cli.main(
+            [
+                "login",
+                "--url",
+                host.origin,
+                "--role",
+                "planner",
+                "--token-out",
+                str(out_with_lock / "custom.token"),
+            ]
+        )
+        assert rc == 0
+        _assert_no_token_leak(capsys)
+        assert sentinel.read_bytes() == b"existing-lock-sentinel"
+        assert (
+            (out_with_lock / "custom.token").read_text(encoding="utf-8").strip()
+            == host.device_pats["planner"]["token"]
+        )
+
+        out_fresh = tmp_path / "out-fresh"
+        out_fresh.mkdir()
+        rc = cli.main(
+            [
+                "login",
+                "--url",
+                host.origin,
+                "--role",
+                "planner",
+                "--token-out",
+                str(out_fresh / "custom.token"),
+            ]
+        )
+        assert rc == 0
+        _assert_no_token_leak(capsys)
+        assert (out_fresh / "custom.token").exists()
+        assert not (out_fresh / ".proofmesh.lock").exists()
+        assert lock_dir_called == []

@@ -2,8 +2,6 @@
 
 import argparse
 import base64
-import contextlib
-import errno
 import hmac
 import json
 import os
@@ -21,14 +19,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
 from . import __version__, network, stdio, verifier_installer
-from .util import (
-    FileStateConflictError,
-    atomic_write,
-    capture_file_state,
-    compare_and_replace,
-    lock_directory,
-    restore_file_if_matches,
-)
+from .util import atomic_write, commit_credential_files
 from .validation import validate_host_url
 from .verifier_installer import (
     AUTO_IMAGE,
@@ -290,74 +281,6 @@ def valid_device(url, path, member, role, expired=None):
     return True
 
 
-@contextlib.contextmanager
-def _lock_pending_dirs(paths, pending, *, managed):
-    with contextlib.ExitStack() as stack:
-        for parent in sorted({paths[role].parent for role in pending}):
-            if managed and parent.is_symlink():
-                raise ValueError(f"拒绝使用符号链接 {parent}")
-            try:
-                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                stack.enter_context(lock_directory(parent, nofollow=managed))
-            except OSError as exc:
-                raise ValueError(
-                    f"设备已授权但无法锁定凭据目录 {parent}，请核对设备并重新授权"
-                ) from exc
-        yield
-
-
-def _snapshot_pending(paths, pending, expired):
-    snaps = {}
-    for role in pending:
-        path = paths[role]
-        try:
-            snap = capture_file_state(path)
-        except OSError as exc:
-            if exc.errno == errno.ELOOP or path.is_symlink():
-                raise ValueError(f"拒绝使用符号链接 {path}") from exc
-            raise ValueError(f"无法读取凭据文件 {path}，请核对设备并重新授权") from exc
-        if role in expired:
-            if snap is None:
-                raise ValueError("凭据文件已变化，请重新运行安装脚本")
-            try:
-                current = snap[0].decode("utf-8").strip()
-            except UnicodeDecodeError:
-                raise ValueError("凭据文件已变化，请重新运行安装脚本") from None
-            if current != expired[role]:
-                raise ValueError("凭据文件已变化，请重新运行安装脚本")
-            if sys.platform != "win32" and snap[1] & 0o077:
-                raise ValueError(f"token file is group/world accessible; run chmod 600 {path}")
-        elif snap is not None:
-            raise ValueError("凭据文件已变化，请重新运行安装脚本")
-        snaps[role] = snap
-    return snaps
-
-
-def _write_pending(paths, pending, issued, snaps):
-    written = []
-    for role in pending:
-        path = paths[role]
-        try:
-            published = compare_and_replace(path, issued[role]["token"] + "\n", snaps[role])
-            written.append((role, published))
-        except (OSError, ValueError) as exc:
-            failed = [
-                str(paths[done])
-                for done, published in reversed(written)
-                if not restore_file_if_matches(paths[done], snaps[done], published)
-            ]
-            note = f"（回滚失败：{', '.join(failed)}）" if failed else ""
-            if isinstance(exc, FileStateConflictError):
-                raise ValueError(f"凭据文件已变化，请重新运行安装脚本{note}") from exc
-            if isinstance(exc, ValueError):
-                if failed:
-                    raise ValueError(f"{exc}{note}") from exc
-                raise
-            raise ValueError(
-                f"设备已授权但无法写入 {path}，请核对设备并重新授权{note}"
-            ) from exc
-
-
 def device_paths(args, url, install, roles):
     root = Path.home() / ".config/proofmesh"
     host = root / url.encode().hex()
@@ -452,9 +375,13 @@ def device_paths(args, url, install, roles):
         revoke_path = "/api/me/tokens/" + quote(extra["token_id"], safe="") + "/revoke"
         request(url, revoke_path, extra["token"], b"{}")
     if pending:
-        with _lock_pending_dirs(paths, pending, managed=install or len(roles) > 1):
-            snaps = _snapshot_pending(paths, pending, expired)
-            _write_pending(paths, pending, issued, snaps)
+        commit_credential_files(
+            paths,
+            pending,
+            {role: issued[role]["token"] for role in pending},
+            expired,
+            managed=install or len(roles) > 1,
+        )
         if install:
             print(
                 f"已通过 GitHub 授权并签发凭据（成员 {member}：{', '.join(pending)}）。",
