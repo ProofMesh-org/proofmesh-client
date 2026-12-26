@@ -418,21 +418,28 @@ def test_probe_order_and_selected_opener(
             assert "bad" in result.fallback_reason
 
 
-def test_auto_selects_faster_direct_over_slower_proxy(monkeypatch):
-    monkeypatch.setattr(network, "effective_proxy", lambda url: ("http://proxy:80", "系统代理"))
+@pytest.mark.parametrize("proxy_status,proxy_ms,direct_status,direct_ms,expected,reason", [
+    (200, 250, 503, 100, "system", None),
+    (500, 100, 200, 250, "direct", "代理返回 HTTP 500，直连返回 HTTP 200"),
+    (503, 100, 200, 250, "direct", "HTTP 503"),
+    (200, 250, 200, 100, "direct", "直连更快"),
+    (200, 199, 200, 100, "system", None),
+    (200, 301, 200, 201, "system", None),
+    (401, 300, 403, 200, "direct", "直连更快"),
+])
+def test_auto_prefers_2xx_then_latency(monkeypatch, capsys, proxy_status, proxy_ms, direct_status, direct_ms, expected, reason):
+    error = "代理返回 HTTP 503" if proxy_status == 503 else None
+    proxy = network.ProbeResult(error is None, "system", "http://proxy:80", proxy_status, proxy_ms, error)
+    direct = network.ProbeResult(True, "direct", None, direct_status, direct_ms)
+    monkeypatch.setattr(network, "effective_proxy", lambda url: (proxy.proxy, "系统代理"))
     monkeypatch.setattr(network, "resolve_ips", lambda url: (["192.0.2.1"], None))
-    monkeypatch.setattr(network, "is_loopback", lambda url: False)
+    monkeypatch.setattr(network, "_probe_dual", lambda *args, **kwargs: (proxy, direct))
     monkeypatch.setattr(network, "build_proxy_opener", lambda mode, handlers: mode)
-    monkeypatch.setattr(
-        network, "probe_host",
-        lambda url, *, route, proxy_url=None, **kw: network.ProbeResult(
-            True, route, proxy_url, 200, 100 if route == "direct" else 250
-        ),
-    )
-    buf = io.StringIO()
-    sel = network.preflight_and_select("https://example.invalid/mcp", "auto", stream=buf)
-    assert (sel.effective, sel.pinned_arg, sel.opener) == ("direct", "direct", "direct")
-    assert "直连更快" in (sel.fallback_reason or "") and "直连更快" in buf.getvalue()
+    sel = network.preflight_and_select("https://example.invalid/mcp", "auto")
+    assert sel.effective == sel.opener == expected
+    assert sel.pinned_arg == ("direct" if expected == "direct" else None)
+    if reason:
+        assert reason in sel.fallback_reason and reason in capsys.readouterr().out
 
 
 def test_auto_preflight_fast_paths_do_not_probe(monkeypatch):
