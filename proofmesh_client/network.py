@@ -223,7 +223,7 @@ def _probe_dual(url, proxy_url, *, route, extra_handlers, timeout):
 def _select_auto(proxy_res, direct_res, proxy_source, extra_handlers, *, diagnostic=False):
     """Choose the faster working route from completed probes, or return None if neither works."""
     if proxy_res and proxy_res.ok and direct_res and direct_res.ok:
-        if direct_res.elapsed_ms < proxy_res.elapsed_ms:
+        if proxy_res.elapsed_ms - direct_res.elapsed_ms >= 100 and direct_res.elapsed_ms * 1.5 <= proxy_res.elapsed_ms:
             reason = f"直连更快（直连 {direct_res.elapsed_ms} ms < 代理 {proxy_res.elapsed_ms} ms）"
             return NetworkSelection("auto", "direct", None, "direct",
                                     build_proxy_opener("direct", extra_handlers), reason)
