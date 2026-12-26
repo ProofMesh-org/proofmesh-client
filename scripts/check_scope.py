@@ -14,7 +14,7 @@ BUDGETS: dict[str, int] = {
     "proofmesh_client/": 3200,   # calibrated for doctor/404/UTF-8/auto-proxy/upgrade fixes: 3,193
     "proofmesh_build/": 130,     # post-Wave-2/4 actual: 116
     "scripts/": 680,             # post-Wave-4/5 actual: 676
-    "tests/": 5390,              # calibrated for doctor/404/UTF-8/auto-proxy/upgrade tests: 5,384
+    "tests/": 5580,              # calibrated for #82/#83 install/auth/proxy/retry regression tests: 5,574
 }
 MAX_PACKAGE_FILE_LINES = 570     # post-Wave-2/4 + PR #69 max: stdio.py (570L)
 
