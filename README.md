@@ -113,7 +113,7 @@ python -I client.pyz mcp --url "$PROOFMESH_URL/mcp" --token-file "$HOME/.config/
 
 ## 连接失败排查
 
-开启 `--auto-release` 后，正式证明或拆解的响应若在传输中断开，代理会在退出前用原提交键调用一次只读的 `get_verification_job`，不会自动重发写请求。作业仍在排队、运行、暂时查不到（`not_found`）、缺少提交键或查询失败时，代理会跳过该代租约的自动释放。
+开启 `--auto-release` 后，正式证明或拆解的响应若在传输中断开，代理会在退出前用原提交键调用一次只读的 `get_verification_job`，不会自动重发写请求。作业仍在排队、运行、缺少提交键或查询失败时，代理会跳过该代租约的自动释放。只有查询明确返回 `not_found` 时，代理才确认该提交未被 Host 接受并释放租约。
 
 代理只在当前进程中跟踪租约。需要在重启后核实时，请保留原来的 `node_id`、`lease_epoch`、`submission_id` 和可选的 `agent_id`，连同 `operation` 查询，不要同时传 `job_id`。正式证明用 `submit_proof`，拆解按模式用 `submit_skeleton` 或 `submit_refinement`。
 

@@ -454,8 +454,7 @@ class ProxySession:
                 self.upgrade_warned = True
                 print(f"ProofMesh MCP: 客户端有新版本 {remote_client}（当前 {__version__}），建议升级", file=sys.stderr)
         except (OSError, ValueError, URLError, HTTPException) as exc:
-            if not (isinstance(exc, HTTPError) and exc.code in (400, 401, 403, 404, 405, 409, 413, 415, 422, 429)
-                    or isinstance(getattr(exc, "reason", exc), ConnectionRefusedError)):
+            if not (isinstance(exc, HTTPError) and exc.code in (400, 401, 403, 404, 405, 409, 413, 415, 422, 429)):
                 guard = None
             response = proxy_failure(message, self.args.url, exc)
         if isinstance(params, dict) and self.leases.observe(name, args, response) and guard:

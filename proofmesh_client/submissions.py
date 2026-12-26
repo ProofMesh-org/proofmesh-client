@@ -79,6 +79,8 @@ class PendingJobs(dict):
             job_id = self.by_submission.get(key, key)
         elif status in (None, "DONE") and isinstance(result, dict) and isinstance(result.get("ok"), bool):
             status = "succeeded" if result["ok"] else "failed"
-        if status in ("failed", "succeeded") and isinstance(job_id, (str, tuple)):
+        terminal = status in ("failed", "succeeded") or (
+            status == "not_found" and isinstance(args.get("submission_id"), str))
+        if terminal and isinstance(job_id, (str, tuple)):
             original = self.discard(job_id)
             return original if status == "succeeded" else None

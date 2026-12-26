@@ -339,8 +339,8 @@ def test_async_decomposition_and_870_receipt_settlement(fake_host, generated):
     assert "job-ref-1" in tracker.pending
     assert tracker.pending["job-ref-1"][1]["submission_id"] == "srv-sub-1"
 
-    # not_found / queued / running MUST NOT evict self.pending.
-    for st in ("not_found", "queued", "running"):
+    # Queued and running jobs stay protected until a terminal receipt arrives.
+    for st in ("queued", "running"):
         tracker.observe("get_verification_job", {"job_id": "job-ref-1"}, ok_json({"status": st, "pending": False}))
         assert "job-ref-1" in tracker.pending
 
@@ -618,7 +618,8 @@ def test_session_close_skips_only_the_pending_submission_epoch(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["final", "skeleton", "refinement"])
-@pytest.mark.parametrize("status", ["queued", "running", "not_found", "succeeded", "failed", "rejected", "offline", "reclaim", None])
+@pytest.mark.parametrize("status", [
+    "queued", "running", "not_found", "succeeded", "failed", "rejected", "offline", "never_reached", "reclaim", None])
 @pytest.mark.parametrize("retry", [False, True])
 def test_auto_release_after_uncertain_submission(monkeypatch, mode, status, retry):
     session = _session(auto_release=True)
@@ -632,8 +633,8 @@ def test_auto_release_after_uncertain_submission(monkeypatch, mode, status, retr
             assert session.leases.pending
             if status == "rejected" or len(calls) > 1:
                 return {"result": {"isError": True}}, {"tools_hash": None}
-            raise ConnectionRefusedError() if status == "offline" else stdio.IncompleteRead(b"")
-        return ok_json({"status": status}), {}
+            raise ConnectionRefusedError() if status in ("offline", "never_reached") else stdio.IncompleteRead(b"")
+        return ok_json({"status": "not_found" if status == "never_reached" else status}), {}
 
     monkeypatch.setattr(stdio, "remote", remote)
     name = "submit_proof" if mode == "final" else "decompose_node"
@@ -648,10 +649,10 @@ def test_auto_release_after_uncertain_submission(monkeypatch, mode, status, retr
         session.leases.observe("claim_node", claim, ok_json(dict(claim, lease_epoch=4)))
     session.close()
     expected = [request["params"]] * (2 if retry else 1)
-    if status not in ("rejected", "offline", "reclaim"):
+    if status not in ("rejected", "reclaim"):
         operation = "submit_proof" if mode == "final" else f"submit_{mode}"
         expected.append({"name": "get_verification_job", "arguments": dict(claim, operation=operation, submission_id="s")})
-    if status in ("failed", "rejected", "offline", "reclaim"):
+    if status in ("failed", "not_found", "never_reached", "rejected", "reclaim"):
         release = calls.pop()
         assert release["name"] == "save_checkpoint"
         assert release["arguments"]["lease_epoch"] == (4 if status == "reclaim" else 3)
