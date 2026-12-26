@@ -168,12 +168,8 @@ def probe_host(url, *, route, proxy_url=None, extra_handlers=(), timeout=PROBE_T
     """Run an idempotent GET /api/web/bootstrap probe to verify Host reachability."""
     origin = origin_of(url)
     target = origin + "/api/web/bootstrap"
-    if route == "direct":
-        opener = build_proxy_opener("direct", extra_handlers)
-    elif route == "system":
-        opener = build_proxy_opener("system", extra_handlers)
-    else:
-        opener = build_proxy_opener(proxy_url, extra_handlers)
+    mode = route if route in ("direct", "system") else proxy_url
+    opener = build_proxy_opener(mode, extra_handlers)
     started = time.monotonic()
     try:
         with opener.open(urllib.request.Request(target), timeout=timeout) as resp:
@@ -237,46 +233,34 @@ def preflight_and_select(url, mode=None, *, extra_handlers=(), quiet=False, alwa
     proxy_url, proxy_source = effective_proxy(url)
     host = urlsplit(url).hostname or url
 
-    if requested == "direct":
-        opener = build_proxy_opener("direct", extra_handlers)
-        if always_probe:
-            ips, dns_err = resolve_ips(url)
-            res = probe_host(url, route="direct", extra_handlers=extra_handlers, timeout=timeout)
-            if not res.ok:
-                raise ValueError(_failure_message(url, ips, dns_err, None, res))
-            if not quiet:
-                ip_note = f" -> {ips[0]}" if ips else ""
-                print(f"  网络预检通过（直连 {host}{ip_note}，{res.elapsed_ms} ms）", flush=True, file=out)
-        return NetworkSelection(requested, "direct", None, "direct", opener)
-
-    if requested == "system":
-        if is_socks_proxy(proxy_url):
+    if requested != "auto":
+        if requested == "direct":
+            proxy_url = None
+        elif requested != "system":
+            proxy_url, proxy_source = requested, "命令行 --proxy"
+        elif is_socks_proxy(proxy_url):
             raise ValueError(
                 f"检测到 SOCKS 代理 ({redact_proxy(proxy_url)}，{proxy_source})，Python 标准库不支持 SOCKS；"
                 "请改用 --proxy direct 或 HTTP 代理端口"
             )
-        opener = build_proxy_opener("system", extra_handlers)
+        opener = build_proxy_opener(requested, extra_handlers)
         if always_probe:
             ips, dns_err = resolve_ips(url)
-            route = "system" if proxy_url else "direct"
+            route = ("system" if requested == "system" else "explicit") if proxy_url else "direct"
             res = probe_host(url, route=route, proxy_url=proxy_url, extra_handlers=extra_handlers, timeout=timeout)
             if not res.ok:
                 raise ValueError(_failure_message(url, ips, dns_err, res if proxy_url else None, None if proxy_url else res, proxy_source))
             if not quiet:
-                via = f"经{proxy_source} {redact_proxy(proxy_url)}" if proxy_url else "直连"
+                if requested == "direct":
+                    ip_note = f" -> {ips[0]}" if ips else ""
+                    via = f"直连 {host}{ip_note}"
+                elif requested == "system":
+                    via = f"经{proxy_source} {redact_proxy(proxy_url)}" if proxy_url else "直连"
+                else:
+                    via = f"经代理 {redact_proxy(requested)}"
                 print(f"  网络预检通过（{via}，{res.elapsed_ms} ms）", flush=True, file=out)
-        return NetworkSelection(requested, "system", proxy_url, None, opener)
-
-    if requested not in PROXY_MODES:
-        opener = build_proxy_opener(requested, extra_handlers)
-        if always_probe:
-            ips, dns_err = resolve_ips(url)
-            res = probe_host(url, route="explicit", proxy_url=requested, extra_handlers=extra_handlers, timeout=timeout)
-            if not res.ok:
-                raise ValueError(_failure_message(url, ips, dns_err, res, None, "命令行 --proxy"))
-            if not quiet:
-                print(f"  网络预检通过（经代理 {redact_proxy(requested)}，{res.elapsed_ms} ms）", flush=True, file=out)
-        return NetworkSelection(requested, requested, requested, requested, opener)
+        pinned = None if requested == "system" else requested
+        return NetworkSelection(requested, requested, proxy_url, pinned, opener)
 
     # requested == "auto"
     if is_loopback(url) and not always_probe:
@@ -335,19 +319,12 @@ def diagnose_network(url, mode=None, *, extra_handlers=(), timeout=PROBE_TIMEOUT
         status = f"OK (HTTP {direct_res.status}, {direct_res.elapsed_ms} ms)" if direct_res.ok else f"FAILED ({direct_res.error}, {direct_res.elapsed_ms} ms)"
         print(f"  direct: {status}", file=out)
 
-    if requested == "direct":
-        if not direct_res.ok:
-            raise ValueError(_failure_message(url, ips, dns_err, None, direct_res))
-        return NetworkSelection("direct", "direct", None, "direct", build_proxy_opener("direct", extra_handlers))
-    if requested == "system":
-        res = proxy_res if proxy_url else direct_res
-        if not res.ok:
-            raise ValueError(_failure_message(url, ips, dns_err, proxy_res, None if proxy_url else direct_res, proxy_source))
-        return NetworkSelection("system", "system", proxy_url, None, build_proxy_opener("system", extra_handlers))
-    if requested not in PROXY_MODES:
-        if not proxy_res.ok:
-            raise ValueError(_failure_message(url, ips, dns_err, proxy_res, None, proxy_source))
-        return NetworkSelection(requested, requested, requested, requested, build_proxy_opener(requested, extra_handlers))
+    if requested != "auto":
+        if not (proxy_res or direct_res).ok:
+            raise ValueError(_failure_message(url, ips, dns_err, proxy_res, direct_res, proxy_source))
+        pinned = None if requested == "system" else requested
+        return NetworkSelection(requested, requested, proxy_url if proxy_res else None, pinned,
+                                build_proxy_opener(requested, extra_handlers))
 
     selection = _select_auto(proxy_res, direct_res, proxy_source, extra_handlers, diagnostic=True)
     if selection is None:
