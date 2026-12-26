@@ -16,7 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request
 
-from . import network
+from . import __version__, network
 from .http_transport import build_opener
 from .submissions import PendingJobs, digest_args, lease_key
 
@@ -246,12 +246,18 @@ def error_json(exc):
     if hasattr(exc, "_proofmesh_json"):
         return exc._proofmesh_json
     try:
-        payload = exc.read(1025) if exc.fp else b""
-        body = json.loads(payload) if len(payload) <= 1024 else None
+        payload = exc.read(4097) if exc.fp else b""
+        body = json.loads(payload) if len(payload) <= 4096 else None
     except (HTTPException, OSError, ValueError, RecursionError):
         body = None
     exc._proofmesh_json = body if isinstance(body, dict) else {}
     return exc._proofmesh_json
+
+
+def _redacted_hint(body):
+    parts = [v.strip() for k in ("message", "hint", "detail", "error") if isinstance(v := body.get(k), str) and v.strip()]
+    detail = "; ".join(dict.fromkeys(parts))
+    return " ".join(re.sub(r"\bpm(?:t|_(?:device|setup))_[A-Za-z0-9_-]+", "[REDACTED]", detail).split())[:300]
 
 
 def http_error_details(exc):
@@ -268,7 +274,9 @@ def http_error_details(exc):
         msg = "Host HTTP 403 (forbidden): current credential lacks permission for this endpoint or role"
     elif code == 404:
         data["error"] = "not_found"
-        msg = "Host HTTP 404 (not found): check --url points to the Host /mcp endpoint"
+        hint = _redacted_hint(error_json(exc))
+        data.update({"detail": hint} if hint else {})
+        msg = f"Host HTTP 404 (not found): {f'{hint}; ' if hint else ''}check --url points to the Host /mcp endpoint"
     elif code == 429 and error_json(exc).get("error") == "compression required":
         data["error"] = "compression_required"
         msg = "Host HTTP 429 (compression required): check proxy forwarding of Accept-Encoding: gzip and response decoding"
@@ -325,6 +333,7 @@ def remote(url, token, message, timeout=1100):
         return reply, {"version": None, "tools_hash": None, "refused": True}
     with response:
         meta = {"version": response.headers.get("X-ProofMesh-Version"),
+                "client_version": response.headers.get("X-ProofMesh-Client-Version"),
                 "tools_hash": response.headers.get("X-ProofMesh-Tools-Hash")}
         return (None if response.status == 202 else json.load(response)), meta
 
@@ -409,6 +418,7 @@ class ProxySession:
         self.started = time.monotonic()
         self.calls = 0
         self.last_tools_hash = None
+        self.upgrade_warned = False
         self.leases = LeaseTracker()
 
     def budget_error(self, name, args):
@@ -451,6 +461,10 @@ class ProxySession:
             if tools_hash := meta["tools_hash"]:
                 notify = self.last_tools_hash not in (None, tools_hash) and method != "tools/list"
                 self.last_tools_hash = tools_hash
+            remote_client = meta.get("client_version")
+            if remote_client and not self.upgrade_warned and tuple(int(p) for p in re.findall(r"\d+", remote_client)[:3]) > tuple(int(p) for p in re.findall(r"\d+", __version__)[:3]):
+                self.upgrade_warned = True
+                print(f"ProofMesh MCP: 客户端有新版本 {remote_client}（当前 {__version__}），建议升级", file=sys.stderr)
         except (OSError, ValueError, URLError, HTTPException) as exc:
             if not (isinstance(exc, HTTPError) and exc.code in (400, 401, 403, 404, 405, 409, 413, 415, 422, 429)
                     or isinstance(getattr(exc, "reason", exc), ConnectionRefusedError)):
@@ -492,6 +506,8 @@ class ProxySession:
 
 
 def main(argv=None):
+    for s in (sys.stdout, sys.stderr):
+        getattr(s, "reconfigure", lambda **_: None)(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Proxy line-delimited MCP to a ProofMesh Host.")
     parser.add_argument("--url", required=True, help="Host base URL or full /mcp endpoint")
     add_credentials(parser)

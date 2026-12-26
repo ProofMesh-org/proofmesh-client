@@ -99,12 +99,7 @@ def request(url, path, token=None, data=None):
 
 
 def _error_detail(exc):
-    body = stdio.error_json(exc)
-    detail = body.get("message") or body.get("error") or ""
-    if not isinstance(detail, str):
-        return ""
-    detail = re.sub(r"\bpm(?:t|_(?:device|setup))_[A-Za-z0-9_-]+", "[REDACTED]", detail)
-    return " ".join(detail.split())[:200]
+    return stdio._redacted_hint(stdio.error_json(exc))
 
 
 def authorize(url, roles):

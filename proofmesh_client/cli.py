@@ -2,13 +2,36 @@
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from http.client import HTTPException
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 
 from . import __version__, device_login, network, stdio
 from .validation import validate_host_url
+
+
+def _version_key(value):
+    parts = re.findall(r"\d+", str(value or ""))
+    return tuple(int(p) for p in parts[:3]) if parts else ()
+
+
+def _check_client_update(url, runtime):
+    latest = runtime.get("recommended_client_version") or runtime.get("client_version")
+    if not latest:
+        try:
+            bundle = device_login.request(url, "/client/v3/client-bundle.json")
+            latest = bundle.get("client_version") if isinstance(bundle, dict) else None
+        except Exception:
+            latest = None
+    if latest and _version_key(latest) > _version_key(__version__):
+        print(
+            f"提示：检测到新版客户端 {latest}（当前 {__version__}），"
+            f"请重新运行安装脚本升级：{url}/install.ps1 或 {url}/install.sh",
+            file=sys.stderr,
+        )
 
 
 def doctor(url, token, proxy=None):
@@ -21,12 +44,14 @@ def doctor(url, token, proxy=None):
         if health.get("ok") is not True:
             raise ValueError("/api/health failed")
         print("/api/health OK")
-        roles = set(health.get("roles") or ()) | ({health["role"]} if health.get("role") else set())
-        runtime = device_login.request(url, "/api/runtime", None if health.get("role") in device_login.VERIFIER_DEVICES else token)
+        primary_role = health.get("role")
+        roles = set(health.get("roles") or ()) | ({primary_role} if primary_role else set())
+        runtime = device_login.request(url, "/api/runtime", None if primary_role in device_login.VERIFIER_DEVICES else token)
         if runtime.get("service") != "ProofMesh":
             raise ValueError("/api/runtime failed")
         print("/api/runtime OK")
-        if roles & device_login.VERIFIER_DEVICES:
+        _check_client_update(url, runtime)
+        if primary_role in device_login.VERIFIER_DEVICES or "trusted_verifier" in roles:
             enroll = device_login._worker_enroll(url, token)
             if enroll.get("quarantined") is True:
                 raise ValueError("该验证节点已被熔断隔离，请联系管理员核查")
@@ -35,11 +60,14 @@ def doctor(url, token, proxy=None):
                     raise ValueError("站点尚未接通参与者可信验证，请检查 Verifier 接入服务")
                 print("可信 L1 已授权，" + ("可接单" if enroll.get("ready") else "等待自检或冷却结束"))
             print(f"verifier enroll OK (ready={enroll.get('ready')})")
+        elif "draft_verifier" in roles:
+            print("verifier enroll: skipped (非验证器主令牌，默认 draft_verifier 不影响 MCP 使用)")
 
 
 def main(argv=None):
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "mcp":
         return stdio.main(argv[1:])
@@ -87,18 +115,23 @@ def main(argv=None):
             print(message, file=sys.stderr)
             return 1
         wait = f"; retry after {delay}s" if exc.code == 429 and "retry_after_seconds" in details else ""
+        req_path = urlsplit(getattr(exc, "url", "") or "").path
+        path_note = f" [path={req_path}]" if req_path and (exc.code != 429 or args.command == "doctor") else ""
         extra = ""
         if exc.code == 401:
-            extra = " (请核对站点和凭据来源，使用 doctor 检查，必要时重新授权)"
+            if args.command == "doctor":
+                extra = " (请核对站点和凭据来源，必要时重新授权)"
+            else:
+                extra = " (请核对站点和凭据来源，使用 doctor 检查，必要时重新授权)"
         elif exc.code == 403:
             extra = f" (当前凭据无权访问该接口或角色：{detail})" if detail else " (当前凭据无权访问该接口或角色)"
         elif exc.code == 404:
-            extra = " (请核对 --url 与路径)"
+            extra = f" ({detail}; 请核对 --url 与路径)" if detail else " (请核对 --url 与路径)"
         elif 400 <= exc.code < 500 and exc.code != 429 and detail:
             extra = f" ({detail})"
         elif exc.code == 400:
             extra = " (请求无效或参数错误)"
-        print(f"Host HTTP {exc.code}{wait}{extra}", file=sys.stderr)
+        print(f"Host HTTP {exc.code}{wait}{extra}{path_note}", file=sys.stderr)
     except HTTPException as exc:
         if getattr(args, "url", None):
             print(f"{args.command} failed: {network.format_network_error(exc, args.url, active_mode=stdio.active_proxy_mode)}", file=sys.stderr)

@@ -7,6 +7,7 @@ import ssl
 import sys
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
@@ -208,8 +209,26 @@ def _probe_proxy(url, proxy_url, *, route, extra_handlers, timeout):
                       extra_handlers=extra_handlers, timeout=timeout)
 
 
+def _probe_dual(url, proxy_url, *, route, extra_handlers, timeout):
+    if is_socks_proxy(proxy_url):
+        proxy_res = _probe_proxy(url, proxy_url, route=route, extra_handlers=extra_handlers, timeout=timeout)
+        direct_res = probe_host(url, route="direct", extra_handlers=extra_handlers, timeout=timeout)
+        return proxy_res, direct_res
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_proxy = pool.submit(_probe_proxy, url, proxy_url, route=route, extra_handlers=extra_handlers, timeout=timeout)
+        f_direct = pool.submit(probe_host, url, route="direct", extra_handlers=extra_handlers, timeout=timeout)
+        return f_proxy.result(), f_direct.result()
+
+
 def _select_auto(proxy_res, direct_res, proxy_source, extra_handlers, *, diagnostic=False):
-    """Choose a route from completed probes, or return None if neither works."""
+    """Choose the faster working route from completed probes, or return None if neither works."""
+    if proxy_res and proxy_res.ok and direct_res and direct_res.ok:
+        if direct_res.elapsed_ms < proxy_res.elapsed_ms:
+            reason = f"直连更快（直连 {direct_res.elapsed_ms} ms < 代理 {proxy_res.elapsed_ms} ms）"
+            return NetworkSelection("auto", "direct", None, "direct",
+                                    build_proxy_opener("direct", extra_handlers), reason)
+        return NetworkSelection("auto", "system", proxy_res.proxy, None,
+                                build_proxy_opener("system", extra_handlers))
     if proxy_res and proxy_res.ok:
         return NetworkSelection("auto", "system", proxy_res.proxy, None,
                                 build_proxy_opener("system", extra_handlers))
@@ -269,18 +288,17 @@ def preflight_and_select(url, mode=None, *, extra_handlers=(), quiet=False, alwa
         return NetworkSelection("auto", "direct", None, None, build_proxy_opener("system", extra_handlers))
 
     ips, dns_err = resolve_ips(url)
-    proxy_res = None
-    direct_res = None
     if proxy_url:
-        proxy_res = _probe_proxy(url, proxy_url, route="system",
-                                 extra_handlers=extra_handlers, timeout=timeout)
-    if not proxy_res or not proxy_res.ok:
+        proxy_res, direct_res = _probe_dual(url, proxy_url, route="system",
+                                            extra_handlers=extra_handlers, timeout=timeout)
+    else:
+        proxy_res = None
         direct_res = probe_host(url, route="direct", extra_handlers=extra_handlers, timeout=timeout)
     selection = _select_auto(proxy_res, direct_res, proxy_source, extra_handlers)
     if selection is None:
         raise ValueError(_failure_message(url, ips, dns_err, proxy_res, direct_res, proxy_source))
     if not quiet:
-        if proxy_res and proxy_res.ok:
+        if selection.effective == "system":
             print(f"  网络预检通过（经{proxy_source} {redact_proxy(proxy_url)}，{proxy_res.elapsed_ms} ms）",
                   flush=True, file=out)
         elif proxy_res:
@@ -330,7 +348,8 @@ def diagnose_network(url, mode=None, *, extra_handlers=(), timeout=PROBE_TIMEOUT
     if selection is None:
         raise ValueError(_failure_message(url, ips, dns_err, proxy_res, direct_res, proxy_source))
     if selection.pinned_arg:
-        print(f"  -> 已自动切换直连；建议在 MCP 中加 --proxy direct 或将 {host} 加入代理直连规则", file=out)
+        why = f"{selection.fallback_reason}，" if selection.fallback_reason else ""
+        print(f"  -> {why}已自动切换直连；建议在 MCP 中加 --proxy direct 或将 {host} 加入代理直连规则", file=out)
     return selection
 
 
