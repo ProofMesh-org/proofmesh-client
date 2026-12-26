@@ -12,18 +12,16 @@ import urllib.request
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import URLError
 
 import pytest
 
 from proofmesh_client import bundle, cli, device_login, http_transport, network, stdio
 
-
 def _unused_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
-
 
 @contextmanager
 def _serve(handler):
@@ -35,7 +33,6 @@ def _serve(handler):
         finally:
             server.shutdown()
             thread.join(timeout=5)
-
 
 @pytest.fixture
 def bad_proxy_server():
@@ -52,7 +49,6 @@ def bad_proxy_server():
 
     with _serve(BadProxy) as origin:
         yield origin
-
 
 @pytest.fixture
 def forwarding_proxy_server():
@@ -75,33 +71,24 @@ def forwarding_proxy_server():
     with _serve(StubProxy) as origin:
         yield origin, hits
 
-
 @pytest.fixture
 def http_proxy_status_server():
-    """Local HTTP proxy returning a configurable status, recording requests."""
     state = {"status": 407, "seen": []}
 
     class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *_args):
-            pass
+        log_message = lambda *_args: None
 
         def do_GET(self):
             state["seen"].append((self.path, self.headers.get("Proxy-Authorization")))
             self.send_response(state["status"])
             self.send_header("Content-Length", "0")
-            self.send_header("Connection", "close")
             self.end_headers()
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as srv:
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            yield state, f"127.0.0.1:{srv.server_port}"
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            t.join(timeout=5)
-
+    with _serve(Handler) as origin:
+        yield state, f"http://user:proxy-secret@{origin.removeprefix('http://')}"
+def _assert_proxy_request(state):
+    assert state["seen"] and state["seen"][0][0] == "http://host.invalid/api/web/bootstrap"
+    assert state["seen"][0][1]
 
 def test_validate_proxy_mode_and_redaction(monkeypatch):
     monkeypatch.delenv("PROOFMESH_PROXY", raising=False)
@@ -119,7 +106,6 @@ def test_validate_proxy_mode_and_redaction(monkeypatch):
     assert network.redact_proxy("http://alice:supersecret@127.0.0.1:7890") == "http://***@127.0.0.1:7890"
     assert "supersecret" not in network.redact_proxy("http://alice:supersecret@127.0.0.1:7890")
 
-
 def test_resolve_ips_times_out_without_blocking(monkeypatch):
     release = threading.Event()
 
@@ -134,7 +120,6 @@ def test_resolve_ips_times_out_without_blocking(monkeypatch):
     finally:
         release.set()
 
-
 def test_describe_and_format_network_errors(monkeypatch):
     win_err = OSError("timed out")
     win_err.winerror = 10060
@@ -148,13 +133,11 @@ def test_describe_and_format_network_errors(monkeypatch):
     assert "WinError 10060" in formatted and "--proxy direct" in formatted
     assert "http://***@127.0.0.1:7890" in formatted and "secretpw" not in formatted
 
-
 def _set_proxy_env(monkeypatch, proxy_url):
     for key in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
         monkeypatch.setenv(key, proxy_url)
     for key in ("all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"):
         monkeypatch.delenv(key, raising=False)
-
 
 def _proxy_env_dict(proxy_url, **extra):
     env = dict(os.environ, **extra)
@@ -163,7 +146,6 @@ def _proxy_env_dict(proxy_url, **extra):
     for key in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
         env[key] = proxy_url
     return env
-
 
 def test_auto_fallback_from_broken_proxy_to_direct(fake_host, bad_proxy_server, monkeypatch):
     _set_proxy_env(monkeypatch, bad_proxy_server)
@@ -178,7 +160,6 @@ def test_auto_fallback_from_broken_proxy_to_direct(fake_host, bad_proxy_server, 
         with sel.opener.open(host.origin + "/api/runtime", timeout=5) as resp:
             assert json.load(resp)["service"] == "ProofMesh"
 
-
 def test_auto_fallback_from_socks_proxy_to_direct(fake_host, monkeypatch):
     monkeypatch.setattr(network, "effective_proxy", lambda url: ("socks5://127.0.0.1:7890", "系统代理"))
     monkeypatch.setattr(network, "is_loopback", lambda url: False)
@@ -189,7 +170,6 @@ def test_auto_fallback_from_socks_proxy_to_direct(fake_host, monkeypatch):
         assert sel.pinned_arg == "direct"
         assert "SOCKS" in (sel.fallback_reason or "")
         assert "已自动切换直连" in buf.getvalue()
-
 
 def test_auto_keeps_working_proxy_without_pinning_direct(fake_host, forwarding_proxy_server, monkeypatch):
     proxy_url, hits = forwarding_proxy_server
@@ -203,7 +183,6 @@ def test_auto_keeps_working_proxy_without_pinning_direct(fake_host, forwarding_p
         assert hits and hits[0].endswith("/api/web/bootstrap")
         assert "经环境变量" in buf.getvalue()
 
-
 def test_both_proxy_and_direct_failing_reports_dual_path_diagnostics(bad_proxy_server, monkeypatch):
     dead_port = _unused_port()
     target = f"http://127.0.0.1:{dead_port}"
@@ -215,45 +194,24 @@ def test_both_proxy_and_direct_failing_reports_dual_path_diagnostics(bad_proxy_s
     assert "DNS：127.0.0.1 -> 127.0.0.1" in msg
     assert "代理通路" in msg and "直连通路" in msg and "doctor --url" in msg
 
-
 @pytest.mark.parametrize("status", [407, 502, 503, 504])
 def test_proxy_http_failures_are_reported_as_failed_probes(http_proxy_status_server, status):
-    state, hostport = http_proxy_status_server
+    state, proxy_url = http_proxy_status_server
     state["status"] = status
-    result = network.probe_host(
-        "http://host.invalid",
-        route="explicit",
-        proxy_url=f"http://user:proxy-secret@{hostport}",
-        timeout=2,
-    )
-    assert not result.ok
-    assert result.route == "explicit"
-    assert result.status == status
+    result = network.probe_host("http://host.invalid", route="explicit", proxy_url=proxy_url, timeout=2)
+    assert not result.ok and result.route == "explicit" and result.status == status
     assert f"HTTP {status}" in result.error
-    assert state["seen"] and state["seen"][0][0] == "http://host.invalid/api/web/bootstrap"
-    assert state["seen"][0][1]
-
+    _assert_proxy_request(state)
 
 def test_explicit_proxy_failure_preserves_actionable_redacted_diagnostic(http_proxy_status_server):
-    state, hostport = http_proxy_status_server
+    state, proxy_url = http_proxy_status_server
     state["status"] = 407
-    proxy_url = f"http://user:proxy-secret@{hostport}"
     with pytest.raises(ValueError) as exc_info:
-        network.preflight_and_select(
-            "http://host.invalid",
-            proxy_url,
-            always_probe=True,
-            timeout=2,
-        )
+        network.preflight_and_select("http://host.invalid", proxy_url, always_probe=True, timeout=2)
     message = str(exc_info.value)
-    assert state["seen"], "preflight must reach the real proxy"
-    assert state["seen"][0][0] == "http://host.invalid/api/web/bootstrap"
-    assert state["seen"][0][1]
-    assert "HTTP 407" in message
-    assert "proxy-secret" not in message
-    assert "user:" not in message
+    _assert_proxy_request(state)
+    assert "HTTP 407" in message and "proxy-secret" not in message and "user:" not in message
     assert "doctor --url http://host.invalid" in message
-
 
 def test_login_install_persists_direct_proxy_into_mcp_config_after_fallback(tmp_path, fake_host, bad_proxy_server, monkeypatch, capsys):
     for key in ("HOME", "USERPROFILE", "LOCALAPPDATA"):
@@ -270,7 +228,6 @@ def test_login_install_persists_direct_proxy_into_mcp_config_after_fallback(tmp_
     assert "--proxy" in argv and argv[argv.index("--proxy") + 1] == "direct"
     assert argv[-2] == "--token-file" and Path(argv[-1]).is_file()
 
-
 def test_doctor_reports_dual_path_and_succeeds_over_direct_fallback(fake_host, bad_proxy_server, monkeypatch, capsys):
     _set_proxy_env(monkeypatch, bad_proxy_server)
     monkeypatch.setenv("TEST_DOC_TOKEN", fake_host.token)
@@ -282,7 +239,6 @@ def test_doctor_reports_dual_path_and_succeeds_over_direct_fallback(fake_host, b
     assert "direct: OK" in out
     assert "已自动切换直连" in out
     assert "/api/health OK" in out and "/api/runtime OK" in out
-
 
 def test_mcp_stdio_proxy_flag_and_broken_proxy_direct_bypass(fake_host, bad_proxy_server):
     env = _proxy_env_dict(bad_proxy_server)
@@ -302,7 +258,6 @@ def test_mcp_stdio_proxy_flag_and_broken_proxy_direct_bypass(fake_host, bad_prox
         finally:
             proc.stdin.close()
             assert proc.wait(timeout=10) == 0
-
 
 def test_install_ps1_python_downloader_falls_back_to_direct_when_proxy_broken(tmp_path, ps1_downloader):
     payload = b"PK\x03\x04proxy-fallback-client"
@@ -332,7 +287,6 @@ def test_install_ps1_python_downloader_falls_back_to_direct_when_proxy_broken(tm
         assert out_file.read_bytes() == payload
         assert b"retrying direct" in res.stderr
 
-
 @pytest.mark.skipif(os.name == "nt", reason="POSIX installer")
 def test_install_sh_falls_back_to_direct_when_proxy_broken(tmp_path, fake_host):
     home = tmp_path / "home"
@@ -350,11 +304,9 @@ def test_install_sh_falls_back_to_direct_when_proxy_broken(tmp_path, fake_host):
         assert "retrying direct" in res.stderr
         assert "prover 的 MCP 代理已连通 Host" in res.stdout
 
-
 def test_http_transport_pool_timeout_and_direct_proxy_override():
     assert http_transport._DEFAULT_POOL.timeout == 20
     assert http_transport.CONNECT_TIMEOUT == 10.0
-
 
 @pytest.mark.parametrize(("status", "headers", "expected_error", "expected_snippet"), [
     (401, {}, "unauthorized", "HTTP 401"),
@@ -409,7 +361,6 @@ def test_mcp_stdio_surfaces_structured_http_errors_without_leaking_token(status,
         assert secret not in json.dumps(reply) and secret not in stderr
         assert f"HTTP {status}" in stderr
 
-
 def test_mcp_stdio_network_error_includes_reason_and_diagnostics():
     dead_port = _unused_port()
     root = Path(__file__).resolve().parents[1]
@@ -432,7 +383,6 @@ def test_mcp_stdio_network_error_includes_reason_and_diagnostics():
     assert "reason" in err["data"] and err["data"]["reason"]
     assert "连接被拒绝" in err["message"] or "doctor" in err["message"]
     assert "Proxy error:" in stderr
-
 
 @pytest.mark.parametrize("diagnostic", [False, True])
 @pytest.mark.parametrize(
@@ -481,7 +431,6 @@ def test_probe_order_and_selected_opener(
         if not diagnostic and "socks" not in proxy:
             assert "bad" in result.fallback_reason
 
-
 @pytest.mark.parametrize("proxy_status,proxy_ms,direct_status,direct_ms,expected,reason", [
     (200, 250, 503, 100, "system", None),
     (500, 100, 200, 250, "direct", "代理返回 HTTP 500，直连返回 HTTP 200"),
@@ -504,7 +453,6 @@ def test_auto_prefers_2xx_then_latency(monkeypatch, capsys, proxy_status, proxy_
     assert sel.pinned_arg == ("direct" if expected == "direct" else None)
     if reason:
         assert reason in sel.fallback_reason and reason in capsys.readouterr().out
-
 
 def test_auto_preflight_fast_paths_do_not_probe(monkeypatch):
     monkeypatch.setattr(network, "probe_host", lambda *a, **k: pytest.fail("unexpected probe"))
