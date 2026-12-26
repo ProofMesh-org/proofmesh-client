@@ -2,9 +2,11 @@
 
 import errno
 import os
+import queue
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +19,7 @@ from .http_transport import build_opener
 
 PROXY_MODES = ("auto", "direct", "system")
 PROBE_TIMEOUT = 6.0
+DNS_TIMEOUT_S = 10
 SOCKS_SCHEMES = ("socks", "socks4", "socks4a", "socks5", "socks5h")
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
@@ -124,12 +127,22 @@ def resolve_ips(url):
     port = parts.port or (443 if parts.scheme == "https" else 80)
     if not host:
         return [], "missing host"
+    result = queue.SimpleQueue()
+
+    def lookup():
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            ips = list(dict.fromkeys(info[4][0] for info in infos))
+            result.put((ips[:4], None))
+        except (OSError, UnicodeError) as exc:
+            result.put(([], f"DNS 解析失败 ({exc})"))
+
+    # A stuck system resolver must not hold up client shutdown.
+    threading.Thread(target=lookup, daemon=True).start()
     try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        return [], f"DNS 解析失败 ({exc})"
-    ips = list(dict.fromkeys(info[4][0] for info in infos))
-    return ips[:4], None
+        return result.get(timeout=DNS_TIMEOUT_S)
+    except queue.Empty:
+        return [], f"DNS 解析超时 ({DNS_TIMEOUT_S}s)"
 
 
 def describe_network_error(exc, url, proxy=None):

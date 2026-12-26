@@ -55,6 +55,7 @@ from .verifier_docker import (
     _write_secret_volume,
 )
 
+COMPOSE_PULL_TIMEOUT_S = 600
 _WORKER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 __all__ = [
@@ -220,7 +221,12 @@ def install_verifier(
             pull_files = [cand_compose] + ([cand_auto] if auto else [])
             pull_cmd = _compose_cmd(project, pull_files) + ["pull"]
             try:
-                subprocess.run(pull_cmd, env=env, check=True)
+                subprocess.run(pull_cmd, env=env, check=True, timeout=COMPOSE_PULL_TIMEOUT_S)
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError(
+                    f"拉取 Verifier 镜像超时（超过 {COMPOSE_PULL_TIMEOUT_S} 秒），"
+                    "请检查网络或镜像源，凭据已保留，可直接重试。"
+                ) from exc
             except (OSError, subprocess.CalledProcessError) as exc:
                 raise ValueError(
                     "拉取 Verifier 镜像失败，请检查网络或镜像源，凭据已保留，可直接重试。"

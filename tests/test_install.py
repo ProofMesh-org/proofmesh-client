@@ -373,13 +373,22 @@ def test_reinstall_never_guesses_between_accounts(home, fake_host):
         assert host.requests[0][1].endswith("/start")
 
 
-def test_installed_console_command_format(home, monkeypatch, capsys):
+@pytest.mark.parametrize("proxy", [
+    None, "direct", "http://127.0.0.1:7890", "http://alice@proxy.example", "http://alice:secret@proxy.example:8080",
+])
+def test_installed_console_command_format(home, monkeypatch, capsys, proxy):
     path = home / ("ab" * 64) / ("cd" * 32) / "prover.token"
     path.parent.mkdir(parents=True)
     monkeypatch.setattr(sys, "argv", ["proofmesh-client.exe"])
-    device_login.show_config("https://example.org", "prover", path)
-    output = capsys.readouterr().out
-    assert "command：proofmesh-client" in output and 'args：["mcp",' in output
+    device_login.show_config("https://example.org", "prover", path, proxy=proxy)
+    output = capsys.readouterr()
+    assert "command：proofmesh-client" in output.out and 'args：["mcp",' in output.out
+    if proxy and "@" in proxy:
+        assert "--proxy" not in output.out and "HTTPS_PROXY" in output.err
+        assert "alice" not in output.out + output.err and "secret" not in output.out + output.err
+    elif proxy:
+        assert f'"--proxy", "{proxy}"' in output.out
+
 
 def test_device_pat_one_grant_multiple_roles(home, fake_host, capsys):
     import secrets

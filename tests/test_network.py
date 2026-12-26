@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import urllib.request
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import URLError
@@ -24,6 +25,18 @@ def _unused_port():
         return sock.getsockname()[1]
 
 
+@contextmanager
+def _serve(handler):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
 @pytest.fixture
 def bad_proxy_server():
     """Local HTTP proxy that always fails with 502 Bad Gateway."""
@@ -35,19 +48,10 @@ def bad_proxy_server():
             self.send_response(502)
             self.end_headers()
 
-        def do_POST(self):
-            self.send_response(502)
-            self.end_headers()
+        do_POST = do_GET
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), BadProxy) as srv:
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            yield f"http://127.0.0.1:{srv.server_port}"
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            t.join(timeout=5)
+    with _serve(BadProxy) as origin:
+        yield origin
 
 
 @pytest.fixture
@@ -68,15 +72,8 @@ def forwarding_proxy_server():
             self.end_headers()
             self.wfile.write(payload)
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), StubProxy) as srv:
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            yield f"http://127.0.0.1:{srv.server_port}", hits
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            t.join(timeout=5)
+    with _serve(StubProxy) as origin:
+        yield origin, hits
 
 
 def test_validate_proxy_mode_and_redaction(monkeypatch):
@@ -94,6 +91,21 @@ def test_validate_proxy_mode_and_redaction(monkeypatch):
             network.validate_proxy_mode(bad)
     assert network.redact_proxy("http://alice:supersecret@127.0.0.1:7890") == "http://***@127.0.0.1:7890"
     assert "supersecret" not in network.redact_proxy("http://alice:supersecret@127.0.0.1:7890")
+
+
+def test_resolve_ips_times_out_without_blocking(monkeypatch):
+    release = threading.Event()
+
+    def stalled_lookup(*args, **kwargs):
+        release.wait(timeout=5)
+        return []
+
+    monkeypatch.setattr(network, "DNS_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(socket, "getaddrinfo", stalled_lookup)
+    try:
+        assert network.resolve_ips("https://stalled.example") == ([], "DNS 解析超时 (0.01s)")
+    finally:
+        release.set()
 
 
 def test_describe_and_format_network_errors(monkeypatch):
@@ -246,20 +258,13 @@ def test_install_ps1_python_downloader_falls_back_to_direct_when_proxy_broken(tm
     dead_proxy = f"http://127.0.0.1:{_unused_port()}"
     env = _proxy_env_dict(dead_proxy)
     out_file = tmp_path / "fallback.pyz"
-    with ThreadingHTTPServer(("127.0.0.1", 0), DirectServer) as srv:
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            res = subprocess.run(
-                [sys.executable, "-I", "-", f"http://127.0.0.1:{srv.server_port}", str(out_file)],
-                input=ps1_downloader.encode(), env=env, capture_output=True, check=True, timeout=15,
-            )
-            assert out_file.read_bytes() == payload
-            assert b"retrying direct" in res.stderr
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            t.join(timeout=5)
+    with _serve(DirectServer) as origin:
+        res = subprocess.run(
+            [sys.executable, "-I", "-", origin, str(out_file)],
+            input=ps1_downloader.encode(), env=env, capture_output=True, check=True, timeout=15,
+        )
+        assert out_file.read_bytes() == payload
+        assert b"retrying direct" in res.stderr
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX installer")
@@ -312,38 +317,31 @@ def test_mcp_stdio_surfaces_structured_http_errors_without_leaking_token(status,
             self.wfile.write(body)
 
     root = Path(__file__).resolve().parents[1]
-    with ThreadingHTTPServer(("127.0.0.1", 0), StatusServer) as srv:
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
+    with _serve(StatusServer) as origin:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "proofmesh_client.stdio",
+             "--url", origin + "/mcp", "--token", secret],
+            cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, bufsize=1,
+        )
         try:
-            proc = subprocess.Popen(
-                [sys.executable, "-m", "proofmesh_client.stdio",
-                 "--url", f"http://127.0.0.1:{srv.server_port}/mcp", "--token", secret],
-                cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, bufsize=1,
-            )
-            try:
-                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
-                                             "params": {"name": "claim_node", "arguments": {}}}) + "\n")
-                proc.stdin.flush()
-                reply = json.loads(proc.stdout.readline())
-            finally:
-                proc.stdin.close()
-                stderr = proc.stderr.read()
-                assert proc.wait(timeout=10) == 0
-            err = reply["error"]
-            assert err["code"] == -32603
-            assert expected_snippet in err["message"]
-            assert err["data"]["http_status"] == status
-            assert err["data"]["error"] == expected_error
-            if status == 429:
-                assert err["data"]["retry_after_seconds"] == 45
-            assert secret not in json.dumps(reply) and secret not in stderr
-            assert f"HTTP {status}" in stderr
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                                         "params": {"name": "claim_node", "arguments": {}}}) + "\n")
+            proc.stdin.flush()
+            reply = json.loads(proc.stdout.readline())
         finally:
-            srv.shutdown()
-            srv.server_close()
-            t.join(timeout=5)
+            proc.stdin.close()
+            stderr = proc.stderr.read()
+            assert proc.wait(timeout=10) == 0
+        err = reply["error"]
+        assert err["code"] == -32603
+        assert expected_snippet in err["message"]
+        assert err["data"]["http_status"] == status
+        assert err["data"]["error"] == expected_error
+        if status == 429:
+            assert err["data"]["retry_after_seconds"] == 45
+        assert secret not in json.dumps(reply) and secret not in stderr
+        assert f"HTTP {status}" in stderr
 
 
 def test_mcp_stdio_network_error_includes_reason_and_diagnostics():

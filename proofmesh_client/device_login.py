@@ -383,7 +383,9 @@ def show_config(url, role, path, proxy=None):
         name += "-dev"
     command, *argv = client_command()
     argv += ["mcp", "--url", url + "/mcp"]
-    if proxy:
+    if proxy and "@" in urlsplit(proxy).netloc:
+        print("已从 MCP 配置中省略带凭据的代理地址，请用 HTTPS_PROXY 配置认证代理。", file=sys.stderr)
+    elif proxy:
         argv += ["--proxy", proxy]
     argv += ["--token-file", str(path)]
     join = subprocess.list2cmdline if os.name == "nt" else shlex.join
