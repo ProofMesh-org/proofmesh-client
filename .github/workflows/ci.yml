@@ -146,17 +146,17 @@ jobs:
           persist-credentials: false
       - name: Check the participant template against the pinned Engine
         run: cmp engine/deploy/verifier/compose.yml proofmesh_client/installers/compose.yml
-      - name: Resolve pinned independent ProofMesh-Verifier revision
-        id: verifier
-        run: |
-          sha=$(jq -er '.verifier.commit | select(test("^[0-9a-f]{40}$"))' engine/tests/cross_repo/workbenches-v1.json)
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/ProofMesh-Verifier
-          ref: ${{ steps.verifier.outputs.sha }}
+          ref: adf71eecd2c5a94566b1de1f448395488a374b38
           path: independent-verifier
           persist-credentials: false
+      - name: Verify the reviewed Verifier revision matches the Engine manifest
+        run: |
+          set -euo pipefail
+          pinned=$(jq -er '.verifier.commit' engine/tests/cross_repo/workbenches-v1.json)
+          test "$(git -C independent-verifier rev-parse HEAD)" = "$pinned"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
