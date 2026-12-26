@@ -89,7 +89,7 @@ $installer = [scriptblock]::Create((irm https://raw.githubusercontent.com/ProofM
 - **凭据传递与事务回滚**：
   - 安装器在 `draft_verifier.token` 同目录生成 `participant.yml`、`participant.override.yml`、可选 `participant.auto-upgrade.yml` 与不含密钥的 `participant.json` 元数据。
   - 凭据不再通过明文环境变量传入容器，而是通过 `PM_VERIFY_WORKER_TOKEN_FILE=/run/secrets/draft_pat` 挂载：优先以只读文件 secret 直接绑定（Mode A），不可读时自动改用外部命名卷 `<project>_pm_draft_pat`（Mode B，卷内权限 `0400`）。
-  - 更新或重建失败时自动恢复旧配置、旧凭据卷并重启旧 Verifier 容器（若原先使用浮动 `participant-v3` 则锁定旧镜像 ID 防止拉起故障镜像）。
+  - 更新或重建失败时，安装器会尝试恢复旧配置和旧凭据卷。若原先使用浮动标签 `participant-v3`，安装器会在拉取前核实旧容器状态与镜像 ID，查询失败即中止。浮动标签回滚只重启原先运行的 Verifier，等待就绪后再核对旧镜像 ID。详见[回滚说明](docs/COMPATIBILITY.md#成员侧与-verifier-回滚)。
 - **日常维护与切换**：安装完成会打印当前项目的 `docker compose -p <project> -f ...` 的 `ps`、`logs -f`、`up -d --force-recreate` 和 `down` 命令。
 - **草稿与可信 L1**：默认仅接草稿；容器运行内置 `pm-worker --service` 长轮询协议，管理员对现有令牌授予可信权限且节点通过自检后即可自动接正式 L1，取消授权后自动退回草稿，无需重装或更换令牌（共用同一令牌的实例会一起切换）。专用重档位或无 Docker 环境请按 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 独立配置。
 

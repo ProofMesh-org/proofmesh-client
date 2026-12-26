@@ -19,7 +19,7 @@ _OWNER_RE = re.compile(r"^\d+:\d+$")
 _SNAP_HEADER_RE = re.compile(r"^([0-7]{3,4}):(\d+):(\d+)$")
 _PAT_RE = re.compile(r"pmt_[A-Za-z0-9_-]+")
 _IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_CONTAINER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{12,64}$")
 
 
 def _can_bind_secret(image, token_file):
@@ -178,11 +178,11 @@ def _redact_logs(dc, env, token):
     return _PAT_RE.sub("[REDACTED]", output).strip()
 
 
-def _inspect_running_image_id(dc, env):
-    """Return the immutable sha256 image ID of the existing verifier container, or None."""
+def _docker_query(cmd, env):
+    """Keep a successful empty listing distinct from a failed Docker query."""
     try:
-        ps = subprocess.run(
-            dc + ["ps", "-a", "-q", "verifier"],
+        result = subprocess.run(
+            cmd,
             env=env,
             capture_output=True,
             text=True,
@@ -192,65 +192,70 @@ def _inspect_running_image_id(dc, env):
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    if ps.returncode != 0:
+    if result.returncode != 0 or result.stdout is None:
         return None
-    cids = [line.strip() for line in (ps.stdout or "").splitlines() if line.strip()]
-    if not cids or not _CONTAINER_ID_RE.fullmatch(cids[0]):
-        return None
+    return result.stdout.strip()
+
+
+def _inspect_verifier(dc, env):
+    """Return (immutable image ID, running) for one container, or (None, False) if absent."""
+    cid = _docker_query(dc + ["ps", "-a", "-q", "verifier"], env)
+    if cid == "":
+        return None, False
+    if cid and _CONTAINER_ID_RE.fullmatch(cid):
+        cmd = ["docker", "inspect", "--format", "{{.Image}} {{.State.Status}}", cid]
+        result = _docker_query(cmd, env)
+        image_id, _, state = (result or "").partition(" ")
+        if _IMAGE_ID_RE.fullmatch(image_id) and state in ("running", "created", "exited"):
+            return image_id, state == "running"
+    raise ValueError("无法确认旧 Verifier 镜像 ID 或容器状态，请检查 Docker 后重试。")
+
+
+def _watchtower_absent(dc, env):
+    cid = _docker_query(dc + ["ps", "-a", "-q", "watchtower"], env)
+    if cid == "":
+        return True
+    if cid and _CONTAINER_ID_RE.fullmatch(cid):
+        return False
+    raise ValueError("无法确认旧 Watchtower 容器状态，请检查 Docker 后重试。")
+
+
+def _run_quietly(cmd, env, timeout):
     try:
-        insp = subprocess.run(
-            ["docker", "inspect", "--format", "{{.Image}}", cids[0]],
+        result = subprocess.run(
+            cmd,
             env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
         )
+        return result.returncode == 0
     except (OSError, subprocess.SubprocessError):
-        return None
-    if insp.returncode != 0:
-        return None
-    image_id = (insp.stdout or "").strip()
-    return image_id if _IMAGE_ID_RE.fullmatch(image_id) else None
+        return False
 
 
 def _stop_watchtower_safely(project, rm_files, env):
     """Stop and remove Watchtower, failing closed if absence cannot be verified."""
     rm_dc = _compose_cmd(project, rm_files)
-    try:
-        result = subprocess.run(
-            rm_dc + ["rm", "-sf", "watchtower"],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=60,
-        )
-        rm_ok = result.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        rm_ok = False
-    if rm_ok:
+    if _run_quietly(rm_dc + ["rm", "-sf", "watchtower"], env, 60):
         return
-
-    confirmed_absent = False
-    try:
-        ps = subprocess.run(
-            rm_dc + ["ps", "-a", "-q", "watchtower"],
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-        )
-        confirmed_absent = ps.returncode == 0 and not (ps.stdout or "").strip()
-    except (OSError, subprocess.SubprocessError):
-        confirmed_absent = False
-    if not confirmed_absent:
+    if _docker_query(rm_dc + ["ps", "-a", "-q", "watchtower"], env) != "":
         raise ValueError(
             "未能确认停用旧 Watchtower 更新器，已保留自动升级配置以便重试，"
             "请检查 Docker 状态后重新执行 --no-auto-upgrade。"
         )
+
+
+def _up_cmd(dc):
+    return dc + [
+        "up",
+        "-d",
+        "--force-recreate",
+        "--remove-orphans",
+        "--wait",
+        "--wait-timeout",
+        str(WAIT_READY_SECS),
+    ]
 
 
 def _rollback_verifier(
@@ -265,7 +270,8 @@ def _rollback_verifier(
     overlay,
     prev_used_vol,
     prev_image,
-    prev_running_image_id,
+    prev_image_id,
+    restart_verifier,
     target,
     vol_name,
     vol_mutated,
@@ -276,6 +282,7 @@ def _rollback_verifier(
     url,
     worker,
     token,
+    remove_watchtower=False,
     atomic_write_fn=atomic_write,
     restore_file_fn=restore_file,
 ):
@@ -288,31 +295,10 @@ def _rollback_verifier(
                     cleanup_files.append(cand)
                 elif commit_started and final.exists():
                     cleanup_files.append(final)
-            if len(cleanup_files) == len(cand_pairs):
-                down_cmd = _compose_cmd(project, cleanup_files) + [
-                    "down",
-                    "--remove-orphans",
-                ]
-            else:
-                down_cmd = [
-                    "docker",
-                    "compose",
-                    "-p",
-                    project,
-                    "down",
-                    "--remove-orphans",
-                ]
-            try:
-                down_res = subprocess.run(
-                    down_cmd,
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=DOWN_TIMEOUT_SECS,
-                )
-                down_ok = down_res.returncode == 0
-            except (OSError, subprocess.SubprocessError):
-                down_ok = False
+            if len(cleanup_files) != len(cand_pairs):
+                cleanup_files = []
+            down_cmd = _compose_cmd(project, cleanup_files) + ["down", "--remove-orphans"]
+            down_ok = _run_quietly(down_cmd, env, DOWN_TIMEOUT_SECS)
         else:
             down_ok = True
 
@@ -363,7 +349,7 @@ def _rollback_verifier(
     if vol_mutated and prev_used_vol and vol_snap is not None:
         cred_ok = False
         seen_images = set()
-        for cand_image in (target, prev_running_image_id, prev_image):
+        for cand_image in (target, prev_image_id, prev_image):
             if not cand_image or cand_image in seen_images:
                 continue
             seen_images.add(cand_image)
@@ -380,7 +366,10 @@ def _rollback_verifier(
         files_ok = True
 
     prev_dc = _compose_cmd(project, prev_files)
-    manual_cmd = _format_cmd(prev_dc) + " up -d"
+    # A manual up with the restored floating tag could start the failed image again.
+    manual_cmd = _format_cmd(prev_dc) + (
+        " ps -a" if prev_image_id or not restart_verifier else " up -d"
+    )
     if not (cred_ok and files_ok):
         return (
             "no_cred",
@@ -392,13 +381,17 @@ def _rollback_verifier(
         return ("untouched", "")
 
     rb_env = _legacy_rollback_env(env, snaps, compose, overlay, url, worker, token)
-    if prev_running_image_id:
+    if not restart_verifier and not prev_image_id:
+        services = ["verifier", "watchtower"] if remove_watchtower else ["verifier"]
+        if _run_quietly(prev_dc + ["rm", "-sf", *services], rb_env, DOWN_TIMEOUT_SECS):
+            return ("cleaned", "安装前没有旧 Verifier 容器，已清理候选容器并保留旧配置。")
+        return ("cleanup_failed", f"未能清理候选容器（{', '.join(services)}），请手动核查：{manual_cmd}")
+
+    if prev_image_id:
         try:
             atomic_write_fn(
                 rb_override,
-                json.dumps(
-                    {"services": {"verifier": {"image": prev_running_image_id}}}
-                ),
+                json.dumps({"services": {"verifier": {"image": prev_image_id}}}),
             )
         except OSError:
             return (
@@ -411,50 +404,44 @@ def _rollback_verifier(
         rb_dc = prev_dc
 
     try:
-        try:
-            rb = subprocess.run(
-                rb_dc
-                + [
-                    "up",
-                    "-d",
-                    "--force-recreate",
-                    "--remove-orphans",
-                    "--wait",
-                    "--wait-timeout",
-                    str(WAIT_READY_SECS),
-                ],
-                env=rb_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=UP_TIMEOUT_SECS,
-            )
-            rb_ok = rb.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            rb_ok = False
+        if restart_verifier:
+            cmd = _up_cmd(rb_dc)
+        else:
+            cmd = rb_dc + ["create", "--force-recreate", "verifier"]
+        rb_ok = _run_quietly(cmd, rb_env, UP_TIMEOUT_SECS)
     finally:
         rb_override.unlink(missing_ok=True)
 
     if rb_ok:
-        if prev_running_image_id:
-            actual_image_id = _inspect_running_image_id(prev_dc, rb_env)
-            if actual_image_id == prev_running_image_id:
+        if prev_image_id:
+            try:
+                actual_image_id, running = _inspect_verifier(prev_dc, rb_env)
+            except ValueError:
+                actual_image_id, running = None, False
+            if actual_image_id == prev_image_id and running == restart_verifier:
+                if not running:
+                    return ("restored", "已恢复旧配置并核对旧镜像 ID，Verifier 容器保持停止。")
                 return (
                     "restored",
                     "已恢复旧配置并重新启动旧 Verifier 服务（已按旧镜像 ID 核对并恢复旧容器）；"
                     "若远程 participant-v3 存在异常，建议执行 --no-auto-upgrade 停用自动更新以防 Watchtower 再次升级到故障镜像。",
                 )
-            actual_desc = (actual_image_id[:19] + "...") if actual_image_id else "未知"
+            if actual_image_id == prev_image_id:
+                reason = "旧镜像 ID 一致，但容器运行状态与回滚前不符"
+            else:
+                actual_desc = (actual_image_id[:19] + "...") if actual_image_id else "未知"
+                reason = f"核对旧镜像 ID 失败（期望 {prev_image_id[:19]}...，实际 {actual_desc}）"
             return (
                 "restore_failed",
-                f"已执行回滚但核对旧镜像 ID 失败（期望 {prev_running_image_id[:19]}...，实际 {actual_desc}）；"
+                f"已执行回滚，{reason}；"
                 f"若远程 participant-v3 存在异常，请立即执行 --no-auto-upgrade 切回固定版本，或手动核查：{manual_cmd}",
             )
         return ("restored", "已恢复旧配置并重新启动旧 Verifier 服务。")
 
-    if prev_running_image_id:
+    if prev_image_id:
         return (
             "restore_failed",
-            f"已恢复旧凭据与配置，但按旧镜像 ID（{prev_running_image_id[:19]}...）自动重启旧服务失败；"
+            f"已恢复旧凭据与配置，但按旧镜像 ID（{prev_image_id[:19]}...）自动恢复旧服务失败；"
             f"若远程 participant-v3 存在异常，建议执行 --no-auto-upgrade 切回固定版本，或手动核查：{manual_cmd}",
         )
     return (

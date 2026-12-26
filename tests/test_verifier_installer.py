@@ -12,6 +12,11 @@ import pytest
 from proofmesh_client import cli, device_login, util
 from proofmesh_client import verifier_installer as vi
 
+_CID = "abc123def456"
+_IMAGE = "sha256:" + "a" * 64
+_PS = ["ps", "-a", "-q", "verifier"]
+_INSPECT = ["docker", "inspect", "--format", "{{.Image}} {{.State.Status}}", _CID]
+
 
 def _make_token():
     return "pmt_" + secrets.token_urlsafe(24)
@@ -612,10 +617,10 @@ def test_03_05_06_reinstall_up_failure_matrix_never_downs(
 
     def fake_run(argv, **kwargs):
         all_cmds.append(argv)
-        if argv[:3] == ["docker", "image", "inspect"]:
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        if argv[:2] == ["docker", "run"]:
-            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[-4:] == _PS:
+            return subprocess.CompletedProcess(argv, 0, _CID, "")
+        if argv == _INSPECT:
+            return subprocess.CompletedProcess(argv, 0, f"{_IMAGE} running", "")
         if "up" in argv:
             up_cmds.append(argv)
             if len(up_cmds) == 1:
@@ -640,6 +645,7 @@ def test_03_05_06_reinstall_up_failure_matrix_never_downs(
     assert "--pull" not in rb_up
     assert "--remove-orphans" in rb_up
     assert (str(s["auto_file"]) in rb_up) is prev_auto
+    assert (str(tmp_path / "participant.rollback.next.yml") in rb_up) is prev_auto
     assert s["auto_file"].exists() is prev_auto
     assert json.loads(s["meta_file"].read_text())["auto_upgrade"] is prev_auto
     _assert_no_next_files(tmp_path)
@@ -1003,12 +1009,16 @@ def test_15_enroll_network_and_http_errors_rollback_and_reraise_unchanged(
             boom.close()
 
 
-def test_16_mode_b_rollback_prefers_target_image_then_falls_back_to_prev(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fail_target", [False, True])
+def test_16_mode_b_rollback_prefers_target_image_then_falls_back_to_prev(
+    tmp_path, monkeypatch, fail_target
+):
     old_tok = _make_token()
     new_tok = _make_token()
     s = _seed_prev(tmp_path, new_tok, auto=False, secret_mode="volume")
     meta = json.loads(s["meta_file"].read_text(encoding="utf-8"))
-    meta["image"] = "example/old-missing:v0"
+    previous = "example/old-missing:v0"
+    meta["image"] = previous
     util.atomic_write(s["meta_file"], json.dumps(meta))
     target = vi.base_image(vi.COMPOSE)
     vol_state = {"bytes": (old_tok + "\n").encode("utf-8")}
@@ -1026,8 +1036,10 @@ def test_16_mode_b_rollback_prefers_target_image_then_falls_back_to_prev(tmp_pat
                 vol_state["bytes"] = kwargs["input"]
                 return subprocess.CompletedProcess(argv, 0, b"400:1000:1000\n" + prev, b"")
             restore_images.append(img)
-            if img == "example/old-missing:v0":
+            if img == previous and not fail_target:
                 raise subprocess.CalledProcessError(125, argv)
+            if img == target and fail_target:
+                raise subprocess.CalledProcessError(1, argv)
             vol_state["bytes"] = kwargs["input"]
             return subprocess.CompletedProcess(argv, 0, b"", b"")
         if "up" in argv:
@@ -1041,41 +1053,7 @@ def test_16_mode_b_rollback_prefers_target_image_then_falls_back_to_prev(tmp_pat
         vi.install_verifier(
             "https://example.org", s["token_path"], enroll_fn=_enroll_ok(), sleep_fn=lambda _: None
         )
-    assert restore_images == [target]
-    assert vol_state["bytes"] == (old_tok + "\n").encode("utf-8")
-
-    # If restoring with target fails, fall back to prev_image when it differs.
-    restore_images.clear()
-    vol_state["bytes"] = (old_tok + "\n").encode("utf-8")
-
-    def fake_run_fallback(argv, **kwargs):
-        if argv[:3] == ["docker", "image", "inspect"]:
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        if argv[:2] == ["docker", "run"] and "-i" not in argv:
-            return subprocess.CompletedProcess(argv, 1, "", "")
-        if argv[:2] == ["docker", "run"] and "-i" in argv:
-            img = argv[-3]
-            if "stat -c" in argv[-1]:
-                prev = vol_state["bytes"]
-                vol_state["bytes"] = kwargs["input"]
-                return subprocess.CompletedProcess(argv, 0, b"400:1000:1000\n" + prev, b"")
-            restore_images.append(img)
-            if img == target:
-                raise subprocess.CalledProcessError(1, argv)
-            vol_state["bytes"] = kwargs["input"]
-            return subprocess.CompletedProcess(argv, 0, b"", b"")
-        if "up" in argv:
-            if kwargs.get("check"):
-                raise subprocess.CalledProcessError(1, argv)
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(subprocess, "run", fake_run_fallback)
-    with pytest.raises(ValueError, match="已恢复旧配置并重新启动旧 Verifier 服务"):
-        vi.install_verifier(
-            "https://example.org", s["token_path"], enroll_fn=_enroll_ok(), sleep_fn=lambda _: None
-        )
-    assert restore_images == [target, "example/old-missing:v0"]
+    assert restore_images == ([target, previous] if fail_target else [target])
     assert vol_state["bytes"] == (old_tok + "\n").encode("utf-8")
 
 
@@ -1307,7 +1285,8 @@ def test_19b_first_install_down_falls_back_without_f_when_file_missing(tmp_path,
         overlay=overlay,
         prev_used_vol=False,
         prev_image="",
-        prev_running_image_id=None,
+        prev_image_id=None,
+        restart_verifier=False,
         target="",
         vol_name="",
         vol_mutated=False,
@@ -1390,141 +1369,160 @@ def test_20_reinstall_cand_meta_write_and_replace_failure_rolls_back_and_cleans_
     _assert_no_next_files(tmp_path)
 
 
-def test_21_auto_upgrade_reinstall_captures_image_id_pins_rollback_and_verifies(
-    tmp_path, monkeypatch
-):
-    tok = _make_token()
-    s = _seed_prev(tmp_path, tok, auto=True)
-    image_a = "sha256:" + "a" * 64
-    rb_override = tmp_path / "participant.rollback.next.yml"
-    events = []
-    rb_payload = {}
-    inspect_count = {"n": 0}
-    up_calls = []
+@pytest.mark.parametrize("auto", [True, False])
+@pytest.mark.parametrize(
+    "stage,output",
+    [
+        ("ps", "timeout"),
+        ("ps", "error"),
+        ("ps", None),
+        ("ps", "oserror"),
+        ("ps", "invalid-id"),
+        ("ps", f"{_CID}\n123456abcdef"),
+        ("inspect", "timeout"),
+        ("inspect", "error"),
+        ("inspect", "oserror"),
+        ("inspect", ""),
+        ("inspect", "participant-v3 running"),
+        ("inspect", f"{_IMAGE} restarting"),
+    ],
+)
+def test_21_unknown_image_aborts_before_pull_or_mutation(tmp_path, monkeypatch, auto, stage, output):
+    s = _seed_prev(tmp_path, _make_token(), auto=True, secret_mode="volume")
+    before = {p: util.snapshot_file(p) for p in tmp_path.iterdir()}
+    probes = []
 
     def fake_run(argv, **kwargs):
-        events.append((argv, kwargs))
-        if argv[-4:] == ["ps", "-a", "-q", "verifier"]:
-            return subprocess.CompletedProcess(argv, 0, "abc123def456\n", "")
-        if argv[:4] == ["docker", "inspect", "--format", "{{.Image}}"]:
-            inspect_count["n"] += 1
-            return subprocess.CompletedProcess(argv, 0, image_a + "\n", "")
-        if "pull" in argv:
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        if argv[:2] == ["docker", "run"]:
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        if "logs" in argv:
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        if "up" in argv:
-            up_calls.append((argv, kwargs))
-            if len(up_calls) == 1:
-                raise subprocess.CalledProcessError(1, argv)
-            rb_payload["exists"] = rb_override.exists()
-            rb_payload["data"] = json.loads(rb_override.read_text(encoding="utf-8"))
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        raise AssertionError(f"unexpected: {argv}")
+        assert kwargs["timeout"] == 15
+        if argv[-4:] == _PS:
+            probes.append("ps")
+            if stage == "inspect":
+                return subprocess.CompletedProcess(argv, 0, _CID, "")
+        else:
+            assert argv == _INSPECT
+            probes.append("inspect")
+        if output == "timeout":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if output == "oserror":
+            raise OSError("docker unavailable")
+        if output == "error":
+            stdout = "" if stage == "ps" else f"{_IMAGE} running"
+            return subprocess.CompletedProcess(argv, 1, stdout, "failed")
+        return subprocess.CompletedProcess(argv, 0, output, "")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-
-    with pytest.raises(ValueError) as exc_info:
+    with pytest.raises(ValueError, match="无法确认旧 Verifier 镜像 ID"):
         vi.install_verifier(
-            "https://example.org",
-            s["token_path"],
-            auto_upgrade=True,
-            enroll_fn=_enroll_ok(),
-            sleep_fn=lambda _: None,
+            "https://example.org", s["token_path"], auto_upgrade=auto, enroll_fn=_enroll_ok()
         )
-
-    msg = str(exc_info.value)
-    assert "已恢复旧配置并重新启动旧 Verifier 服务" in msg
-    assert "已按旧镜像 ID 核对并恢复旧容器" in msg
-    assert "--no-auto-upgrade" in msg
-
-    ps_idx = next(i for i, (a, _) in enumerate(events) if a[-4:] == ["ps", "-a", "-q", "verifier"])
-    insp_idx = next(
-        i for i, (a, _) in enumerate(events) if a[:4] == ["docker", "inspect", "--format", "{{.Image}}"]
-    )
-    pull_idx = next(i for i, (a, _) in enumerate(events) if "pull" in a)
-    assert ps_idx < insp_idx < pull_idx
-    assert inspect_count["n"] == 2  # before pull + after rollback up
-
-    assert len(up_calls) == 2
-    rb_argv, rb_kw = up_calls[1]
-    assert str(rb_override) in rb_argv
-    assert "--pull" not in rb_argv
-    assert rb_kw["timeout"] == vi.UP_TIMEOUT_SECS
-    assert rb_payload["exists"] is True
-    assert rb_payload["data"] == {"services": {"verifier": {"image": image_a}}}
-    _assert_no_next_files(tmp_path)
+    assert probes == (["ps"] if stage == "ps" else ["ps", "inspect"])
+    assert {p: util.snapshot_file(p) for p in tmp_path.iterdir()} == before
 
 
-@pytest.mark.parametrize("case", ["mismatch", "inspect_none", "override_write_error"])
-def test_22_auto_upgrade_rollback_fails_on_image_id_mismatch_or_override_write_error(
-    tmp_path, monkeypatch, case
+@pytest.mark.parametrize(
+    "case,rollback,expected",
+    [
+        ("restored", ["up", "ps", "inspect"], "已按旧镜像 ID 核对并恢复旧容器"),
+        ("mismatch", ["up", "ps", "inspect"], "核对旧镜像 ID 失败"),
+        ("inspect_none", ["up", "ps", "inspect"], "核对旧镜像 ID 失败"),
+        ("override_write_error", [], "未能写入回滚镜像锁定文件"),
+        ("rollback_not_ready", ["up"], "自动恢复旧服务失败"),
+        ("rollback_stopped", ["up", "ps", "inspect"], "容器运行状态与回滚前不符"),
+        ("stopped", ["create", "ps", "inspect"], "容器保持停止"),
+        ("absent", ["rm"], "已清理候选"),
+        ("existing_watchtower", ["rm"], "已清理候选"),
+        ("unknown_watchtower", [], "无法确认旧 Watchtower"),
+        ("cleanup_failed", ["rm"], "未能清理候选"),
+        ("rollback_missing", ["up", "ps"], "核对旧镜像 ID 失败"),
+    ],
+)
+def test_22_auto_upgrade_rollback_pins_image_and_checks_previous_state(
+    tmp_path, monkeypatch, case, rollback, expected
 ):
-    tok = _make_token()
-    s = _seed_prev(tmp_path, tok, auto=True)
-    image_a = "sha256:" + "a" * 64
-    image_b = "sha256:" + "b" * 64
+    s = _seed_prev(tmp_path, _make_token(), auto=True)
+    before = {p: util.snapshot_file(p) for p in tmp_path.iterdir()}
     rb_override = tmp_path / "participant.rollback.next.yml"
-    inspect_n = {"n": 0}
-    up_calls = []
+    image_b = "sha256:" + "b" * 64
+    events = []
+    absent = case in ("absent", "cleanup_failed", "existing_watchtower", "unknown_watchtower")
 
     def fake_run(argv, **kwargs):
-        if argv[-4:] == ["ps", "-a", "-q", "verifier"]:
-            return subprocess.CompletedProcess(argv, 0, "abc123def456\n", "")
-        if argv[:4] == ["docker", "inspect", "--format", "{{.Image}}"]:
-            inspect_n["n"] += 1
-            if inspect_n["n"] == 1:
-                return subprocess.CompletedProcess(argv, 0, image_a + "\n", "")
-            if case == "mismatch":
-                return subprocess.CompletedProcess(argv, 0, image_b + "\n", "")
-            return subprocess.CompletedProcess(argv, 1, "", "boom")
+        inspecting_rollback = "pull" in events
+        cid = "123456abcdef" if inspecting_rollback else _CID
+        if argv[-4:] == ["ps", "-a", "-q", "watchtower"]:
+            events.append("watchtower")
+            prior = _CID if case == "existing_watchtower" else ""
+            return subprocess.CompletedProcess(argv, int(case == "unknown_watchtower"), prior, "")
+        if argv[-4:] == _PS:
+            events.append("ps")
+            missing = absent or (inspecting_rollback and case == "rollback_missing")
+            return subprocess.CompletedProcess(argv, 0, "" if missing else cid + "\n", "")
+        if argv[:4] == _INSPECT[:4]:
+            assert argv[4:] == [cid]
+            events.append("inspect")
+            if not inspecting_rollback:
+                state = "exited" if case == "stopped" else "running"
+                return subprocess.CompletedProcess(argv, 0, f"{_IMAGE} {state}\n", "")
+            if case == "inspect_none":
+                return subprocess.CompletedProcess(argv, 1, "", "boom")
+            image = image_b if case == "mismatch" else _IMAGE
+            state = "created" if case in ("stopped", "rollback_stopped") else "running"
+            return subprocess.CompletedProcess(argv, 0, f"{image} {state}\n", "")
         if "pull" in argv:
+            events.append("pull")
+        elif argv[:2] == ["docker", "run"] or "logs" in argv:
             return subprocess.CompletedProcess(argv, 0, "", "")
-        if argv[:2] == ["docker", "run"]:
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        if "logs" in argv:
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        if "up" in argv:
-            up_calls.append(argv)
-            if len(up_calls) == 1:
-                raise subprocess.CalledProcessError(1, argv)
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        raise AssertionError(f"unexpected: {argv}")
-
-    real_atomic_write = vi.atomic_write
+        elif "up" in argv and str(tmp_path / "participant.next.yml") in argv:
+            events.append("up")
+            if case == "absent":
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            raise subprocess.CalledProcessError(1, argv)
+        elif "rm" in argv:
+            services = ["verifier"] if case == "existing_watchtower" else ["verifier", "watchtower"]
+            assert argv[argv.index("rm"):] == ["rm", "-sf", *services]
+            events.append("rm")
+            return subprocess.CompletedProcess(argv, int(case == "cleanup_failed"), "", "")
+        else:
+            assert str(rb_override) in argv and rb_override.exists()
+            assert "--pull" not in argv and kwargs["timeout"] == vi.UP_TIMEOUT_SECS
+            payload = json.loads(rb_override.read_text(encoding="utf-8"))
+            assert payload == {"services": {"verifier": {"image": _IMAGE}}}
+            if case == "stopped":
+                assert argv[-3:] == ["create", "--force-recreate", "verifier"]
+                events.append("create")
+            else:
+                assert "up" in argv and "--wait" in argv
+                events.append("up")
+                if case == "rollback_not_ready":
+                    return subprocess.CompletedProcess(argv, 1, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
 
     def fake_atomic_write(path, content, *args, **kwargs):
-        if case == "override_write_error" and Path(path) == rb_override:
+        if case == "override_write_error" and path == rb_override:
             raise OSError("simulated ENOSPC")
-        return real_atomic_write(path, content, *args, **kwargs)
+        return util.atomic_write(path, content, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(vi, "atomic_write", fake_atomic_write)
-
     with pytest.raises(ValueError) as exc_info:
         vi.install_verifier(
-            "https://example.org",
-            s["token_path"],
-            auto_upgrade=True,
-            enroll_fn=_enroll_ok(),
-            sleep_fn=lambda _: None,
+            "https://example.org", s["token_path"], auto_upgrade=True,
+            enroll_fn=_enroll_ok(ready=case != "absent"), sleep_fn=lambda _: None,
         )
-
     msg = str(exc_info.value)
-    assert "--no-auto-upgrade" in msg
-    if case == "override_write_error":
-        assert "未能写入回滚镜像锁定文件" in msg
-        assert len(up_calls) == 1  # fail-closed: never runs unlocked prev_dc up
-    else:
-        assert "核对旧镜像 ID 失败" in msg
-        assert len(up_calls) == 2
-        if case == "mismatch":
-            assert image_b[:19] in msg
-        else:
-            assert "未知" in msg
-    _assert_no_next_files(tmp_path)
+    assert {p: util.snapshot_file(p) for p in tmp_path.iterdir()} == before
+    probes = ["ps", "watchtower"] if absent else ["ps", "inspect"]
+    candidate = [] if case == "unknown_watchtower" else ["pull", "up"]
+    assert events == probes + candidate + rollback
+    assert expected in msg
+    assert " up -d" not in msg
+    assert ("已恢复旧配置并重新启动旧 Verifier 服务" in msg) is (case == "restored")
+    if not absent and case != "stopped":
+        assert "--no-auto-upgrade" in msg
+    if case == "mismatch":
+        assert image_b[:19] in msg
+    if case in ("inspect_none", "rollback_missing"):
+        assert "未知" in msg
 
 
 @pytest.mark.parametrize("mode", ["first_install", "pinned_to_pinned", "pinned_to_auto"])
@@ -1564,7 +1562,7 @@ def test_23_pinned_reinstall_skips_container_image_id_probe(tmp_path, monkeypatc
     )
 
     assert not any(c[-4:] == ["ps", "-a", "-q", "verifier"] for c in cmds)
-    assert not any(c[:4] == ["docker", "inspect", "--format", "{{.Image}}"] for c in cmds)
+    assert not any(c[:2] == ["docker", "inspect"] for c in cmds)
     _assert_no_next_files(tmp_path)
 
 
