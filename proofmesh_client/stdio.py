@@ -18,6 +18,7 @@ from urllib.request import HTTPRedirectHandler, Request
 
 from . import network
 from .http_transport import build_opener
+from .submissions import PendingJobs
 
 POLL_TOOLS = (
     "get_task_overview", "get_cluster_verifiers", "get_leaderboard", "get_dispatch_queue",
@@ -33,8 +34,8 @@ BUDGETED_TOOLS = (
 )
 BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(release=True) or report_failure and stop"
 CLAIM_TOOLS = ("claim_node", "claim_next_node", "submit_skeleton", "submit_refinement")
-TERMINAL_TOOLS = ("submit_proof", "submit_refinement", "submit_skeleton", "decompose_node", "report_failure")
-ASYNC_JOB_TOOLS = ("verify_draft", "submit_proof", "submit_skeleton", "submit_refinement")
+SUBMISSIONS = ("submit_proof", "submit_skeleton", "submit_refinement")
+TERMINAL_TOOLS = (*SUBMISSIONS, "decompose_node", "report_failure")
 
 _ORTHO = {
     "list_work": (None, "list_tasks"), "inspect_task": (None, "get_task_summary"), "search_knowledge": (None, "search_verified_lemmas"),
@@ -130,10 +131,6 @@ def tool_data(response):
         return None
 
 
-def _unwrap_decomposition(data):
-    return data["decomposition"] if isinstance(data, dict) and isinstance(data.get("decomposition"), dict) else data
-
-
 def claim_window(name, arguments, response, *, data=None):
     """Return the node lease carried by a claim reply, if the reply grants one."""
     name = resolve_tool(name, arguments)
@@ -141,9 +138,9 @@ def claim_window(name, arguments, response, *, data=None):
         return None
     if data is None:
         data = tool_data(response)
-    if name in ("submit_skeleton", "submit_refinement"):
-        data = _unwrap_decomposition(data)
-        data = data.get("kept_claim") if isinstance(data, dict) else None
+    if name in ("submit_skeleton", "submit_refinement") and isinstance(data, dict):
+        nested = data.get("decomposition")
+        data = (nested if isinstance(nested, dict) else data).get("kept_claim")
     if not isinstance(data, dict) or data.get("dispatched") is False:
         return None
     node_id, epoch = data.get("node_id"), data.get("lease_epoch")
@@ -161,7 +158,7 @@ class LeaseTracker:
     """Track verified drafts and durable submission receipts inside one proxy process."""
 
     def __init__(self):
-        self.claims, self.verified, self.receipts, self.pending, self.draft_retired = {}, {}, set(), {}, False
+        self.claims, self.verified, self.receipts, self.pending, self.draft_retired = {}, {}, set(), PendingJobs(), False
 
     @staticmethod
     def key(args):
@@ -186,65 +183,42 @@ class LeaseTracker:
                     or digest_args([args.get("proof_body"), args.get("helpers", "")]) in self.verified.get(key, ()))
         return self.claims.get(key, {}).get("lease_epoch") == args["lease_epoch"] and verified
 
+    def track(self, name, args, data):
+        if isinstance(args, dict) and all(isinstance(args.get(k, ""), str) for k in ("node_id", "agent_id", "submission_id")):
+            return self.pending.track(name, self.claims.get(self.resolve_key(args)), args, data)
+
     def observe(self, name, args, response):
         if not isinstance(args, dict):
             return
         name = resolve_tool(name, args)
-        if name == "verify_draft" and isinstance(response, dict):
-            res = response.get("result")
-            if isinstance(res, dict) and res.get("isError"):
+        if not request_succeeded(response):
+            res = response.get("result") if isinstance(response, dict) else None
+            rejected = isinstance(res, dict) and res.get("isError")
+            if name == "verify_draft" and rejected:
                 err_text = json.dumps(res.get("content", "")).lower()
                 if "retired" in err_text or "not configured for verify_draft" in err_text:
                     self.draft_retired = True
-        if not request_succeeded(response):
-            return
-        result_data = None
-        if name in (*ASYNC_JOB_TOOLS, "get_verification_job"):
+            return rejected or isinstance(response, dict) and "error" in response
+        data = None
+        if name in (*SUBMISSIONS, "verify_draft", "get_verification_job"):
             data = tool_data(response)
             if not isinstance(data, dict):
                 return
             if name == "get_verification_job":
-                status = data.get("status")
-                if data.get("pending") or status in ("queued", "running", "not_found"):
-                    return
-                job_id = args.get("job_id") if isinstance(args.get("job_id"), str) else data.get("job_id")
-                original = self.pending.pop(job_id, None) if isinstance(job_id, str) else None
-                if original is None and isinstance(args.get("submission_id"), str):
-                    sub_key = (args.get("operation"), args.get("node_id"), args.get("lease_epoch"), args.get("submission_id"))
-                    for pending_jid, (p_name, p_args) in list(self.pending.items()):
-                        if (p_name, p_args.get("node_id"), p_args.get("lease_epoch"), p_args.get("submission_id")) == sub_key:
-                            original = self.pending.pop(pending_jid)
-                            break
-                if original is None:
+                original = self.pending.settle(dict(args, agent_id=self.resolve_key(args)[0]), data)
+                if not original:
                     return
                 name, args = original
-                res_obj = data.get("result")
-                if not (status == "succeeded" or (isinstance(res_obj, dict) and res_obj.get("ok") is True)):
-                    return
-                result_data = (
-                    _unwrap_decomposition(res_obj)
-                    if name in ("submit_skeleton", "submit_refinement") and isinstance(res_obj, dict)
-                    else (res_obj if isinstance(res_obj, dict) else {})
-                )
+                data = data.get("result", {})
             elif data.get("pending"):
-                claim = self.claims.get(self.resolve_key(args))
-                job_id = data.get("job_id")
-                if claim and isinstance(job_id, str):
-                    # Bind a result polled later to the lease at enqueue time.
-                    merged = {**claim, **args}
-                    if "submission_id" not in merged and isinstance(data.get("submission_id"), str):
-                        merged["submission_id"] = data["submission_id"]
-                    self.pending[job_id] = (name, merged)
+                self.track(name, args, data)
                 return
-            elif name in ("submit_skeleton", "submit_refinement"):
-                if not (data.get("ok") is not False and (data.get("status") == "DECOMPOSED" or data.get("ok") is True)):
-                    return
-                result_data = _unwrap_decomposition(data)
-            else:
-                res_obj = data.get("result")
-                if data.get("ok") is not True and not (isinstance(res_obj, dict) and res_obj.get("ok") is True):
-                    return
-                result_data = data
+            elif data.get("ok") is not True:
+                if name in ("submit_skeleton", "submit_refinement"):
+                    if data.get("ok") is False or data.get("status") != "DECOMPOSED":
+                        return data.get("ok") is False
+                elif not isinstance(result := data.get("result"), dict) or result.get("ok") is not True:
+                    return data.get("ok") is False or isinstance(result, dict) and result.get("ok") is False
         key = self.resolve_key(args)
         current = self.claims.get(key)
         if current and args.get("lease_epoch", current["lease_epoch"]) == current["lease_epoch"]:
@@ -255,12 +229,13 @@ class LeaseTracker:
                     self.receipts.add(digest_args(args))
                 self.claims.pop(key)
                 self.verified.pop(key, None)
-        claim = claim_window(name, args, response, data=result_data)
+        claim = claim_window(name, args, response, data=data)
         if claim:
             key = self.key(claim)
             if self.claims.get(key) != claim:
                 self.verified.pop(key, None)
             self.claims[key] = claim
+        return True
 
 
 def error_json(exc):
@@ -462,56 +437,64 @@ class ProxySession:
         return self.process_message(message)
 
     def process_message(self, message):
-        tool_call = isinstance(message, dict) and message.get("method") == "tools/call"
-        params = message.get("params") if isinstance(message, dict) else None
+        method = message.get("method") if isinstance(message, dict) else None
+        params = message.get("params") if method == "tools/call" else None
         notify = False
+        guard = None
+        if method == "tools/call":
+            if budget_message := self.budget_error(params):
+                return error(message, -32010, budget_message), False
+            self.calls += 1
+            if isinstance(params, dict):
+                args = params.get("arguments", {})
+                name = resolve_tool(params.get("name"), args)
+                if self.args.auto_release and name in SUBMISSIONS:
+                    guard = self.leases.track(name, args, {})
         try:
-            budget_message = self.budget_error(params) if tool_call else None
-            if budget_message is not None:
-                response = error(message, -32010, budget_message)
-            else:
-                if tool_call:
-                    self.calls += 1
-                response, meta = remote(self.args.url, self.args.token, message)
-                if tool_call and meta.get("refused"):
-                    self.calls -= 1
-                tools_hash = meta["tools_hash"]
-                if tools_hash:
-                    listed = isinstance(message, dict) and message.get("method") == "tools/list"
-                    notify = self.last_tools_hash is not None and tools_hash != self.last_tools_hash and not listed
-                    self.last_tools_hash = tools_hash
+            response, meta = remote(self.args.url, self.args.token, message)
+            if method == "tools/call" and meta.get("refused"):
+                self.calls -= 1
+            if tools_hash := meta["tools_hash"]:
+                notify = self.last_tools_hash not in (None, tools_hash) and method != "tools/list"
+                self.last_tools_hash = tools_hash
         except (OSError, ValueError, URLError, HTTPException) as exc:
+            if not (isinstance(exc, HTTPError) and exc.code in (400, 401, 403, 404, 405, 409, 413, 415, 422, 429)
+                    or isinstance(getattr(exc, "reason", exc), ConnectionRefusedError)):
+                guard = None
             response = proxy_failure(message, self.args.url, exc)
-        if tool_call and isinstance(params, dict):
-            self.leases.observe(params.get("name"), params.get("arguments", {}), response)
+        if isinstance(params, dict) and self.leases.observe(name, args, response) and guard:
+            self.leases.pending.pop(guard, None)
         return response, notify
+
+    def _close_call(self, name, arguments):
+        message = {"jsonrpc": "2.0", "id": "auto-release", "method": "tools/call",
+                   "params": {"name": name, "arguments": arguments}}
+        try:
+            return remote(self.args.url, self.args.token, message, timeout=15)[0]
+        except (OSError, ValueError, URLError, HTTPException) as exc:
+            print(f"Auto-release {name} failed: {type(exc).__name__}", file=sys.stderr)
 
     def close(self):
         if not self.args.auto_release:
             return
+        for key, (name, args) in list(self.leases.pending.items()):
+            claim = self.leases.claims.get(self.leases.key(args))
+            if name not in SUBMISSIONS or not isinstance(key, tuple) or not claim or claim["lease_epoch"] != args["lease_epoch"]:
+                continue
+            if isinstance(args.get("submission_id"), str):
+                lookup = dict(claim, operation=name, submission_id=args["submission_id"])
+                self.leases.observe("get_verification_job", lookup, self._close_call("get_verification_job", lookup))
+            if key in self.leases.pending:
+                print("Auto-release skipped. Check get_verification_job with the original submission key.", file=sys.stderr)
         submitting = {(self.leases.key(arguments), arguments.get("lease_epoch"))
                       for name, arguments in self.leases.pending.values()
-                      if name in ("submit_proof", "submit_skeleton", "submit_refinement")}
+                      if name in SUBMISSIONS}
         for active_claim in self.leases.claims.values():
             if (self.leases.key(active_claim), active_claim["lease_epoch"]) in submitting:
                 continue
-            arguments = {
-                **active_claim,
-                "release": True,
-                "submission_id": "auto-release-" + uuid.uuid4().hex[:16],
-            }
-            message = {
-                "jsonrpc": "2.0",
-                "id": "auto-release",
-                "method": "tools/call",
-                "params": {"name": "save_checkpoint", "arguments": arguments},
-            }
-            try:
-                reply, _ = remote(self.args.url, self.args.token, message, timeout=15)
-                if not request_succeeded(reply):
-                    print("Auto-release rejected for", active_claim["node_id"], file=sys.stderr)
-            except (OSError, ValueError, URLError, HTTPException) as exc:
-                print(f"Auto-release failed: {type(exc).__name__}", file=sys.stderr)
+            arguments = dict(active_claim, release=True, submission_id="auto-release-" + uuid.uuid4().hex[:16])
+            if (reply := self._close_call("save_checkpoint", arguments)) is not None and not request_succeeded(reply):
+                print("Auto-release rejected for", active_claim["node_id"], file=sys.stderr)
 
 
 def main(argv=None):

@@ -24,6 +24,8 @@ CI 的 `engine-smoke` 使用 PostgreSQL 16 和固定提交的 v4 Rust Engine（`
 对已获授权的部署，使用测试账户环境变量 `PROOFMESH_TOKEN` 和
 `python scripts/e2e_engine.py --url "$PROOFMESH_URL" --bundle dist/client.pyz` 检查 MCP 握手及工具目录。该命令不领单。
 
+更新 `proofmesh_client/installers/compose.yml` 时，在同一提交中将 `.github/workflows/ci.yml` 的 `participant-smoke` 指向提供该模板的 Engine 完整提交 SHA。独立 Verifier 版本取自该提交的 `tests/cross_repo/workbenches-v1.json`。`engine-smoke` 单独维护兼容性基线。构建 Worker 前，CI 会把源码模板和 `dist/client.pyz` 内的模板分别与 Engine 模板逐字节比较。回退时一并还原模板和对应的 Engine 引用。
+
 涉及 Verifier 的改动须区分一次性部署与常驻运行。前者需要用户明确选择，后者由 Docker 和按需启用的 Watchtower 负责。镜像、模板和发布策略由 Engine 维护，Worker 自行排空。新增 CLI 命令须单独审查职责。
 
 一个 PR 聚焦一个 Issue。记录检查结果和迁移影响。只使用公开玩具任务和临时凭据。

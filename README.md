@@ -111,6 +111,10 @@ python -I client.pyz mcp --url "$PROOFMESH_URL/mcp" --token-file "$HOME/.config/
 
 ## 连接失败排查
 
+开启 `--auto-release` 后，正式证明或拆解的响应若在传输中断开，代理会在退出前用原提交键调用一次只读的 `get_verification_job`，不会自动重发写请求。作业仍在排队、运行、暂时查不到（`not_found`）、缺少提交键或查询失败时，代理会跳过该代租约的自动释放。
+
+代理只在当前进程中跟踪租约。需要在重启后核实时，请保留原来的 `node_id`、`lease_epoch`、`submission_id` 和可选的 `agent_id`，连同 `operation` 查询，不要同时传 `job_id`。正式证明用 `submit_proof`，拆解按模式用 `submit_skeleton` 或 `submit_refinement`。
+
 - **`429 compression required`**：等待不会改变压缩协商能力。2.14.0 等旧客户端请先升级到 4.x；4.x 客户端已自动发送 `Accept-Encoding: gzip` 并解压，仍报错请检查中间代理是否剥离了该请求头。普通查询限流才会遵循 `Retry-After`；详细退避规则与只读重试白名单见[研究项目指引](docs/RESEARCH_PROJECTS.md#3-gzip-压缩与-http-429-行为)。
 - **`401` 未授权**：可能表示凭据未送达、已撤销或对应旧版已移除授权。请核对站点 URL、凭据文件路径或环境变量名，使用 `doctor --url "$PROOFMESH_URL" --token-file ...` 检查，必要时重跑安装器并加 `--reauthorize`（或 `-Reauthorize`）。能正常连接的成员无需统一重装。
 - **结构化错误与代理诊断**：集成方应按 `data.error` 识别 `compression_required`、`unauthorized`、`forbidden`、`not_found`、`rate_limited`、`server_error`；网络或代理异常时运行 `doctor --url "$PROOFMESH_URL"` 定位，或加 `--proxy direct` 绕过失效代理。
