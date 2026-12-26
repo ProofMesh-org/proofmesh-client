@@ -139,25 +139,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/ProofMesh
-          # Engine v4.2.1 main (participant-v3.4.0); advance to post-Wave-4 ProofMesh main SHA
-          # once ProofMesh merges lockstep compose.yml + --fallback-free e2e_participant.py.
-          ref: 42f7ba38ac8bab770290655664d4553bd2bb08de
+          # Match the packaged participant-v3.5.1 template to the Engine v4.4.0 candidate.
+          # Keep engine-smoke on v4.2.1 for backwards compatibility.
+          ref: be5bfa6f416122eb76f90b8c0eef2ce00fdc3b7e
           path: engine
           persist-credentials: false
-      - name: Resolve pinned independent ProofMesh-Verifier revision
-        id: verifier
-        run: |
-          sha=$(jq -er '.verifier.commit | select(test("^[0-9a-f]{40}$"))' engine/tests/cross_repo/workbenches-v1.json)
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Check the participant template against the pinned Engine
+        run: cmp engine/deploy/verifier/compose.yml proofmesh_client/installers/compose.yml
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/ProofMesh-Verifier
-          ref: ${{ steps.verifier.outputs.sha }}
+          ref: adf71eecd2c5a94566b1de1f448395488a374b38
           path: independent-verifier
           persist-credentials: false
+      - name: Verify the reviewed Verifier revision matches the Engine manifest
+        run: |
+          set -euo pipefail
+          pinned=$(jq -er '.verifier.commit' engine/tests/cross_repo/workbenches-v1.json)
+          test "$(git -C independent-verifier rev-parse HEAD)" = "$pinned"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+      - name: Check the packaged participant template before building the worker
+        run: |
+          set -euo pipefail
+          python -m proofmesh_client.bundle dist
+          python scripts/check_bundle.py dist
+          unzip -p dist/client.pyz proofmesh_client/installers/compose.yml | cmp - engine/deploy/verifier/compose.yml
       - name: Install musl toolchain for static Linux pm-worker
         run: |
           sudo apt-get update -qq
@@ -181,15 +189,14 @@ jobs:
           install -m 0755 "$bin" "$RUNNER_TEMP/worker/amd64/pm-worker"
           install -m 0555 engine/deploy/verifier/participant-entrypoint.sh \
             "$RUNNER_TEMP/worker/participant-entrypoint.sh"
+          project_rev=$(jq -er '.goldbach_baseline.commit | select(test("^[0-9a-f]{40}$"))' engine/deploy/production/release.json)
           docker build --network=none --build-arg TARGETARCH=amd64 \
+            --build-arg "PROJECT_REVISION=$project_rev" \
             -f engine/deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
       - name: Exercise the packaged client with real v4 Host, Lean and Mathlib
         run: |
           set -euo pipefail
-          cmp engine/deploy/verifier/compose.yml proofmesh_client/installers/compose.yml
           python -m pip install 'psycopg[binary]>=3.2'
-          python -m proofmesh_client.bundle dist
-          python scripts/check_bundle.py dist
           cargo build --locked --manifest-path engine/rust/Cargo.toml -p pm-host --bin pm-host
           cargo build --locked --manifest-path independent-verifier/Cargo.toml --bin pm-verifier-server
           image=$(awk '$1=="image:" {print $2}' engine/deploy/verifier/compose.yml)

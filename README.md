@@ -2,7 +2,7 @@
 
 通过 MCP 让本机 Agent 参与 Lean 证明，或通过 Docker 运行统一验证节点。客户端需要 Python 3.11+，仅依赖标准库。请始终使用团队提供的可信 HTTPS 地址。
 
-当前包版本为 **4.2.0**（以 [pyproject.toml](pyproject.toml)、`proofmesh_client.__version__` 及 `client.pyz --version` 为准），通信契约版本为 `1`。命令与路径中的 `v3`、`v3-dist`、`/client/v3`、`ProofMesh/v3`（以及 DEV 渠道的 `v3-dev-dist`、`ProofMesh/v3-dev`）均为保留的分发渠道和目录名，**不代表包版本**。
+当前包版本为 **4.2.1**（以 [pyproject.toml](pyproject.toml)、`proofmesh_client.__version__` 及 `client.pyz --version` 为准），通信契约版本为 `1`。命令与路径中的 `v3`、`v3-dist`、`/client/v3`、`ProofMesh/v3`（以及 DEV 渠道的 `v3-dev-dist`、`ProofMesh/v3-dev`）均为保留的分发渠道和目录名，**不代表包版本**。
 
 4.x 客户端要求目标 Host 在 GitHub 设备授权轮询中直接签发按角色隔离的个人令牌（`pmt_...`），不再支持旧版 v1 设备激活。版本支持矩阵、旧版迁移与回滚见[兼容、迁移与回滚说明](docs/COMPATIBILITY.md)。
 
@@ -81,13 +81,15 @@ $installer = [scriptblock]::Create((irm https://raw.githubusercontent.com/ProofM
 
 在已启用独立验证服务（`/v1/enroll`，兼容回退 `/v1/draft/enroll`）的 HTTPS 站点，启动 Docker（含 Compose v2 ≥ 2.17），运行一键安装命令选择 `4`（或传入 `verifier`，也可同时选择其他角色）。安装器复用或申请 `draft_verifier` 令牌，拉取预编译 Lean + Mathlib 镜像（首次约数 GB），等待容器健康检查与 `/v1/enroll`（或 `/v1/draft/enroll`）就绪确认。
 
-- **固定版本（默认）与可选 Watchtower 自动升级**：
-  - 默认部署 `compose.yml` 锁定的镜像版本（当前为 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.5.0`），后续通过重跑安装脚本手动升级。
-  - 在正式渠道交互终端安装时会询问是否启用自动升级（默认否），也可用 `--auto-upgrade` / `--no-auto-upgrade`（PowerShell 为 `-AutoUpgrade` / `-NoAutoUpgrade`）显式开关。启用后镜像切换为浮动标签 `participant-v3`，并额外启动仅作用于当前 Compose 项目的 Watchtower 容器（挂载 `/var/run/docker.sock`，具备等同宿主机 root 级别的 Docker 管理权限，每小时轮询一次并等待最长 780 秒排空）。DEV 渠道禁用 `--auto-upgrade`。
+- **正式渠道新装默认启用 Watchtower 自动升级**。Watchtower 挂载 `/var/run/docker.sock`，具备等同宿主机 root 级别的 Docker 管理权限。它每小时检查当前 Compose 项目的 Verifier，跟踪浮动标签 `participant-v3`，升级时最长等待 780 秒排空。
+  - **需要固定版本时**，每次运行安装脚本都传入 `verifier --no-auto-upgrade`（PowerShell 用 `-NoAutoUpgrade verifier`）。安装器使用 [`compose.yml`](proofmesh_client/installers/compose.yml) 锁定的镜像（当前为 `participant-v3.5.1`），后续重跑脚本手动升级。
+  - **正式渠道交互安装或重装**时，未指定开关会显示 `[Y/n]`。回车或读到 EOF 都会启用自动升级，即使上次选择了固定版本。输入 `n` 或 `no` 可关闭。
+  - **正式渠道非交互安装**时，未指定开关则新装启用，重装沿用原选择。安装器检查凭据目录中的文件。有 `participant.auto-upgrade.yml` 表示开启，仅有 `participant.json` 而无该文件表示关闭，两者都没有则按新装处理。
+  - 显式开启用 `verifier --auto-upgrade`（PowerShell 用 `-AutoUpgrade verifier`）。显式开关会跳过询问。DEV 渠道仅支持固定镜像，拒绝开启自动升级。
 - **凭据传递与事务回滚**：
   - 安装器在 `draft_verifier.token` 同目录生成 `participant.yml`、`participant.override.yml`、可选 `participant.auto-upgrade.yml` 与不含密钥的 `participant.json` 元数据。
   - 凭据不再通过明文环境变量传入容器，而是通过 `PM_VERIFY_WORKER_TOKEN_FILE=/run/secrets/draft_pat` 挂载：优先以只读文件 secret 直接绑定（Mode A），不可读时自动改用外部命名卷 `<project>_pm_draft_pat`（Mode B，卷内权限 `0400`）。
-  - 更新或重建失败时自动恢复旧配置、旧凭据卷并重启旧 Verifier 容器（若原先使用浮动 `participant-v3` 则锁定旧镜像 ID 防止拉起故障镜像）。
+  - 更新或重建失败时，安装器会尝试恢复旧配置和旧凭据卷。若原先使用浮动标签 `participant-v3`，安装器会在拉取前核实旧容器状态与镜像 ID，查询失败即中止。浮动标签回滚只重启原先运行的 Verifier，等待就绪后再核对旧镜像 ID。详见[回滚说明](docs/COMPATIBILITY.md#成员侧与-verifier-回滚)。
 - **日常维护与切换**：安装完成会打印当前项目的 `docker compose -p <project> -f ...` 的 `ps`、`logs -f`、`up -d --force-recreate` 和 `down` 命令。
 - **草稿与可信 L1**：默认仅接草稿；容器运行内置 `pm-worker --service` 长轮询协议，管理员对现有令牌授予可信权限且节点通过自检后即可自动接正式 L1，取消授权后自动退回草稿，无需重装或更换令牌（共用同一令牌的实例会一起切换）。专用重档位或无 Docker 环境请按 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 独立配置。
 
@@ -110,6 +112,10 @@ python -I client.pyz mcp --url "$PROOFMESH_URL/mcp" --token-file "$HOME/.config/
 - `mcp`：也可直接运行 `proofmesh-mcp-stdio`。`--url` 接受站点根地址或完整 `/mcp` 路径；通过 `--token-file`、`--token-env`（默认 `PROOFMESH_TOKEN`）或 `--token` 提供凭据；`--proxy` 或 `PROOFMESH_PROXY` 控制代理；`--max-calls` / `--max-minutes`（或 `PROOFMESH_MAX_CALLS` / `PROOFMESH_MAX_MINUTES`）限制本地预算并放行已验证提交与必要交接；`--auto-release`（或 `PROOFMESH_AUTO_RELEASE=1`）在退出时尝试保存并释放持有的节点租约（待确认提交除外）。
 
 ## 连接失败排查
+
+开启 `--auto-release` 后，正式证明或拆解的响应若在传输中断开，代理会在退出前用原提交键调用一次只读的 `get_verification_job`，不会自动重发写请求。作业仍在排队、运行、暂时查不到（`not_found`）、缺少提交键或查询失败时，代理会跳过该代租约的自动释放。
+
+代理只在当前进程中跟踪租约。需要在重启后核实时，请保留原来的 `node_id`、`lease_epoch`、`submission_id` 和可选的 `agent_id`，连同 `operation` 查询，不要同时传 `job_id`。正式证明用 `submit_proof`，拆解按模式用 `submit_skeleton` 或 `submit_refinement`。
 
 - **`429 compression required`**：等待不会改变压缩协商能力。2.14.0 等旧客户端请先升级到 4.x；4.x 客户端已自动发送 `Accept-Encoding: gzip` 并解压，仍报错请检查中间代理是否剥离了该请求头。普通查询限流才会遵循 `Retry-After`；详细退避规则与只读重试白名单见[研究项目指引](docs/RESEARCH_PROJECTS.md#3-gzip-压缩与-http-429-行为)。
 - **`401` 未授权**：可能表示凭据未送达、已撤销或对应旧版已移除授权。请核对站点 URL、凭据文件路径或环境变量名，使用 `doctor --url "$PROOFMESH_URL" --token-file ...` 检查，必要时重跑安装器并加 `--reauthorize`（或 `-Reauthorize`）。能正常连接的成员无需统一重装。

@@ -183,9 +183,11 @@ class FakeHost:
                 elif method == "tools/call":
                     params = message.get("params") or {}
                     name = params.get("name")
-                    if name in owner.tool_results:
+                    arguments = params.get("arguments") or {}
+                    result_key = "submit_proof_draft" if name == "submit_proof" and arguments.get("mode") == "draft" else name
+                    if result_key in owner.tool_results:
                         reply = {"jsonrpc": "2.0", "id": message.get("id"), "result": {
-                            "content": [{"type": "text", "text": json.dumps(owner.tool_results[name])}]}}
+                            "content": [{"type": "text", "text": json.dumps(owner.tool_results[result_key])}]}}
                     elif name == "claim_node":
                         payload = {"node_id": "n1", "lease_epoch": 3, "dispatched": True,
                                    "agent_id": (params.get("arguments") or {}).get("agent_id")}

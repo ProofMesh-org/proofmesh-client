@@ -11,10 +11,10 @@ PACKAGE_DIR = "proofmesh_client/"
 # Hard-fail ratchets calibrated strictly to post-Wave-2/4/5 + PR #69 actual LOC.
 # Lower these caps as code shrinks; never raise without explicit review.
 BUDGETS: dict[str, int] = {
-    "proofmesh_client/": 3130,   # post-Wave-2/4 + PR #69 actual: 3,112
+    "proofmesh_client/": 3200,   # calibrated for doctor/404/UTF-8/auto-proxy/upgrade fixes: 3,193
     "proofmesh_build/": 130,     # post-Wave-2/4 actual: 116
     "scripts/": 680,             # post-Wave-4/5 actual: 676
-    "tests/": 5320,              # post-Wave-4/5 + PR #69 actual: 5,302
+    "tests/": 5390,              # calibrated for doctor/404/UTF-8/auto-proxy/upgrade tests: 5,384
 }
 MAX_PACKAGE_FILE_LINES = 570     # post-Wave-2/4 + PR #69 max: stdio.py (570L)
 

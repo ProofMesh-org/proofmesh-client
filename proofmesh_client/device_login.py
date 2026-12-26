@@ -99,12 +99,7 @@ def request(url, path, token=None, data=None):
 
 
 def _error_detail(exc):
-    body = stdio.error_json(exc)
-    detail = body.get("message") or body.get("error") or ""
-    if not isinstance(detail, str):
-        return ""
-    detail = re.sub(r"\bpm(?:t|_(?:device|setup))_[A-Za-z0-9_-]+", "[REDACTED]", detail)
-    return " ".join(detail.split())[:200]
+    return stdio._redacted_hint(stdio.error_json(exc))
 
 
 def authorize(url, roles):
@@ -388,7 +383,9 @@ def show_config(url, role, path, proxy=None):
         name += "-dev"
     command, *argv = client_command()
     argv += ["mcp", "--url", url + "/mcp"]
-    if proxy:
+    if proxy and "@" in urlsplit(proxy).netloc:
+        print("已从 MCP 配置中省略带凭据的代理地址，请用 HTTPS_PROXY 配置认证代理。", file=sys.stderr)
+    elif proxy:
         argv += ["--proxy", proxy]
     argv += ["--token-file", str(path)]
     join = subprocess.list2cmdline if os.name == "nt" else shlex.join
@@ -539,7 +536,7 @@ def add_login(commands):
         dest="auto_upgrade",
         action="store_true",
         default=None,
-        help="opt in to hourly Watchtower auto-upgrades",
+        help="enable hourly Watchtower updates (default for new stable Verifier installs)",
     )
     up.add_argument(
         "--no-auto-upgrade",
