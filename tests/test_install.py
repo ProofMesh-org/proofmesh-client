@@ -395,7 +395,6 @@ def test_installed_console_command_format(home, monkeypatch, capsys, proxy):
 
 
 def test_device_pat_one_grant_multiple_roles(home, fake_host, capsys):
-    import secrets
     fake_host.device_pats = {role: {"member_id": "m1", "role": role, "token_id": "pat_" + role,
                                     "token": "pmt_" + secrets.token_urlsafe(32)}
                              for role in ("planner", "prover")}
@@ -495,9 +494,7 @@ def test_install_verifier_skips_pull_when_cached_and_redacts_failure_logs(home, 
     monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "draft1", "worker_alias": "draft1", "ready": True})
     def fake_run(argv, **kwargs):
         cmds.append(argv)
-        if argv[:3] == ["docker", "image", "inspect"]:
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        if argv[:2] == ["docker", "run"]:
+        if argv[:3] == ["docker", "image", "inspect"] or argv[:2] == ["docker", "run"]:
             return subprocess.CompletedProcess(argv, 0, "", "")
         if "up" in argv:
             raise subprocess.CalledProcessError(1, argv)
@@ -735,9 +732,7 @@ def test_install_verifier_auto_upgrade_enable_and_disable_cleanup(home, monkeypa
     monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "a" * 64, "worker_alias": "draft-wt1", "ready": True})
     def fake_run(argv, **kwargs):
         cmds.append(argv)
-        if argv[:3] == ["docker", "image", "inspect"]:
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        if argv[:2] == ["docker", "run"]:
+        if argv[:3] == ["docker", "image", "inspect"] or argv[:2] == ["docker", "run"]:
             return subprocess.CompletedProcess(argv, 0, "", "")
         assert "PM_DRAFT_PAT" not in kwargs["env"] and token not in str(argv)
         return subprocess.CompletedProcess(argv, 0, "", "")
@@ -885,8 +880,6 @@ def test_install_verifier_preserves_auto_upgrade_on_rerun(home, monkeypatch, cap
     monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "a" * 64, "worker_alias": "draft-keep1", "ready": True})
     def fake_run(argv, **kwargs):
         cmds.append(argv)
-        if argv[:3] == ["docker", "image", "inspect"]:
-            return subprocess.CompletedProcess(argv, 0, "", "")
         return subprocess.CompletedProcess(argv, 0, "", "")
     monkeypatch.setattr(subprocess, "run", fake_run)
     class FakeTTY(io.StringIO):
