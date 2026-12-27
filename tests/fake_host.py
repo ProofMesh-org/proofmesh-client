@@ -8,6 +8,7 @@ bundle updates without Lean, Docker or a team database.
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import repeat
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -35,6 +36,9 @@ class FakeHost:
         self.get_results = {}
         self.requests = []
         self.mcp_calls = []
+        self.mcp_auth = []
+        self.ping_headers = []
+        self.ping_replies = repeat((200, {}))
         self._server = None
         self._thread = None
         self._lock = threading.Lock()
@@ -157,6 +161,7 @@ class FakeHost:
                         return self._send(200, {"worker_id": "draft1", "worker_alias": "draft-1234567890ab", "ready": True})
                     return self._send(401, {"error": "credential required"})
                 if path == "/mcp":
+                    owner.mcp_auth.append(self.headers.get("Authorization"))
                     if not self._authorized():
                         return self._send(401, {"error": "credential required"})
                     if owner.mode == "rate_limit":
@@ -173,7 +178,16 @@ class FakeHost:
                 with owner._lock:
                     owner.mcp_calls.append(message)
                 method = message.get("method") if isinstance(message, dict) else None
-                if method == "initialize":
+                if method == "ping":
+                    owner.ping_headers.append(self.headers)
+                    if (response := next(owner.ping_replies, None)) is None:
+                        self.close_connection = True
+                        return
+                    status, payload = response
+                    if status != 200:
+                        return self._send(status, payload, headers={"Retry-After": "350", "Connection": "close"})
+                    reply = {"jsonrpc": "2.0", "id": message["id"], "result": payload}
+                elif method == "initialize":
                     reply = {"jsonrpc": "2.0", "id": message.get("id"),
                              "result": {"protocolVersion": "2024-11-05", "capabilities": {},
                                         "serverInfo": {"name": "fake", "version": "1"}}}
@@ -201,14 +215,8 @@ class FakeHost:
                                  "result": {"content": [{"type": "text", "text": "{}"}]}}
                 else:
                     reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32601, "message": "no"}}
-                data = json.dumps(reply).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("X-ProofMesh-Version", "2.15.0")
-                self.send_header("X-ProofMesh-Tools-Hash", owner.tools_hash)
-                self.end_headers()
-                self.wfile.write(data)
+                headers = {"X-ProofMesh-Version": "2.15.0", "X-ProofMesh-Tools-Hash": owner.tools_hash}
+                self._send(200, reply, headers=headers)
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self._server.daemon_threads = True

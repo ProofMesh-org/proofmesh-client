@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
@@ -25,11 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @contextmanager
-def _proxy(origin, *extra, token_file=None):
+def _proxy(origin, *extra, token_file=None, entry=("-m", "proofmesh_client.stdio")):
     credentials = ("--token-file", str(token_file)) if token_file else ("--token", "member-token")
     proc = subprocess.Popen(
-        [sys.executable, "-m", "proofmesh_client.stdio", "--url", origin + "/mcp",
-         *credentials, *extra],
+        [sys.executable, *entry, "--url", origin + "/mcp", *credentials, *extra],
         cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, bufsize=1,
     )
@@ -522,9 +522,9 @@ def test_claim_without_agent_id_tracks_claimed_by_across_explicit_and_implicit_c
         assert len(releases) == 1
 
 
-def _session(*, max_calls=None, max_minutes=None, auto_release=False):
+def _session(*, url="https://example/mcp", max_calls=None, max_minutes=None, auto_release=False):
     args = SimpleNamespace(
-        url="https://example/mcp", token=None, max_calls=max_calls,
+        url=url, token=None, max_calls=max_calls,
         max_minutes=max_minutes, auto_release=auto_release,
     )
     return stdio.ProxySession(args)
@@ -590,7 +590,7 @@ def test_session_preserves_http_error_and_observes_failed_tools(monkeypatch):
     assert not notify
     assert reply["id"] == 9
     assert reply["error"]["data"] == {"http_status": 403, "error": "forbidden"}
-    assert body.closed
+    assert body.closed and session.presence.stop.is_set()
     assert observed == [("submit_proof", {"mode": "draft"}, reply)]
 
 
@@ -657,3 +657,80 @@ def test_auto_release_after_uncertain_submission(monkeypatch, mode, status, retr
         assert release["arguments"]["lease_epoch"] == (4 if status == "reclaim" else 3)
     assert calls == expected
     assert bool(session.leases.claims) == (status != "succeeded")
+
+
+def test_presence_is_private_and_eof_does_not_wait_for_inflight_ping(fake_host):
+    blocked, release = threading.Event(), threading.Event()
+
+    def ping_replies():
+        yield 200, {}
+        blocked.set()
+        release.wait(10)
+
+    fake_host.protected = True
+    fake_host.ping_replies = ping_replies()
+    script = """
+from proofmesh_client import presence, stdio
+presence.uniform = lambda low, high: 0.02
+stdio.main()
+"""
+    with fake_host as host, _proxy(host.origin, "--auto-release", "--max-calls", "1", entry=("-c", script)) as proc:
+        try:
+            assert blocked.wait(5)
+            claim = {"jsonrpc": "2.0", "id": 42, "method": "tools/call",
+                     "params": {"name": "claim_node", "arguments": {"agent_id": "a"}}}
+            out, err = proc.communicate(json.dumps(claim) + "\n", timeout=2)
+        finally:
+            release.set()
+        assert not err and json.loads(out)["id"] == 42
+        first, second, forwarded, handoff = host.mcp_calls
+        assert forwarded == claim and handoff["params"]["name"] == "save_checkpoint"
+        for msg, header in zip((first, second), host.ping_headers, strict=True):
+            assert msg == {"jsonrpc": "2.0", "id": msg["id"], "method": "ping"} and msg["id"]
+            assert header["Authorization"] == "Bearer " + host.token
+            assert header["Accept"] == "application/json, text/event-stream"
+            assert header["Content-Type"] == "application/json" and header["Accept-Encoding"] == "gzip"
+
+
+def test_recent_mcp_success_defers_presence_until_idle(fake_host, monkeypatch):
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    with fake_host as host:
+        session = _session(url=host.origin + "/mcp")
+        heartbeat = session.presence
+        assert session.process_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[0]["result"]
+        for expected in (["tools/list"], ["tools/list", "ping"]):
+            heartbeat.stop.wait = Mock(side_effect=[False, True])
+            heartbeat.run(stdio.opener, session.args.url, host.token)
+            assert [m["method"] for m in host.mcp_calls] == expected
+            heartbeat.defer_until -= 61
+
+
+@pytest.mark.parametrize("fatal", [401, 403, 429])
+def test_presence_backoff_then_fatal_error_stops_without_logging(fake_host, monkeypatch, capsys, fatal):
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    final_error = "compression required" if fatal == 429 else fake_host.token
+    fake_host.ping_replies = iter([
+        None, (200, {}), (429, {"error": "rate limit"}), (503, {"error": "maintenance"}), (fatal, {"error": final_error}),
+    ])
+    heartbeat = stdio.Presence()
+    heartbeat.stop.wait = Mock(side_effect=[False] * 5 + [True])
+    with fake_host as host:
+        heartbeat.run(stdio.opener, host.origin + "/mcp", host.token)
+    initial, disconnected, recovered, limited, transient = [c.args[0] for c in heartbeat.stop.wait.call_args_list]
+    assert 60 <= initial <= 90 and disconnected > 90 and 60 <= recovered <= 90
+    assert limited >= 350 and transient > limited
+    assert len(host.mcp_calls) == 5 and capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("token", ["", "member-token"])
+def test_presence_eof_interrupts_timer_and_missing_token_never_starts(monkeypatch, token):
+    heartbeat = stdio.Presence()
+    monkeypatch.setattr(stdio, "Presence", lambda: heartbeat)
+    monkeypatch.setattr(stdio.signal, "signal", Mock())
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=BytesIO()))
+    monkeypatch.setattr(stdio, "opener", Mock())
+    stdio.main(["--url", "https://example.test", "--token", token])
+    stdio.opener.open.assert_not_called()
+    assert heartbeat.stop.is_set()
+    assert (heartbeat.thread is not None) == bool(token)
+    assert heartbeat.thread is None or not heartbeat.thread.is_alive()

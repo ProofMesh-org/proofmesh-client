@@ -14,10 +14,11 @@ import uuid
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request
+from urllib.request import HTTPRedirectHandler
 
 from . import __version__, network
-from .http_transport import build_opener
+from .http_transport import build_opener, error_json, mcp_request, retry_after
+from .presence import Presence
 from .submissions import PendingJobs, digest_args, is_draft, lease_key, receipt_operation
 
 POLL_TOOLS = ("list_work", "inspect_task", "search_knowledge")
@@ -225,19 +226,6 @@ class LeaseTracker:
         return True
 
 
-def error_json(exc):
-    # Retry policy and the final diagnostic share a single bounded body read.
-    if hasattr(exc, "_proofmesh_json"):
-        return exc._proofmesh_json
-    try:
-        payload = exc.read(4097) if exc.fp else b""
-        body = json.loads(payload) if len(payload) <= 4096 else None
-    except (HTTPException, OSError, ValueError, RecursionError):
-        body = None
-    exc._proofmesh_json = body if isinstance(body, dict) else {}
-    return exc._proofmesh_json
-
-
 def _redacted_hint(body):
     parts = [v.strip() for k in ("message", "hint", "detail", "error") if isinstance(v := body.get(k), str) and v.strip()]
     detail = "; ".join(dict.fromkeys(parts))
@@ -247,8 +235,7 @@ def _redacted_hint(body):
 def http_error_details(exc):
     """Map an unmapped Host HTTPError to a safe JSON-RPC message and data dict."""
     code = exc.code
-    delay = (exc.headers or {}).get("Retry-After", "").strip()
-    retry = int(delay) if re.fullmatch(r"[0-9]{1,9}", delay) else None
+    retry = retry_after(exc)
     data = {"http_status": code}
     if code == 401:
         data["error"] = "unauthorized"
@@ -277,10 +264,7 @@ def http_error_details(exc):
 
 
 def remote(url, token, message, timeout=1100):
-    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
-    if token:
-        headers["Authorization"] = "Bearer " + token
-    req = Request(url, data=json.dumps(message).encode(), headers=headers)
+    req = mcp_request(url, token, message)
     params = message.get("params") if isinstance(message, dict) else None
     polling = (isinstance(params, dict) and message.get("method") == "tools/call"
                and "id" in message and is_polling_call(params.get("name"), params.get("arguments")))
@@ -314,7 +298,7 @@ def remote(url, token, message, timeout=1100):
             if "error" not in details and "retry_after_seconds" in mapped:
                 details["retry_after_seconds"] = mapped["retry_after_seconds"]
         reply = error(message, code, reason, data=details)
-        return reply, {"version": None, "tools_hash": None, "refused": True}
+        return reply, {"version": None, "tools_hash": None, "refused": True, **mapped}
     with response:
         meta = {"version": response.headers.get("X-ProofMesh-Version"),
                 "client_version": response.headers.get("X-ProofMesh-Client-Version"),
@@ -379,10 +363,11 @@ def credential(args):
     return args.token if args.token is not None else os.getenv(args.token_env)
 
 
-def proxy_failure(message, url, exc):
+def proxy_failure(message, url, exc, presence):
     """Convert a transport failure to a JSON-RPC error without losing HTTP details."""
     if isinstance(exc, HTTPError):
         detail, data = http_error_details(exc)
+        presence.refused(data)
         with suppress(OSError):
             exc.close()
         print(f"Proxy error: HTTPError - {detail}", file=sys.stderr)
@@ -404,6 +389,7 @@ class ProxySession:
         self.last_tools_hash = None
         self.upgrade_warned = False
         self.leases = LeaseTracker()
+        self.presence = Presence()
 
     def budget_error(self, name, args):
         """Reject mutations that cannot settle existing work once the local budget is exhausted."""
@@ -443,9 +429,15 @@ class ProxySession:
         if method == "tools/call":
             self.calls += 1
         try:
+            sent = time.monotonic()
             response, meta = remote(self.args.url, self.args.token, message)
-            if method == "tools/call" and meta.get("refused"):
-                self.calls -= 1
+            if meta.get("refused"):
+                self.presence.refused(meta)
+                if method == "tools/call":
+                    self.calls -= 1
+            elif request_succeeded(response):
+                # Host timestamps requests on arrival, even for slow tool calls.
+                self.presence.defer_until = max(self.presence.defer_until, sent + 60)
             if tools_hash := meta["tools_hash"]:
                 notify = self.last_tools_hash not in (None, tools_hash) and method != "tools/list"
                 self.last_tools_hash = tools_hash
@@ -457,7 +449,7 @@ class ProxySession:
             if not (isinstance(exc, HTTPError) and exc.code in (400, 401, 403, 404, 405, 409, 413, 415, 422, 429)
                     or isinstance(getattr(exc, "reason", exc), ConnectionRefusedError)):
                 guard = None
-            response = proxy_failure(message, self.args.url, exc)
+            response = proxy_failure(message, self.args.url, exc, self.presence)
         if isinstance(params, dict) and self.leases.observe(name, args, response) and guard:
             self.leases.pending.pop(guard, None)
         return response, notify
@@ -471,6 +463,7 @@ class ProxySession:
             print(f"Auto-release {name} failed: {type(exc).__name__}", file=sys.stderr)
 
     def close(self):
+        self.presence.close()
         if not self.args.auto_release:
             return
         for key, (name, args) in list(self.leases.pending.items()):
@@ -525,6 +518,7 @@ def main(argv=None):
         if selection.fallback_reason:
             print(f"ProofMesh MCP: {selection.fallback_reason}，已自动切换直连", file=sys.stderr)
     except ValueError as exc:
+        selection = None
         print(f"ProofMesh MCP warning: {exc}", file=sys.stderr)
     session = ProxySession(args)
 
@@ -535,6 +529,8 @@ def main(argv=None):
         with suppress(ValueError, OSError):
             signal.signal(sig, terminate)
     try:
+        if selection and args.token:
+            session.presence.start(selection.opener, args.url, args.token)
         for line in sys.stdin.buffer:
             response, notify = session.process_line(line)
             if response is not None:

@@ -33,6 +33,14 @@ Host 侧 v4 身份迁移与成员公告以 [ProofMesh 成员接入与 v4 升级]
   3. 重跑安装器时会按同一 Host 校验已有设备凭据，单账号且所选角色均有效时自动跳过登录，更换账号使用 `--reauthorize`（PowerShell 使用 `-Reauthorize`）。客户端不会自动向其他站点发送旧版令牌或显式单角色 `login` 产生的独立文件。
   4. 将 Agent 配置中的 `mcp PROFILE` 替换为终端输出的 `mcp --url ... --token-file ...`，启动 Agent 核对 `initialize`、`tools/list` 与身份；确认无误后再按原平台方式清理旧 systemd 服务、计划任务、keyring、DPAPI、profile 和组件账本。
 
+### 重新授权和中断恢复
+
+普通安装发现已保存的 PAT 与成员或角色不符时会停止。核对账号和站点后，使用安装器的 `--reauthorize`（PowerShell 使用 `-Reauthorize`）重新授权。已验证有效的角色会保留原凭据。独立的 `--token-out` 文件仍须选择新路径。
+
+替换时客户端先将旧文件移到同目录的 `.<文件名>.conflict-*`，核验后再发布新文件。多角色写入失败会尝试逆序回滚。进程中途退出可能留下冲突副本或部分已更新的文件，持有旧文件写入句柄的程序仍能继续写入。
+
+恢复前先停止相关安装器和写入程序。将冲突副本视为私密凭据，勿打印或上传。仅当原路径空缺、能确认唯一副本的来源且它是私有普通文件时，才将其移回原名，避免覆盖已有文件。POSIX 上确认权限为 `600`。如原路径已被占用或副本来源不明，保留各版本并在账号页核对、撤销不再使用的凭据，再重新授权。Windows 上请保留目录中的 `.proofmesh.lock`。
+
 ### 相对 2.x 的命令变化
 
 - `install`、`register`、`run`、`clients`、`connect`、`upgrade`、`--restart` 和自动卸载退出；客户端仅保留 `login`、`doctor`、`api`、`mcp` 四条命令，并输出标准启动参数由用户或其 Agent 注册。
@@ -48,15 +56,16 @@ Host 侧 v4 身份迁移与成员公告以 [ProofMesh 成员接入与 v4 升级]
 
 - 正式渠道发布 5 份公开制品：`client.pyz`、`client.pyz.sha256`、`install.sh`、`install.ps1`、`client-bundle.json`（`compose.yml` 内嵌在 `client.pyz` 内，无需额外静态路由）。
 - 主站可通过同域 `/client/v3/`（由 `scripts/build_hosted.py` 生成，将脚本与制品同时固定在同源站点）或 GitHub `ProofMesh-org/proofmesh-client` 的 `v3-dist` 分支提供安装；其他团队站点渲染各自真实同域地址并读取同域 `client-bundle.json`。
+- 正式发布流水线从组织级 Actions 变量 `PROOFMESH_PRODUCTION_ORIGIN` 读取主站地址，显式传入 `python -m proofmesh_client.bundle dist --production-origin "$PROOFMESH_PRODUCTION_ORIGIN"` 及 `python -m scripts.build_hosted dist --production-origin "$PROOFMESH_PRODUCTION_ORIGIN"`。必须为使用合法多段 DNS 名、不带路径的 HTTPS origin，缺失或非法值直接失败；不得与 `--dev-revision` 混用。本地构建不传参数仍使用历史默认主站地址。
 - 保留 2.x 独立地址与完整制品；旧升级器可能直接覆盖现有 profile，升级前先在隔离环境试装。
 - Client 日常 PR 以 `dev` 为目标。PR、`dev` 和 `main` 的 CI 仅保存测试制品；Engine 发布清单固定已审查的 Client 提交，在双架构验收安装包、确认正式镜像可用且生产 Host 验收通过后再更新 `v3-dist`、核对五份公开制品并切换 Web。此后合入 Client `main` 不会覆盖已发布安装包；Client 仓库的 `vX.Y.Z` 标签仅创建 GitHub Release 草稿。
 
 ### DEV 预发测试渠道（`v3-dev-dist`）
 
-Engine 的 `dev` 流水线按 40 位 Engine 提交哈希构建独立 Client 测试包（`python -m proofmesh_client.bundle dist --dev-revision <40-hex-sha>`），与正式渠道完全隔离：
+Engine 的 `dev` 流水线按 40 位 Engine 提交哈希构建独立 Client 测试包（`python -m proofmesh_client.bundle dist --dev-revision <40-hex-sha> --staging-origin "$PROOFMESH_STAGING_ORIGIN"`），与正式渠道完全隔离：
 
 - 版本号附 `.dev0+g<12位提交前缀>` 标记，`client-bundle.json` 附加 `channel: "dev"` 与 `engine_commit`。
-- 默认使用预发站 `https://proofmesh.dwknowledge.cloud`（见 `proofmesh_build/__init__.py`）与绑定该提交的 Verifier 镜像 `participant-v3-dev-<40位提交>`。
+- 预发公网地址由组织级 Actions 变量 `PROOFMESH_STAGING_ORIGIN` 提供，显式传入打包器及 `python -m scripts.build_hosted` 的 `--staging-origin`；必须为不带路径的 HTTPS origin，缺失或非法值直接失败，不回退到任何站点。Verifier 镜像仍绑定 Engine 提交 `participant-v3-dev-<40位提交>`。
 - 安装目录隔离为 `ProofMesh/v3-dev`（Windows 为 `%LOCALAPPDATA%\ProofMesh\v3-dev`），MCP 服务名附 `-dev` 后缀（`proofmesh-dev` / `proofmesh-planner-dev`），凭据目录与 Compose 项目名按 Host URL 与成员隔离。
 - 预发站身份独立于主站；DEV 测试包**不支持** `--auto-upgrade`（仅支持固定镜像）。
 

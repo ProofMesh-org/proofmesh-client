@@ -250,7 +250,6 @@ class CredentialMismatchError(ValueError):
 
     def __init__(self, path, token):
         super().__init__(f"{path} 与当前身份不匹配，请使用 --reauthorize 重新授权")
-        self.path = path
         self.token = token
 
 
@@ -337,20 +336,21 @@ def device_paths(args, url, install, roles):
     roles = request_roles & allowed
     if not roles and not reused:
         raise ValueError("未接入任何身份")
-    if install or len(roles) > 1:
+    managed = install or len(roles) > 1
+    if managed:
         root = host / member.encode().hex()
         if root.is_symlink():
             raise ValueError(f"拒绝使用符号链接 {root}")
     paths, pending, keep_existing, expired = dict(reused), [], [], {}
     for role in sorted(roles):
-        filename = role + ".token" if install or len(roles) > 1 else "token"
+        filename = role + ".token" if managed else "token"
         path = (args.token_out or root / filename).expanduser().absolute()
         paths[role] = path
         if path.is_symlink():
             raise ValueError(f"拒绝使用符号链接 {path}")
-        if path.exists() and not install:
-            raise ValueError(f"{path} 已存在，请另选路径")
         if path.exists():
+            if not install:
+                raise ValueError(f"{path} 已存在，请另选路径")
             try:
                 is_valid = valid_device(url, path, member, role, expired)
             except CredentialMismatchError as exc:
@@ -362,11 +362,12 @@ def device_paths(args, url, install, roles):
                 keep_existing.append(role)
                 continue
         pending.append(role)
-    for role in pending:
+    for role in sorted(roles):
         device = issued[role]
         if (
             device["role"] != role
             or device.get("member_id") != member
+            or not isinstance(device.get("token"), str)
             or not device["token"].startswith("pmt_")
         ):
             raise ValueError("Host 返回的设备凭据不匹配")
@@ -376,11 +377,7 @@ def device_paths(args, url, install, roles):
         request(url, revoke_path, extra["token"], b"{}")
     if pending:
         commit_credential_files(
-            paths,
-            pending,
-            {role: issued[role]["token"] for role in pending},
-            expired,
-            managed=install or len(roles) > 1,
+            paths, pending, {role: issued[role]["token"] for role in pending}, expired, managed=managed
         )
         if install:
             print(

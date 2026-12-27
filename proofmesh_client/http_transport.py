@@ -1,10 +1,35 @@
 """Standard-library HTTP/1.1 transport for the synchronous MCP proxy and CLI."""
 
-import atexit, gzip, io, select, socket, threading, time, urllib.request, zlib
+import atexit, gzip, io, json, re, select, socket, threading, time, urllib.request, zlib
 from collections import deque
-from http.client import IncompleteRead, RemoteDisconnected
+from http.client import HTTPException, IncompleteRead, RemoteDisconnected
 from urllib.error import URLError
 from urllib.response import addinfourl
+
+
+def error_json(exc):
+    # Retry policy and the final diagnostic share a single bounded body read.
+    if hasattr(exc, "_proofmesh_json"):
+        return exc._proofmesh_json
+    try:
+        payload = exc.read(4097) if exc.fp else b""
+        body = json.loads(payload) if len(payload) <= 4096 else None
+    except (HTTPException, OSError, ValueError, RecursionError):
+        body = None
+    exc._proofmesh_json = body if isinstance(body, dict) else {}
+    return exc._proofmesh_json
+
+
+def mcp_request(url, token, message):
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    return urllib.request.Request(url, data=json.dumps(message).encode(), headers=headers)
+
+
+def retry_after(exc):
+    delay = (exc.headers or {}).get("Retry-After", "").strip()
+    return int(delay) if re.fullmatch(r"[0-9]{1,9}", delay) else None
 
 
 def _stale(conn):

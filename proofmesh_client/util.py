@@ -18,27 +18,32 @@ class FileStateConflictError(ValueError):
         self.preserved = preserved
 
 
-def atomic_write(path, content, *, replace=True, newline=None):
-    """Write bytes or UTF-8 text through a private temp file, then publish atomically."""
-    path = Path(path)
+@contextlib.contextmanager
+def _staged_file(path, content, mode=0o600, newline=None):
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".proofmesh-")
     try:
-        if isinstance(content, bytes):
-            handle = os.fdopen(fd, "wb")
-        else:
-            handle = os.fdopen(fd, "w", encoding="utf-8", newline=newline)
-        with handle as out:
+        options = {} if isinstance(content, bytes) else dict(encoding="utf-8", newline=newline)
+        with os.fdopen(fd, "w" if options else "wb", **options) as out:
             if hasattr(os, "fchmod"):
-                os.fchmod(out.fileno(), 0o600)
+                os.fchmod(fd, mode)
             out.write(content)
             out.flush()
-            os.fsync(out.fileno())
-        if replace:
-            os.replace(temp, path)
-        else:
-            os.link(temp, path)  # Atomic no-clobber, including concurrent invocations.
+            os.fsync(fd)
+            info = os.fstat(fd)
+        yield temp, info
     finally:
         Path(temp).unlink(missing_ok=True)
+
+
+def atomic_write(path, content, *, replace=True, newline=None):
+    """Write bytes or UTF-8 text through a private temp file, then publish atomically."""
+    with _staged_file(Path(path), content, newline=newline) as (temp, _):
+        publish = os.replace if replace else os.link
+        publish(temp, path)
+
+
+def _file_state(data, info):
+    return (data, info.st_mode & 0o777, info.st_uid, info.st_gid, info.st_dev, info.st_ino)
 
 
 def capture_file_state(path):
@@ -47,8 +52,6 @@ def capture_file_state(path):
     Symlinks and non-regular files are rejected without blocking on FIFOs.
     """
     path = Path(path)
-    if path.is_symlink():
-        raise ValueError(f"拒绝使用符号链接 {path}")
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -59,7 +62,7 @@ def capture_file_state(path):
         raise ValueError(f"拒绝使用非常规文件 {path}")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
-        fd = os.open(path, flags)
+        fd = os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -71,15 +74,11 @@ def capture_file_state(path):
         if not stat.S_ISREG(finfo.st_mode):
             raise ValueError(f"拒绝使用非常规文件 {path}")
         data = stream.read()
-    return (data, finfo.st_mode & 0o777, finfo.st_uid, finfo.st_gid, finfo.st_dev, finfo.st_ino)
+    return _file_state(data, finfo)
 
 
 def snapshot_file(path):
-    """Snapshot a regular file as (bytes, mode, uid, gid), or None if missing.
-
-    Symlinks and non-regular files are rejected so managed paths cannot be
-    redirected outside the credential directory.
-    """
+    """Snapshot (bytes, mode, uid, gid) for a regular file, or None if missing."""
     state = capture_file_state(path)
     return None if state is None else state[:4]
 
@@ -113,131 +112,69 @@ def _discard_if_unchanged(staged_old, expected):
     return staged_old
 
 
-def compare_and_replace(path, content, expected, *, mode=0o600):
-    """Stage content in a temp file and publish only if path still matches expected.
+def _quarantine(path, expected):
+    """Check the actual file moved aside, including races after the precheck."""
+    if capture_file_state(path) != expected:
+        raise FileStateConflictError(f"{path} changed before write")
+    staged = path.with_name(f".{path.name}.conflict-{secrets.token_hex(6)}")
+    try:
+        os.rename(path, staged)
+    except FileNotFoundError as exc:
+        raise FileStateConflictError(f"{path} changed before write") from exc
+    try:
+        if capture_file_state(staged) == expected:
+            return staged
+    except (OSError, ValueError) as exc:
+        preserved = _restore_quarantined(staged, path)
+        note = f"（已保留冲突副本 {preserved}）" if preserved else ""
+        raise ValueError(f"{str(exc).replace(str(staged), str(path))}{note}") from exc
+    raise FileStateConflictError(f"{path} changed before write", preserved=_restore_quarantined(staged, path))
 
-    Serializes cooperating clients via lock_directory and guards against non-cooperating
-    external writes, replacements, or symlinks via same-directory quarantine, post-move
-    verification, and no-clobber link publish. Requires same-directory rename/link support;
-    cannot prevent writes via an already-open writable fd after post-quarantine check.
-    """
+
+def compare_and_replace(path, content, expected, *, mode=0o600):
+    """Publish without overwriting another writer. Already-open writable fds remain live."""
     path = Path(path)
     raw = content if isinstance(content, bytes) else content.encode("utf-8")
-    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".proofmesh-")
-    try:
-        with os.fdopen(fd, "wb") as out:
-            if hasattr(os, "fchmod"):
-                os.fchmod(out.fileno(), mode)
-            out.write(raw)
-            out.flush()
-            os.fsync(out.fileno())
-            tinfo = os.fstat(out.fileno())
-            published = (
-                raw,
-                tinfo.st_mode & 0o777,
-                tinfo.st_uid,
-                tinfo.st_gid,
-                tinfo.st_dev,
-                tinfo.st_ino,
-            )
-        if expected is None:
-            if path.is_symlink():
-                raise ValueError(f"拒绝使用符号链接 {path}")
-            try:
-                os.link(temp, path)
-            except FileExistsError as exc:
-                if path.is_symlink():
-                    raise ValueError(f"拒绝使用符号链接 {path}") from exc
-                raise FileStateConflictError(f"{path} changed before write") from exc
-            return published
-
-        if capture_file_state(path) != expected:
-            raise FileStateConflictError(f"{path} changed before write")
-        staged_old = path.parent / f".{path.name}.conflict-{secrets.token_hex(6)}"
-        try:
-            os.rename(path, staged_old)
-        except FileNotFoundError as exc:
-            raise FileStateConflictError(f"{path} changed before write") from exc
-        try:
-            actual = capture_file_state(staged_old)
-        except ValueError as exc:
-            preserved = _restore_quarantined(staged_old, path)
-            msg = str(exc).replace(str(staged_old), str(path))
-            if preserved is not None:
-                msg += f"（已保留冲突副本 {preserved}）"
-            raise ValueError(msg) from exc
-        except OSError:
-            _restore_quarantined(staged_old, path)
-            raise
-        if actual != expected:
-            preserved = _restore_quarantined(staged_old, path)
-            raise FileStateConflictError(f"{path} changed before write", preserved=preserved)
+    with _staged_file(path, raw, mode) as (temp, info):
+        staged = _quarantine(path, expected) if expected is not None else None
         try:
             os.link(temp, path)
         except FileExistsError as exc:
-            preserved = _discard_if_unchanged(staged_old, expected)
+            preserved = _discard_if_unchanged(staged, expected) if staged else None
             if path.is_symlink():
                 note = f"（已保留冲突副本 {preserved}）" if preserved else ""
                 raise ValueError(f"拒绝使用符号链接 {path}{note}") from exc
             raise FileStateConflictError(f"{path} changed before write", preserved=preserved) from exc
         except OSError:
-            _restore_quarantined(staged_old, path)
+            if staged:
+                _restore_quarantined(staged, path)
             raise
-        _discard_if_unchanged(staged_old, expected)
-        return published
-    finally:
-        Path(temp).unlink(missing_ok=True)
+        if staged:
+            _discard_if_unchanged(staged, expected)
+        return _file_state(raw, info)
 
 
 def restore_file_if_matches(path, orig_state, expected_current, *, conflicts=None):
-    """Restore path to orig_state only if it still matches expected_current."""
+    """Undo only our own write, using the same quarantine checks as publication."""
     path = Path(path)
-    if orig_state is None:
-        try:
-            live = capture_file_state(path)
-        except (OSError, ValueError):
-            return False
-        if live is None:
-            return True
-        if live != expected_current:
-            return False
-        staged_old = path.parent / f".{path.name}.conflict-{secrets.token_hex(6)}"
-        try:
-            os.rename(path, staged_old)
-        except FileNotFoundError:
-            return True
-        except OSError:
-            return False
-        try:
-            actual = capture_file_state(staged_old)
-        except (OSError, ValueError):
-            actual = None
-        if actual == expected_current:
-            try:
-                staged_old.unlink(missing_ok=True)
-                return True
-            except OSError:
-                return False
-        preserved = _restore_quarantined(staged_old, path)
-        if preserved is not None and conflicts is not None:
-            conflicts.append(str(preserved))
-        return False
-
-    data, mode, uid, gid = orig_state[:4]
     try:
-        compare_and_replace(path, data, expected_current, mode=mode)
+        if orig_state is None:
+            if not path.exists() and not path.is_symlink():
+                return True
+            _quarantine(path, expected_current).unlink()
+        else:
+            data, mode, uid, gid = orig_state[:4]
+            compare_and_replace(path, data, expected_current, mode=mode)
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.chown(path, uid, gid, follow_symlinks=False)
+        return True
     except FileStateConflictError as exc:
         if exc.preserved is not None and conflicts is not None:
             conflicts.append(str(exc.preserved))
         return False
     except (OSError, ValueError):
         return False
-    if os.name != "nt":
-        try:
-            os.chown(path, uid, gid)
-        except (PermissionError, OSError):
-            pass
-    return True
 
 
 def restore_file(path, snap):
@@ -273,23 +210,15 @@ def _lock_directory_nt(path):
     lock_path = Path(path) / ".proofmesh.lock"
     if lock_path.is_symlink():
         raise ValueError(f"拒绝使用符号链接 {lock_path}")
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0))
-    try:
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-    except BaseException:
-        os.close(fd)
-        raise
-    try:
-        yield
-    finally:
+    with lock_path.open("a+b") as lock:
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
         try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        except OSError:
-            pass
+            yield
         finally:
-            os.close(fd)
+            with contextlib.suppress(OSError):
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 @contextlib.contextmanager
@@ -400,7 +329,7 @@ def _write_pending(paths, pending, tokens, snaps):
 
 
 def commit_credential_files(paths, pending, tokens, expired, *, managed):
-    """Lock pending credential directories, verify initial snapshots, and commit atomically."""
+    """Verify all targets under managed directory locks and attempt rollback on write failure."""
     with _lock_pending_dirs(paths, pending, managed=managed):
         snaps = _snapshot_pending(paths, pending, expired)
         _write_pending(paths, pending, tokens, snaps)

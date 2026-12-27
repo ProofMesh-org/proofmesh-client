@@ -111,6 +111,8 @@ python -I client.pyz mcp --url "$PROOFMESH_URL/mcp" --token-file "$HOME/.config/
 - `api`：默认 `GET`，传入 `--data JSON` 时 `POST`；路径须以单个 `/` 开头。
 - `mcp`：也可直接运行 `proofmesh-mcp-stdio`。`--url` 接受站点根地址或完整 `/mcp` 路径；通过 `--token-file`、`--token-env`（默认 `PROOFMESH_TOKEN`）或 `--token` 提供凭据；`--proxy` 或 `PROOFMESH_PROXY` 控制代理；`--max-calls` / `--max-minutes`（或 `PROOFMESH_MAX_CALLS` / `PROOFMESH_MAX_MINUTES`）限制本地预算并放行已验证提交与必要交接；`--auto-release`（或 `PROOFMESH_AUTO_RELEASE=1`）在退出时尝试保存并释放持有的节点租约（待确认提交除外）。
 
+`mcp` 配好凭据并选定网络路径后，每隔 60–90 秒检查一次连接。最近 60 秒内已有成功请求时跳过本轮，否则向同一 Host 发送带 `id` 的 MCP `ping`。支持此协议的 Host 只刷新内存中的在线状态。保活不续租、不占用工具调用预算，也不会向 Agent 输出响应。遇到限流或网络故障时退避，认证被拒或标准输入关闭时停止。
+
 ## 连接失败排查
 
 开启 `--auto-release` 后，正式证明或拆解的响应若在传输中断开，代理会在退出前用原提交键调用一次只读的 `get_verification_job`，不会自动重发写请求。作业仍在排队、运行、暂时查不到（`not_found`）、缺少提交键或查询失败时，代理会跳过该代租约的自动释放。

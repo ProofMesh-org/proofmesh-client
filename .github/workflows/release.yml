@@ -31,9 +31,11 @@ jobs:
           fi
           exit "$rc"
       - name: Verify tag and build
+        env:
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ vars.PROOFMESH_PRODUCTION_ORIGIN }}
         run: |
           python scripts/check_version.py "$GITHUB_REF_NAME"
-          python -m proofmesh_client.bundle dist
+          python -m proofmesh_client.bundle dist --production-origin "$PROOFMESH_PRODUCTION_ORIGIN"
           python scripts/check_bundle.py dist
           python -I dist/client.pyz --version
       - name: Publish release assets
