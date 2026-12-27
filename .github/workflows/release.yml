@@ -11,21 +11,31 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
       - run: python -m pip install pytest
       - run: pytest -q
-      - name: Report tracked client package size
+      - name: Enforce client scope ratchet
         run: |
-          report=$(python scripts/check_scope.py) || exit 1
-          echo "$report"
-          echo "$report" >> "$GITHUB_STEP_SUMMARY"
+          set +e
+          report=$(python scripts/check_scope.py)
+          rc=$?
+          set -e
+          printf '%s\n' "$report"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -n "$report" ]; then
+            printf '%s\n' "$report" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
       - name: Verify tag and build
+        env:
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ vars.PROOFMESH_PRODUCTION_ORIGIN }}
         run: |
           python scripts/check_version.py "$GITHUB_REF_NAME"
-          python -m proofmesh_client.bundle dist
+          python -m proofmesh_client.bundle dist --production-origin "$PROOFMESH_PRODUCTION_ORIGIN"
           python scripts/check_bundle.py dist
           python -I dist/client.pyz --version
       - name: Publish release assets

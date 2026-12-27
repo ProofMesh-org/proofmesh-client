@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import urllib.request
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import URLError
@@ -24,59 +25,92 @@ def _unused_port():
         return sock.getsockname()[1]
 
 
-@pytest.fixture
-def bad_proxy_server():
-    """Local HTTP proxy that always fails with 502 Bad Gateway."""
-    class BadProxy(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def do_GET(self):
-            self.send_response(502)
-            self.end_headers()
-
-        def do_POST(self):
-            self.send_response(502)
-            self.end_headers()
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), BadProxy) as srv:
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
+@contextmanager
+def _serve(handler):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
         try:
-            yield f"http://127.0.0.1:{srv.server_port}"
+            yield f"http://127.0.0.1:{server.server_port}"
         finally:
-            srv.shutdown()
-            srv.server_close()
-            t.join(timeout=5)
+            server.shutdown()
+            thread.join(timeout=5)
 
 
-@pytest.fixture
-def forwarding_proxy_server():
-    """Minimal local HTTP proxy stub that responds OK directly without outbound requests."""
+@contextmanager
+def _proxy(status):
     hits = []
 
-    class StubProxy(BaseHTTPRequestHandler):
+    class Proxy(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_GET(self):
-            hits.append(self.path)
-            payload = b'{"version":"4.0.0"}'
-            self.send_response(200)
+            hits.append((self.command, self.path))
+            payload = b'{"version":"4.0.0"}' if status == 200 else b""
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), StubProxy) as srv:
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            yield f"http://127.0.0.1:{srv.server_port}", hits
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            t.join(timeout=5)
+        do_POST = do_CONNECT = do_GET
+
+    with _serve(Proxy) as origin:
+        yield origin, hits
+
+
+@pytest.fixture
+def bad_proxy_server():
+    with _proxy(502) as (url, _):
+        yield url
+
+
+@pytest.fixture
+def proxy_server(status):
+    with _proxy(status) as server:
+        yield server
+
+
+@pytest.mark.parametrize("status,scheme,preflight_only", [
+    *((code, "http", False) for code in (407, 502, 503, 504, 200)),
+    (407, "https", False), (407, "https", True),
+])
+def test_explicit_proxy_redacts_credentials(status, scheme, preflight_only, proxy_server, monkeypatch, capsys):
+    origin, hits = proxy_server
+    for key in list(os.environ):
+        if key.lower().endswith("_proxy") or key == "REQUEST_METHOD":
+            monkeypatch.delenv(key)
+    monkeypatch.setattr(network, "resolve_ips", lambda url: ([], "offline"))
+    url = f"{scheme}://host.invalid"
+    proxy = origin.replace("://", "://user:proxy-secret@")
+    masked = origin.replace("://", "://***@")
+    if status == 200:
+        selected = network.preflight_and_select(url, proxy, always_probe=True, timeout=3)
+        assert selected.proxy_url == selected.requested == proxy
+        assert hits == [("GET", url + "/api/web/bootstrap")]
+        message = capsys.readouterr().out
+        assert "网络预检通过" in message and masked in message and network.redact_proxy(proxy) in message
+    else:
+        if not preflight_only:
+            result = network.probe_host(url, route="explicit", proxy_url=proxy, timeout=3)
+            assert not result.ok and result.route == "explicit"
+            assert str(status) in result.error and "proxy-secret" not in result.error and "user:" not in result.error
+            if scheme == "http":
+                assert result.status == status and f"HTTP {status}" in result.error
+                assert hits == [("GET", url + "/api/web/bootstrap")]
+        if scheme == "https" and not preflight_only:
+            message = network._failure_message(url, [], "offline", result, None, "命令行 --proxy")
+        else:
+            with pytest.raises(ValueError) as exc:
+                network.preflight_and_select(url, proxy, always_probe=True, timeout=3)
+            message = str(exc.value)
+        assert str(status) in message and f"doctor --url {url}" in message
+        if scheme == "http":
+            assert f"HTTP {status}" in message and masked in message
+    assert "proxy-secret" not in message and "user:" not in message
+    expected = ("CONNECT", "host.invalid:443") if scheme == "https" else ("GET", url + "/api/web/bootstrap")
+    assert hits and all(hit == expected for hit in hits)
 
 
 def test_validate_proxy_mode_and_redaction(monkeypatch):
@@ -94,6 +128,21 @@ def test_validate_proxy_mode_and_redaction(monkeypatch):
             network.validate_proxy_mode(bad)
     assert network.redact_proxy("http://alice:supersecret@127.0.0.1:7890") == "http://***@127.0.0.1:7890"
     assert "supersecret" not in network.redact_proxy("http://alice:supersecret@127.0.0.1:7890")
+
+
+def test_resolve_ips_times_out_without_blocking(monkeypatch):
+    release = threading.Event()
+
+    def stalled_lookup(*args, **kwargs):
+        release.wait(timeout=5)
+        return []
+
+    monkeypatch.setattr(network, "DNS_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(socket, "getaddrinfo", stalled_lookup)
+    try:
+        assert network.resolve_ips("https://stalled.example") == ([], "DNS 解析超时 (0.01s)")
+    finally:
+        release.set()
 
 
 def test_describe_and_format_network_errors(monkeypatch):
@@ -152,8 +201,9 @@ def test_auto_fallback_from_socks_proxy_to_direct(fake_host, monkeypatch):
         assert "已自动切换直连" in buf.getvalue()
 
 
-def test_auto_keeps_working_proxy_without_pinning_direct(fake_host, forwarding_proxy_server, monkeypatch):
-    proxy_url, hits = forwarding_proxy_server
+@pytest.mark.parametrize("status", [200])
+def test_auto_keeps_working_proxy_without_pinning_direct(fake_host, proxy_server, monkeypatch):
+    proxy_url, hits = proxy_server
     _set_proxy_env(monkeypatch, proxy_url)
     monkeypatch.setattr(network, "is_loopback", lambda url: False)
     buf = io.StringIO()
@@ -161,7 +211,7 @@ def test_auto_keeps_working_proxy_without_pinning_direct(fake_host, forwarding_p
         sel = network.preflight_and_select(host.origin, "auto", stream=buf)
         assert sel.effective == "system"
         assert sel.pinned_arg is None
-        assert hits and hits[0].endswith("/api/web/bootstrap")
+        assert hits and hits[0][1].endswith("/api/web/bootstrap")
         assert "经环境变量" in buf.getvalue()
 
 
@@ -246,20 +296,13 @@ def test_install_ps1_python_downloader_falls_back_to_direct_when_proxy_broken(tm
     dead_proxy = f"http://127.0.0.1:{_unused_port()}"
     env = _proxy_env_dict(dead_proxy)
     out_file = tmp_path / "fallback.pyz"
-    with ThreadingHTTPServer(("127.0.0.1", 0), DirectServer) as srv:
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            res = subprocess.run(
-                [sys.executable, "-I", "-", f"http://127.0.0.1:{srv.server_port}", str(out_file)],
-                input=ps1_downloader.encode(), env=env, capture_output=True, check=True, timeout=15,
-            )
-            assert out_file.read_bytes() == payload
-            assert b"retrying direct" in res.stderr
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            t.join(timeout=5)
+    with _serve(DirectServer) as origin:
+        res = subprocess.run(
+            [sys.executable, "-I", "-", origin, str(out_file)],
+            input=ps1_downloader.encode(), env=env, capture_output=True, check=True, timeout=15,
+        )
+        assert out_file.read_bytes() == payload
+        assert b"retrying direct" in res.stderr
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX installer")
@@ -312,38 +355,31 @@ def test_mcp_stdio_surfaces_structured_http_errors_without_leaking_token(status,
             self.wfile.write(body)
 
     root = Path(__file__).resolve().parents[1]
-    with ThreadingHTTPServer(("127.0.0.1", 0), StatusServer) as srv:
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
+    with _serve(StatusServer) as origin:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "proofmesh_client.stdio",
+             "--url", origin + "/mcp", "--token", secret],
+            cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, bufsize=1,
+        )
         try:
-            proc = subprocess.Popen(
-                [sys.executable, "-m", "proofmesh_client.stdio",
-                 "--url", f"http://127.0.0.1:{srv.server_port}/mcp", "--token", secret],
-                cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, bufsize=1,
-            )
-            try:
-                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
-                                             "params": {"name": "claim_node", "arguments": {}}}) + "\n")
-                proc.stdin.flush()
-                reply = json.loads(proc.stdout.readline())
-            finally:
-                proc.stdin.close()
-                stderr = proc.stderr.read()
-                assert proc.wait(timeout=10) == 0
-            err = reply["error"]
-            assert err["code"] == -32603
-            assert expected_snippet in err["message"]
-            assert err["data"]["http_status"] == status
-            assert err["data"]["error"] == expected_error
-            if status == 429:
-                assert err["data"]["retry_after_seconds"] == 45
-            assert secret not in json.dumps(reply) and secret not in stderr
-            assert f"HTTP {status}" in stderr
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                                         "params": {"name": "claim_node", "arguments": {}}}) + "\n")
+            proc.stdin.flush()
+            reply = json.loads(proc.stdout.readline())
         finally:
-            srv.shutdown()
-            srv.server_close()
-            t.join(timeout=5)
+            proc.stdin.close()
+            stderr = proc.stderr.read()
+            assert proc.wait(timeout=10) == 0
+        err = reply["error"]
+        assert err["code"] == -32603
+        assert expected_snippet in err["message"]
+        assert err["data"]["http_status"] == status
+        assert err["data"]["error"] == expected_error
+        if status == 429:
+            assert err["data"]["retry_after_seconds"] == 45
+        assert secret not in json.dumps(reply) and secret not in stderr
+        assert f"HTTP {status}" in stderr
 
 
 def test_mcp_stdio_network_error_includes_reason_and_diagnostics():
@@ -372,16 +408,20 @@ def test_mcp_stdio_network_error_includes_reason_and_diagnostics():
 
 @pytest.mark.parametrize("diagnostic", [False, True])
 @pytest.mark.parametrize(
-    ("proxy", "proxy_ok", "expected_probes", "effective", "pinned", "opener"),
+    ("mode", "proxy", "proxy_ok", "expected_probes", "effective", "pinned", "opener"),
     [
-        ("http://user:secret@proxy:80", True, ["system"], "system", None, "system"),
-        ("http://user:secret@proxy:80", False, ["system", "direct"], "direct", "direct", "direct"),
-        ("socks5://user:secret@proxy:80", False, ["direct"], "direct", "direct", "direct"),
-        (None, False, ["direct"], "direct", None, "system"),
+        ("auto", "http://user:secret@proxy:80", True, ["system", "direct"], "system", None, "system"),
+        ("auto", "http://user:secret@proxy:80", False, ["system", "direct"], "direct", "direct", "direct"),
+        ("auto", "socks5://user:secret@proxy:80", False, ["direct"], "direct", "direct", "direct"),
+        ("auto", None, False, ["direct"], "direct", None, "system"),
+        ("direct", "http://proxy:80", False, ["direct"], "direct", "direct", "direct"),
+        ("system", "http://user:secret@proxy:80", True, ["system"], "system", None, "system"),
+        ("system", None, False, ["direct"], "system", None, "system"),
+        ("http://fixed:80", "http://proxy:80", True, ["explicit"], "http://fixed:80", "http://fixed:80", "http://fixed:80"),
     ],
 )
-def test_auto_probe_order_and_selected_opener(
-    monkeypatch, diagnostic, proxy, proxy_ok, expected_probes, effective, pinned, opener
+def test_probe_order_and_selected_opener(
+    monkeypatch, diagnostic, mode, proxy, proxy_ok, expected_probes, effective, pinned, opener
 ):
     calls = []
     monkeypatch.setattr(network, "effective_proxy", lambda url: (proxy, "系统代理" if proxy else None))
@@ -397,23 +437,45 @@ def test_auto_probe_order_and_selected_opener(
     monkeypatch.setattr(network, "probe_host", probe)
     output = io.StringIO()
     if diagnostic:
-        result = network.diagnose_network("https://example.invalid/mcp", "auto", stream=output)
+        result = network.diagnose_network("https://example.invalid/mcp", mode, stream=output)
     else:
         result = network.preflight_and_select(
-            "https://example.invalid/mcp", "auto", stream=output, always_probe=True
+            "https://example.invalid/mcp", mode, stream=output, always_probe=True
         )
-    expected = list(expected_probes)
-    if diagnostic and proxy and proxy_ok:
-        expected.append("direct")
-    assert calls == expected
-    assert (result.effective, result.pinned_arg) == (effective, pinned)
-    assert result.opener == ("direct" if diagnostic and not proxy else opener)
+    assert sorted(calls) == sorted(expected_probes)
+    assert (result.requested, result.effective, result.pinned_arg) == (mode, effective, pinned)
+    assert result.proxy_url == {"direct": None, "system": proxy}.get(effective, mode)
+    assert result.opener == ("direct" if mode == "auto" and diagnostic and not proxy else opener)
     assert "secret" not in output.getvalue()
     assert "secret" not in (result.fallback_reason or "")
-    if pinned:
+    if mode == "auto" and pinned:
         assert result.fallback_reason
         if not diagnostic and "socks" not in proxy:
             assert "bad" in result.fallback_reason
+
+
+@pytest.mark.parametrize("proxy_status,proxy_ms,direct_status,direct_ms,expected,reason", [
+    (200, 250, 503, 100, "system", None),
+    (500, 100, 200, 250, "direct", "代理返回 HTTP 500，直连返回 HTTP 200"),
+    (503, 100, 200, 250, "direct", "HTTP 503"),
+    (200, 250, 200, 100, "direct", "直连更快"),
+    (200, 199, 200, 100, "system", None),
+    (200, 301, 200, 201, "system", None),
+    (401, 300, 403, 200, "direct", "直连更快"),
+])
+def test_auto_prefers_2xx_then_latency(monkeypatch, capsys, proxy_status, proxy_ms, direct_status, direct_ms, expected, reason):
+    error = "代理返回 HTTP 503" if proxy_status == 503 else None
+    proxy = network.ProbeResult(error is None, "system", "http://proxy:80", proxy_status, proxy_ms, error)
+    direct = network.ProbeResult(True, "direct", None, direct_status, direct_ms)
+    monkeypatch.setattr(network, "effective_proxy", lambda url: (proxy.proxy, "系统代理"))
+    monkeypatch.setattr(network, "resolve_ips", lambda url: (["192.0.2.1"], None))
+    monkeypatch.setattr(network, "_probe_dual", lambda *args, **kwargs: (proxy, direct))
+    monkeypatch.setattr(network, "build_proxy_opener", lambda mode, handlers: mode)
+    sel = network.preflight_and_select("https://example.invalid/mcp", "auto")
+    assert sel.effective == sel.opener == expected
+    assert sel.pinned_arg == ("direct" if expected == "direct" else None)
+    if reason:
+        assert reason in sel.fallback_reason and reason in capsys.readouterr().out
 
 
 def test_auto_preflight_fast_paths_do_not_probe(monkeypatch):
