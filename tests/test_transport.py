@@ -109,7 +109,8 @@ def test_unreadable_429_preserves_cli_cooldown(server, path, capsys):
 @pytest.mark.parametrize("path", ["/short-429", "/invalid-gzip-429"])
 def test_unreadable_429_preserves_poll_cooldown(server, path):
     url, calls = server
-    message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_tasks"}}
+    message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "list_work", "arguments": {"view": "tasks"}}}
     reply, meta = stdio.remote(url + path, None, message, timeout=5)
     assert reply["error"]["code"] == -32013
     assert reply["error"]["data"] == {"http_status": 429, "retry_after_seconds": 60}

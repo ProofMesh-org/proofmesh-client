@@ -4,6 +4,8 @@ import os
 import re
 import subprocess
 import sys
+import zipfile
+import pytest
 
 from proofmesh_client import __version__
 from proofmesh_client import bundle
@@ -23,27 +25,22 @@ def check_installer_urls(directory, origin, artifacts):
     assert subprocess.check_output(cmd, text=True, timeout=10).splitlines() == [origin, artifacts]
 
 
-def test_bundle_is_deterministic_and_matches_manifest(tmp_path):
-    first = bundle.build(tmp_path / "one")
-    second = bundle.build(tmp_path / "two")
-    left = (tmp_path / "one" / "client.pyz").read_bytes()
-    right = (tmp_path / "two" / "client.pyz").read_bytes()
-    assert left == right
-    assert first["files"]["client.pyz"]["sha256"] == hashlib.sha256(left).hexdigest()
+@pytest.mark.parametrize("origin", [None, "https://prod.example.test", "https://mirror.example.test:8443"])
+def test_bundle_is_deterministic_and_matches_manifest(tmp_path, origin):
+    first = bundle.build(tmp_path / "one", production_origin=origin)
+    second = bundle.build(tmp_path / "two", production_origin=origin)
+    assert (tmp_path / "one/client.pyz").read_bytes() == (tmp_path / "two/client.pyz").read_bytes()
     assert second == first
     assert (tmp_path / "one" / "client.pyz.sha256").read_text().strip() == first["files"]["client.pyz"]["sha256"]
-    for name in ("install.sh", "install.ps1", "client-bundle.json"):
-        assert (tmp_path / "one" / name).is_file()
-        if name in first["files"]:
-            data = (tmp_path / "one" / name).read_bytes()
-            assert first["files"][name]["sha256"] == hashlib.sha256(data).hexdigest()
-    check_installer_urls(tmp_path / "one", "https://proofmesh.goldbach.tech",
+    for name in first["files"]:
+        data = (tmp_path / "one" / name).read_bytes()
+        assert first["files"][name]["sha256"] == hashlib.sha256(data).hexdigest()
+    check_installer_urls(tmp_path / "one", origin or "https://proofmesh.goldbach.tech",
                          "https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist")
 
 
 def test_zipapp_contains_only_the_client_package(tmp_path):
     bundle.build(tmp_path)
-    import zipfile
     with zipfile.ZipFile(tmp_path / "client.pyz") as archive:
         names = archive.namelist()
     assert "__main__.py" in names
@@ -57,9 +54,7 @@ def test_zipapp_contains_only_the_client_package(tmp_path):
 
 def test_zipapp_runs_without_site_packages(tmp_path):
     bundle.build(tmp_path)
-    result = subprocess.run([sys.executable, "-I", str(tmp_path / "client.pyz"), "--version"],
-                            capture_output=True, text=True, check=True)
-    assert result.stdout.strip() == __version__
+    assert subprocess.check_output([sys.executable, "-I", str(tmp_path / "client.pyz"), "--version"], text=True).strip() == __version__
 
 
 def test_zipapp_api(tmp_path, fake_host):
@@ -73,37 +68,55 @@ def test_zipapp_api(tmp_path, fake_host):
 
 
 def test_dev_channel_is_isolated_and_cannot_pass_stable_checks(tmp_path):
-    from pathlib import Path
-    from zipfile import ZipFile
-
     revision = "a1" * 20
-    manifest = bundle.build(tmp_path, dev_revision=revision)
+    origin = "https://staging.example.test:8443"
+    manifest = bundle.build(tmp_path, dev_revision=revision, staging_origin=origin)
     assert manifest["channel"] == "dev" and manifest["engine_commit"] == revision
     for name, directory in (("install.sh", "ProofMesh/v3-dev"), ("install.ps1", r"ProofMesh\v3-dev")):
         script = (tmp_path / name).read_text()
         assert directory in script
-    check_installer_urls(tmp_path, "https://proofmesh.dwknowledge.cloud",
+    check_installer_urls(tmp_path, origin,
                          "https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist")
-    with ZipFile(tmp_path / "client.pyz") as archive:
+    with zipfile.ZipFile(tmp_path / "client.pyz") as archive:
         assert b"participant-v3-dev-" + revision.encode() in archive.read("proofmesh_client/installers/compose.yml")
+        assert all(origin.encode() in archive.read("proofmesh_client/installers/" + name) for name in ("install.sh", "install.ps1"))
     version = subprocess.check_output([sys.executable, "-I", tmp_path / "client.pyz", "--version"], text=True)
     assert version.strip() == manifest["client_version"] == __version__ + ".dev0+g" + revision[:12]
-    check = [sys.executable, Path(__file__).parents[1] / "scripts/check_bundle.py", tmp_path]
+    check = [sys.executable, "scripts/check_bundle.py", tmp_path]
     subprocess.run([*check, "--dev-revision", revision], check=True)
     assert subprocess.run(check).returncode != 0
 
 
-def test_hosted_mirrors_pin_scripts_and_archive_to_same_site(tmp_path):
+@pytest.mark.parametrize("revision, origin", [(None, None), (None, "https://prod.example.test"), (None, "https://mirror.example.test:8443"), ("a" * 40, "https://other.example.test")])
+def test_hosted_mirrors_pin_scripts_and_archive_to_same_site(tmp_path, revision, origin):
     from scripts.build_hosted import build_hosted
-    for revision, host in [(None, "goldbach.tech"), ("a" * 40, "dwknowledge.cloud")]:
-        directory = tmp_path / host
-        build_hosted(directory, revision)
-        for name in ("install.sh", "install.ps1"):
-            script = (directory / name).read_text(encoding="utf-8")
-            assert "__ORIGIN__" not in script and "raw.githubusercontent.com" not in script
-        origin = f"https://proofmesh.{host}"
-        check_installer_urls(directory, origin, origin + "/client/v3")
-        check = [sys.executable, "scripts/check_bundle.py", str(directory)]
-        if revision:
-            check.extend(["--dev-revision", revision])
-        subprocess.run(check, check=True)
+    directory = tmp_path / "hosted"
+    kwargs = {"staging_origin" if revision else "production_origin": origin}
+    build_hosted(directory, revision, **kwargs)
+    bundle.build(tmp_path / "raw", dev_revision=revision, **kwargs)
+    origin = origin or "https://proofmesh.goldbach.tech"
+    assert (directory / "client.pyz").read_bytes() == (tmp_path / "raw/client.pyz").read_bytes()
+    for name in ("install.sh", "install.ps1"):
+        script = (directory / name).read_text(encoding="utf-8")
+        assert "__ORIGIN__" not in script and "raw.githubusercontent.com" not in script
+    with zipfile.ZipFile(directory / "client.pyz") as archive:
+        assert all(origin.encode() in archive.read("proofmesh_client/installers/" + name) for name in ("install.sh", "install.ps1"))
+    check_installer_urls(directory, origin, origin + "/client/v3")
+    args = ["--dev-revision", revision] if revision else []
+    subprocess.run([sys.executable, "scripts/check_bundle.py", str(directory), *args], check=True)
+
+
+INVALID_ORIGINS = ["", "http://example.test", "https://x.test/path", "https://x.test/'", "https://x.test:99999", "https://x.test:0", "https://x.test?query", "https://user@x.test"]
+INVALID_DNS_ORIGINS = ["https://.", "https://-foo..bar", "https://foo-.bar", "https://foo..bar", "https://foo", "https://[::1]", "https://foo.bar/", "https://" + "a" * 64 + ".test"]
+@pytest.mark.parametrize("kwargs", [
+    *[dict(dev_revision="a" * 40, staging_origin=origin) for origin in [None, *INVALID_ORIGINS]],
+    *[dict(production_origin=origin) for origin in INVALID_ORIGINS + INVALID_DNS_ORIGINS],
+    dict(staging_origin="https://staging.example.test"),
+    dict(dev_revision="a" * 40, production_origin="https://prod.example.test", staging_origin="https://staging.example.test"),
+])
+def test_rejects_invalid_or_mixed_origins(tmp_path, kwargs):
+    from scripts.build_hosted import build_hosted
+    for builder in (bundle.build, build_hosted):
+        with pytest.raises(ValueError):
+            builder(tmp_path / "dist", **kwargs)
+    assert not (tmp_path / "dist").exists()

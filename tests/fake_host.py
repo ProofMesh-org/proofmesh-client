@@ -8,6 +8,7 @@ bundle updates without Lean, Docker or a team database.
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import repeat
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -26,12 +27,17 @@ class FakeHost:
         self.device_pats = {role: {"member_id": "m1", "role": role, "token_id": "pat_" + role,
                                    "token": "pmt_" + role} for role in self.roles}
         self.device_roles = None
+        self.device_start_error = None
+        self.device_poll_error = None
         self.draft_enroll = None
+        self.disable_native_enroll = False
         self.tools_hash = "hash-1"
         self.tool_results = {}
         self.get_results = {}
         self.requests = []
         self.mcp_calls = []
+        self.ping_headers = []
+        self.ping_replies = repeat((200, {}))
         self._server = None
         self._thread = None
         self._lock = threading.Lock()
@@ -118,12 +124,16 @@ class FakeHost:
                 with owner._lock:
                     owner.requests.append(("POST", path, body))
                 if path == "/auth/github/device/start":
+                    if owner.device_start_error is not None:
+                        return self._send(*owner.device_start_error)
                     owner.device_roles = set(body.get("roles", [])) if isinstance(body, dict) and "roles" in body else None
                     return self._send(200, {"device_code": "dev", "user_code": "ABCD-1234",
                                             "expires_in": 900, "interval": 1})
                 if path.endswith("/revoke") and owner.device_pats is not None:
                     return self._send(200, {"active": False})
                 if path == "/auth/github/device/poll":
+                    if owner.device_poll_error is not None:
+                        return self._send(*owner.device_poll_error)
                     if owner.device_pats is not None:
                         issued = ({k: v for k, v in owner.device_pats.items() if k in owner.device_roles}
                                   if owner.device_roles is not None else owner.device_pats)
@@ -134,7 +144,15 @@ class FakeHost:
                                             "device_token_version": 1})
                 if path == "/api/echo":
                     return self._send(200, body)
-                if path == "/v1/draft/enroll":
+                if path in ("/v1/enroll", "/v1/draft/enroll"):
+                    if path == "/v1/enroll" and owner.disable_native_enroll:
+                        code = (
+                            owner.disable_native_enroll
+                            if isinstance(owner.disable_native_enroll, int)
+                            and not isinstance(owner.disable_native_enroll, bool)
+                            else 404
+                        )
+                        return self._send(code, {"error": "not found"})
                     if owner.draft_enroll is not None:
                         return self._send(*owner.draft_enroll)
                     verifier = (owner.device_pats or {}).get("draft_verifier")
@@ -158,7 +176,16 @@ class FakeHost:
                 with owner._lock:
                     owner.mcp_calls.append(message)
                 method = message.get("method") if isinstance(message, dict) else None
-                if method == "initialize":
+                if method == "ping":
+                    owner.ping_headers.append(self.headers)
+                    if (response := next(owner.ping_replies, None)) is None:
+                        self.close_connection = True
+                        return
+                    status, payload = response
+                    if status != 200:
+                        return self._send(status, payload, headers={"Retry-After": "350", "Connection": "close"})
+                    reply = {"jsonrpc": "2.0", "id": message["id"], "result": payload}
+                elif method == "initialize":
                     reply = {"jsonrpc": "2.0", "id": message.get("id"),
                              "result": {"protocolVersion": "2024-11-05", "capabilities": {},
                                         "serverInfo": {"name": "fake", "version": "1"}}}
@@ -168,9 +195,11 @@ class FakeHost:
                 elif method == "tools/call":
                     params = message.get("params") or {}
                     name = params.get("name")
-                    if name in owner.tool_results:
+                    arguments = params.get("arguments") or {}
+                    result_key = "submit_proof_draft" if name == "submit_proof" and arguments.get("mode") == "draft" else name
+                    if result_key in owner.tool_results:
                         reply = {"jsonrpc": "2.0", "id": message.get("id"), "result": {
-                            "content": [{"type": "text", "text": json.dumps(owner.tool_results[name])}]}}
+                            "content": [{"type": "text", "text": json.dumps(owner.tool_results[result_key])}]}}
                     elif name == "claim_node":
                         payload = {"node_id": "n1", "lease_epoch": 3, "dispatched": True,
                                    "agent_id": (params.get("arguments") or {}).get("agent_id")}
@@ -184,14 +213,8 @@ class FakeHost:
                                  "result": {"content": [{"type": "text", "text": "{}"}]}}
                 else:
                     reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32601, "message": "no"}}
-                data = json.dumps(reply).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("X-ProofMesh-Version", "2.15.0")
-                self.send_header("X-ProofMesh-Tools-Hash", owner.tools_hash)
-                self.end_headers()
-                self.wfile.write(data)
+                headers = {"X-ProofMesh-Version": "2.15.0", "X-ProofMesh-Tools-Hash": owner.tools_hash}
+                self._send(200, reply, headers=headers)
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self._server.daemon_threads = True

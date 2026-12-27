@@ -1,8 +1,8 @@
 """Line-delimited remote MCP proxy with local budgets and lease tracking."""
 
 import argparse
+from contextlib import suppress
 from http.client import HTTPException, IncompleteRead
-import hashlib
 import json
 import math
 import os
@@ -14,42 +14,33 @@ import uuid
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request
+from urllib.request import HTTPRedirectHandler
 
-from . import network
-from .http_transport import build_opener
+from . import __version__, network
+from .http_transport import build_opener, error_json, mcp_request, retry_after
+from .presence import Presence
+from .submissions import PendingJobs, digest_args, is_draft, lease_key, receipt_operation
 
-POLL_TOOLS = ("get_task_overview", "get_cluster_verifiers", "get_leaderboard", "get_dispatch_queue", "list_tasks",
-              "get_task_summary", "list_exploration", "list_notes", "list_open_nodes", "list_active_leases",
-              "get_lease_status", "list_replan_proposals", "search_verified_lemmas", "list_global_notices",
-              "search_toolkit_catalog", "search_success_cases", "check_route_barriers", "read_exploration_context")
-BUDGETED_TOOLS = ("claim_next_node", "claim_node", "renew_lease", "verify_draft", "submit_refinement",
-                  "submit_skeleton", "decompose_node", "create_task", "replan_node", "claim_exploration",
-                  "claim_next_exploration", "renew_exploration", "delegate_exploration", "check_exploration",
-                  "submit_exploration_candidate", "guide_exploration_node", "apply_exploration_candidate",
-                  "review_exploration_candidate", "resolve_exploration")
-FINAL_HANDOFF_FIELDS = {"work_id", "agent_id", "epoch", "content", "category", "tokens_used", "model_id", "harness"}
-BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(release=True) or report_failure and stop"
-RESEARCH_BUDGET_MESSAGE = "Local participant budget exceeded; publish a final exploration handoff and stop"
-CLAIM_TOOLS = ("claim_node", "claim_next_node", "submit_skeleton")
-TERMINAL_TOOLS = ("submit_proof", "submit_refinement", "submit_skeleton", "decompose_node", "report_failure")
-
-
-_ORTHO = {
-    "list_work": (None, "list_tasks"), "inspect_task": (None, "get_task_summary"), "search_knowledge": (None, "search_verified_lemmas"),
-    "manage_lease": ("action", {"renew": "renew_lease", "status": "get_lease_status", "list": "list_active_leases"}),
-    "submit_proof": ("mode", {"draft": "verify_draft"}), "manage_task": ("action", {"create": "create_task"}),
-    "decompose_node": ("mode", {"skeleton": "submit_skeleton", "refinement": "submit_refinement"}),
-    "replan_node": ("action", {"list": "list_replan_proposals", "propose": "propose_replan"}),
-    "task_notes": ("action", {"list": "list_notes"}), "notices": ("action", {"list": "list_global_notices"}),
+POLL_TOOLS = ("list_work", "inspect_task", "search_knowledge")
+POLL_ACTIONS = {
+    "manage_lease": ("status", "list"),
+    "replan_node": ("list",),
+    "task_notes": ("list",),
+    "notices": ("list",),
 }
+BUDGETED_TOOLS = ("claim_node", "decompose_node", "manage_task", "update_node")
+BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(release=True) or report_failure and stop"
+SUBMISSIONS = ("submit_proof", "decompose_node")
 
 
-def resolve_tool(name, arguments):
-    spec = _ORTHO.get(name)
-    if not spec:
-        return name
-    return spec[1].get(arguments.get(spec[0]) if isinstance(arguments, dict) else None, name) if spec[0] else spec[1]
+def is_polling_call(name, args):
+    if name in POLL_TOOLS:
+        return True
+    return isinstance(args, dict) and isinstance(name, str) and args.get("action") in POLL_ACTIONS.get(name, ())
+
+
+def is_submission(name, args):
+    return name in SUBMISSIONS and not is_draft(name, args)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -103,7 +94,7 @@ def open_query(request, timeout, *, retryable):
     return opener.open(request, timeout=remaining)
 
 
-def budget_exceeded_message(args, started, calls, research=False):
+def budget_exceeded_message(args, started, calls):
     """Name the exhausted local limit so the model can decide how to settle the lease."""
     used = time.monotonic() - started
     limits = []
@@ -111,8 +102,7 @@ def budget_exceeded_message(args, started, calls, research=False):
         limits.append(f"calls {calls}/{args.max_calls}")
     if args.max_minutes is not None:
         limits.append(f"minutes {used / 60:.1f}/{args.max_minutes:g}")
-    message = RESEARCH_BUDGET_MESSAGE if research else BUDGET_MESSAGE
-    return f"{message} (local budget: {', '.join(limits)})" if limits else message
+    return f"{BUDGET_MESSAGE} (local budget: {', '.join(limits)})" if limits else BUDGET_MESSAGE
 
 
 def request_succeeded(response):
@@ -127,14 +117,15 @@ def tool_data(response):
         return None
 
 
-def claim_window(name, arguments, response):
+def claim_window(name, arguments, response, *, data=None):
     """Return the node lease carried by a claim reply, if the reply grants one."""
-    name = resolve_tool(name, arguments)
-    if name not in CLAIM_TOOLS or not request_succeeded(response):
+    if name not in ("claim_node", "decompose_node") or not request_succeeded(response):
         return None
-    data = tool_data(response)
-    if name == "submit_skeleton":
-        data = data.get("kept_claim") if isinstance(data, dict) else None
+    if data is None:
+        data = tool_data(response)
+    if name == "decompose_node" and isinstance(data, dict):
+        nested = data.get("decomposition")
+        data = (nested if isinstance(nested, dict) else data).get("kept_claim")
     if not isinstance(data, dict) or data.get("dispatched") is False:
         return None
     node_id, epoch = data.get("node_id"), data.get("lease_epoch")
@@ -144,22 +135,14 @@ def claim_window(name, arguments, response):
     return {"node_id": node_id, "lease_epoch": epoch, **({"agent_id": agent_id} if agent_id is not None else {})}
 
 
-def digest_args(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).digest()
-
-
 class LeaseTracker:
     """Track verified drafts and durable submission receipts inside one proxy process."""
 
     def __init__(self):
-        self.claims, self.verified, self.receipts, self.pending, self.draft_retired = {}, {}, set(), {}, False
-
-    @staticmethod
-    def key(args):
-        return args.get("agent_id"), args.get("node_id")
+        self.claims, self.verified, self.receipts, self.pending, self.draft_retired = {}, {}, set(), PendingJobs(), False
 
     def resolve_key(self, args):
-        key = self.key(args)
+        key = lease_key(args)
         if key in self.claims or args.get("agent_id") is not None:
             return key
         matches = [k for k in self.claims if k[1] == key[1]]
@@ -174,77 +157,85 @@ class LeaseTracker:
             return False
         key = self.resolve_key(args)
         verified = (self.draft_retired and isinstance(args.get("proof_body"), str) and bool(args["proof_body"].strip())
-                    or digest_args([args.get("proof_body"), args.get("helpers", "")]) in self.verified.get(key, ()))
+                    or digest_args(args, draft=True) in self.verified.get(key, ()))
         return self.claims.get(key, {}).get("lease_epoch") == args["lease_epoch"] and verified
+
+    def track(self, name, args, data):
+        if isinstance(args, dict) and all(isinstance(args.get(k, ""), str) for k in ("node_id", "agent_id", "submission_id")):
+            return self.pending.track(name, self.claims.get(self.resolve_key(args)), args, data)
+
+    def forget(self, key):
+        self.claims.pop(key, None)
+        self.verified.pop(key, None)
+        for job in self.pending.drafts.pop(key, ()):
+            self.pending.discard(job)
 
     def observe(self, name, args, response):
         if not isinstance(args, dict):
             return
-        name = resolve_tool(name, args)
-        if name == "verify_draft" and isinstance(response, dict):
-            res = response.get("result")
-            if isinstance(res, dict) and res.get("isError") and "retired" in json.dumps(res.get("content", "")).lower():
-                self.draft_retired = True
         if not request_succeeded(response):
-            return
-        if name in ("verify_draft", "submit_proof", "get_verification_job"):
+            res = response.get("result") if isinstance(response, dict) else None
+            rejected = isinstance(res, dict) and res.get("isError")
+            if is_draft(name, args) and rejected:
+                err_text = json.dumps(res.get("content", "")).lower()
+                if "retired" in err_text or f"not configured for {receipt_operation(name, args)}" in err_text:
+                    self.draft_retired = True
+            return rejected or isinstance(response, dict) and "error" in response
+        data = None
+        digest = None
+        if name in (*SUBMISSIONS, "get_verification_job"):
             data = tool_data(response)
             if not isinstance(data, dict):
                 return
             if name == "get_verification_job":
-                if data.get("pending"):
-                    return
-                job_id = args.get("job_id")
-                original = self.pending.pop(job_id, None) if isinstance(job_id, str) else None
-                if original is None:
+                original = self.pending.settle(dict(args, agent_id=self.resolve_key(args)[0]), data)
+                if not original:
                     return
                 name, args = original
-                data = data.get("result") or {}
+                digest = args.get("digest")
+                data = data.get("result", {})
             elif data.get("pending"):
-                claim = self.claims.get(self.resolve_key(args))
-                job_id = data.get("job_id")
-                if claim and isinstance(job_id, str):
-                    # Bind a result polled later to the lease at enqueue time.
-                    self.pending[job_id] = (name, {**claim, **args})
+                self.track(name, args, data)
                 return
-            if not isinstance(data, dict) or not data.get("ok"):
-                return
+            elif data.get("ok") is not True:
+                if name == "decompose_node":
+                    if data.get("ok") is False or data.get("status") != "DECOMPOSED":
+                        return data.get("ok") is False
+                elif not isinstance(result := data.get("result"), dict) or result.get("ok") is not True:
+                    return data.get("ok") is False or isinstance(result, dict) and result.get("ok") is False
         key = self.resolve_key(args)
         current = self.claims.get(key)
         if current and args.get("lease_epoch", current["lease_epoch"]) == current["lease_epoch"]:
-            if name == "verify_draft":
-                self.verified.setdefault(key, set()).add(digest_args([args.get("proof_body"), args.get("helpers", "")]))
-            if name in TERMINAL_TOOLS or (name == "save_checkpoint" and args.get("release") is True):
+            if name == "report_failure":
+                receipt = tool_data(response)
+                if not isinstance(receipt, dict) or any(receipt.get(k, v) != v for k, v in current.items()):
+                    return
+                if receipt.get("released", args.get("release") is not False) is not True:
+                    return
+            if is_draft(name, args):
+                self.verified.setdefault(key, set()).add(digest or digest_args(args, draft=True))
+            elif name in (*SUBMISSIONS, "report_failure") or (name == "save_checkpoint" and args.get("release") is True):
                 if name == "submit_proof" and args.get("submission_id") and args.get("lease_epoch"):
-                    self.receipts.add(digest_args(args))
-                self.claims.pop(key)
-                self.verified.pop(key, None)
-        claim = claim_window(name, args, response)
-        if claim:
-            key = self.key(claim)
+                    self.receipts.add(digest or digest_args(args))
+                self.forget(key)
+        if claim := claim_window(name, args, response, data=data):
+            key = lease_key(claim)
             if self.claims.get(key) != claim:
-                self.verified.pop(key, None)
+                self.forget(key)
             self.claims[key] = claim
+        return True
 
 
-def error_json(exc):
-    # Retry policy and the final diagnostic share a single bounded body read.
-    if hasattr(exc, "_proofmesh_json"):
-        return exc._proofmesh_json
-    try:
-        payload = exc.read(1025) if exc.fp else b""
-        body = json.loads(payload) if len(payload) <= 1024 else None
-    except (HTTPException, OSError, ValueError, RecursionError):
-        body = None
-    exc._proofmesh_json = body if isinstance(body, dict) else {}
-    return exc._proofmesh_json
+def _redacted_hint(body):
+    parts = [v.strip() for k in ("message", "hint", "detail", "error") if isinstance(v := body.get(k), str) and v.strip()]
+    detail = "; ".join(dict.fromkeys(parts))
+    return " ".join(re.sub(r"\bpm(?:t|_(?:device|setup))_[A-Za-z0-9_-]+", "[REDACTED]", detail).split())[:300]
 
 
 def http_error_details(exc):
     """Map an unmapped Host HTTPError to a safe JSON-RPC message and data dict."""
     code = exc.code
-    delay = (exc.headers or {}).get("Retry-After", "").strip()
-    retry = int(delay) if re.fullmatch(r"[0-9]{1,9}", delay) else None
+    retry = retry_after(exc)
     data = {"http_status": code}
     if code == 401:
         data["error"] = "unauthorized"
@@ -254,33 +245,29 @@ def http_error_details(exc):
         msg = "Host HTTP 403 (forbidden): current credential lacks permission for this endpoint or role"
     elif code == 404:
         data["error"] = "not_found"
-        msg = "Host HTTP 404 (not found): check --url points to the Host /mcp endpoint"
+        hint = _redacted_hint(error_json(exc))
+        data.update({"detail": hint} if hint else {})
+        msg = f"Host HTTP 404 (not found): {f'{hint}; ' if hint else ''}check --url points to the Host /mcp endpoint"
     elif code == 429 and error_json(exc).get("error") == "compression required":
         data["error"] = "compression_required"
         msg = "Host HTTP 429 (compression required): check proxy forwarding of Accept-Encoding: gzip and response decoding"
-    elif code == 429:
-        data["error"] = "rate_limited"
+    elif code == 429 or 500 <= code < 600:
+        data["error"] = "rate_limited" if code == 429 else "server_error"
+        msg = f"Host HTTP {code} ({data['error'].replace('_', ' ')})"
         if retry is not None:
             data["retry_after_seconds"] = retry
-        msg = f"Host HTTP 429 (rate limited); retry after {retry}s" if retry is not None else "Host HTTP 429 (rate limited)"
-    elif 500 <= code < 600:
-        data["error"] = "server_error"
-        if retry is not None:
-            data["retry_after_seconds"] = retry
-        msg = f"Host HTTP {code} (server error)"
+            if code == 429:
+                msg += f"; retry after {retry}s"
     else:
         msg = f"Host HTTP {code}"
     return msg, data
 
 
 def remote(url, token, message, timeout=1100):
-    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
-    if token:
-        headers["Authorization"] = "Bearer " + token
-    req = Request(url, data=json.dumps(message).encode(), headers=headers)
+    req = mcp_request(url, token, message)
     params = message.get("params") if isinstance(message, dict) else None
     polling = (isinstance(params, dict) and message.get("method") == "tools/call"
-               and "id" in message and resolve_tool(params.get("name"), params.get("arguments")) in POLL_TOOLS)
+               and "id" in message and is_polling_call(params.get("name"), params.get("arguments")))
     try:
         response = open_query(req, timeout, retryable=polling)
     except HTTPError as exc:
@@ -298,15 +285,23 @@ def remote(url, token, message, timeout=1100):
             elif exc.code == 503 and body.get("error") == "host_maintenance":
                 code, reason, details["error"] = -32012, "Host is under maintenance.", "host_maintenance"
             elif exc.code == 503 and body == {"error": "Host upgrade in progress"}:
-                code, reason = -32011, body["error"]
+                # Deprecated pre-#387 Python Host compat; Rust pm-host emits 503 host_maintenance (-32012).
+                code = -32011
+                reason = (
+                    "Host upgrade in progress "
+                    "(deprecated legacy Python Host status; modern Hosts emit -32012 host_maintenance)"
+                )
+                details["deprecated"] = True
+                details["replacement_code"] = -32012
             else:
                 raise
-            if "error" not in details and re.fullmatch(r"[0-9]{1,9}", delay := (exc.headers or {}).get("Retry-After", "").strip()):
-                details["retry_after_seconds"] = int(delay)
+            if "error" not in details and "retry_after_seconds" in mapped:
+                details["retry_after_seconds"] = mapped["retry_after_seconds"]
         reply = error(message, code, reason, data=details)
-        return reply, {"version": None, "tools_hash": None, "refused": True}
+        return reply, {"version": None, "tools_hash": None, "refused": True, **mapped}
     with response:
         meta = {"version": response.headers.get("X-ProofMesh-Version"),
+                "client_version": response.headers.get("X-ProofMesh-Client-Version"),
                 "tools_hash": response.headers.get("X-ProofMesh-Tools-Hash")}
         return (None if response.status == 202 else json.load(response)), meta
 
@@ -332,15 +327,25 @@ def read_token_file(path):
 
 
 def mcp_url(value):
-    """Accept a Host root or a full /mcp URL; always return the MCP endpoint."""
+    """Accept an HTTPS Host root/MCP URL (or loopback HTTP for local testing); always return /mcp."""
     parts = urlsplit(value)
-    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None:
-        raise ValueError("expected an HTTP(S) Host URL")
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+    ):
+        raise ValueError("expected an HTTP(S) Host URL without credentials")
+    _ = parts.port
+    if parts.scheme == "http" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError("mcp requires an HTTPS Host or local loopback")
+    if any(c in value for c in "?#\\") or any(c.isspace() for c in value) or not value.isprintable():
+        raise ValueError("expected a clean Host root or /mcp URL")
     if parts.path in ("", "/"):
         return value.rstrip("/") + "/mcp"
     if parts.path.rstrip("/") == "/mcp":
         return value.rstrip("/")
-    return value
+    raise ValueError("expected the Host root URL or /mcp endpoint")
 
 
 def add_credentials(parser):
@@ -358,7 +363,134 @@ def credential(args):
     return args.token if args.token is not None else os.getenv(args.token_env)
 
 
+def proxy_failure(message, url, exc, presence):
+    """Convert a transport failure to a JSON-RPC error without losing HTTP details."""
+    if isinstance(exc, HTTPError):
+        detail, data = http_error_details(exc)
+        presence.refused(data)
+        with suppress(OSError):
+            exc.close()
+        print(f"Proxy error: HTTPError - {detail}", file=sys.stderr)
+        return error(message, -32603, detail, data=data)
+    hint = network.format_network_error(exc, url, active_mode=active_proxy_mode)
+    print(f"Proxy error: {type(exc).__name__} - {hint}", file=sys.stderr)
+    detail = ("Incomplete HTTP response; request outcome unknown"
+              if isinstance(exc, IncompleteRead) else f"Proxy request failed: {hint}")
+    return error(message, -32603, detail, data={"reason": type(exc).__name__})
+
+
+class ProxySession:
+    """State and policy for a single line-delimited MCP connection."""
+
+    def __init__(self, args):
+        self.args = args
+        self.started = time.monotonic()
+        self.calls = 0
+        self.last_tools_hash = None
+        self.upgrade_warned = False
+        self.leases = LeaseTracker()
+        self.presence = Presence()
+
+    def budget_error(self, name, args):
+        """Reject mutations that cannot settle existing work once the local budget is exhausted."""
+        capped = ((self.args.max_calls is not None and self.calls >= self.args.max_calls)
+                  or (self.args.max_minutes is not None
+                      and time.monotonic() - self.started >= self.args.max_minutes * 60))
+        if not capped:
+            return None
+        action = args.get("action") if isinstance(args, dict) else None
+        if (name in BUDGETED_TOOLS
+                or (name == "manage_lease" and action == "renew")
+                or (name == "replan_node" and action != "list")
+                or is_draft(name, args)
+                or (name == "save_checkpoint" and (not isinstance(args, dict) or args.get("release") is not True))
+                or (name == "submit_proof" and not self.leases.allow_submit(args))):
+            return budget_exceeded_message(self.args, self.started, self.calls)
+
+    def process_line(self, line):
+        try:
+            message = json.loads(line)
+        except (ValueError, RecursionError):
+            return error(None, -32700, "Parse error"), False
+        return self.process_message(message)
+
+    def process_message(self, message):
+        method = message.get("method") if isinstance(message, dict) else None
+        params = message.get("params") if method == "tools/call" else None
+        notify = False
+        guard = None
+        if isinstance(params, dict):
+            args = params.get("arguments", {})
+            name = params.get("name")
+            if budget_message := self.budget_error(name, args):
+                return error(message, -32010, budget_message), False
+            if self.args.auto_release and is_submission(name, args):
+                guard = self.leases.track(name, args, {})
+        if method == "tools/call":
+            self.calls += 1
+        try:
+            sent = time.monotonic()
+            response, meta = remote(self.args.url, self.args.token, message)
+            if meta.get("refused"):
+                self.presence.refused(meta)
+                if method == "tools/call":
+                    self.calls -= 1
+            elif request_succeeded(response):
+                # Host timestamps requests on arrival, even for slow tool calls.
+                self.presence.defer_until = max(self.presence.defer_until, sent + 60)
+            if tools_hash := meta["tools_hash"]:
+                notify = self.last_tools_hash not in (None, tools_hash) and method != "tools/list"
+                self.last_tools_hash = tools_hash
+            remote_client = meta.get("client_version")
+            if remote_client and not self.upgrade_warned and tuple(int(p) for p in re.findall(r"\d+", remote_client)[:3]) > tuple(int(p) for p in re.findall(r"\d+", __version__)[:3]):
+                self.upgrade_warned = True
+                print(f"ProofMesh MCP: 客户端有新版本 {remote_client}（当前 {__version__}），建议升级", file=sys.stderr)
+        except (OSError, ValueError, URLError, HTTPException) as exc:
+            if not (isinstance(exc, HTTPError) and exc.code in (400, 401, 403, 404, 405, 409, 413, 415, 422, 429)
+                    or isinstance(getattr(exc, "reason", exc), ConnectionRefusedError)):
+                guard = None
+            response = proxy_failure(message, self.args.url, exc, self.presence)
+        if isinstance(params, dict) and self.leases.observe(name, args, response) and guard:
+            self.leases.pending.pop(guard, None)
+        return response, notify
+
+    def _close_call(self, name, arguments):
+        message = {"jsonrpc": "2.0", "id": "auto-release", "method": "tools/call",
+                   "params": {"name": name, "arguments": arguments}}
+        try:
+            return remote(self.args.url, self.args.token, message, timeout=15)[0]
+        except (OSError, ValueError, URLError, HTTPException) as exc:
+            print(f"Auto-release {name} failed: {type(exc).__name__}", file=sys.stderr)
+
+    def close(self):
+        self.presence.close()
+        if not self.args.auto_release:
+            return
+        for key, (name, args) in list(self.leases.pending.items()):
+            claim = self.leases.claims.get(lease_key(args))
+            if not is_submission(name, args) or not isinstance(key, tuple):
+                continue
+            if not claim or claim["lease_epoch"] != args["lease_epoch"]:
+                continue
+            if isinstance(args.get("submission_id"), str):
+                lookup = dict(claim, operation=receipt_operation(name, args), submission_id=args["submission_id"])
+                self.leases.observe("get_verification_job", lookup, self._close_call("get_verification_job", lookup))
+            if key in self.leases.pending:
+                print("Auto-release skipped. Check get_verification_job with the original submission key.", file=sys.stderr)
+        submitting = {(lease_key(arguments), arguments.get("lease_epoch"))
+                      for name, arguments in self.leases.pending.values()
+                      if is_submission(name, arguments)}
+        for active_claim in self.leases.claims.values():
+            if (lease_key(active_claim), active_claim["lease_epoch"]) in submitting:
+                continue
+            arguments = dict(active_claim, release=True, submission_id="auto-release-" + uuid.uuid4().hex[:16])
+            if (reply := self._close_call("save_checkpoint", arguments)) is not None and not request_succeeded(reply):
+                print("Auto-release rejected for", active_claim["node_id"], file=sys.stderr)
+
+
 def main(argv=None):
+    for s in (sys.stdout, sys.stderr):
+        getattr(s, "reconfigure", lambda **_: None)(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Proxy line-delimited MCP to a ProofMesh Host.")
     parser.add_argument("--url", required=True, help="Host base URL or full /mcp endpoint")
     add_credentials(parser)
@@ -386,76 +518,21 @@ def main(argv=None):
         if selection.fallback_reason:
             print(f"ProofMesh MCP: {selection.fallback_reason}，已自动切换直连", file=sys.stderr)
     except ValueError as exc:
+        selection = None
         print(f"ProofMesh MCP warning: {exc}", file=sys.stderr)
-    started = time.monotonic()
-    calls = 0
-    last_tools_hash = None
-    leases = LeaseTracker()
+    session = ProxySession(args)
 
     def terminate(signum, frame):
         raise SystemExit(0)
 
     for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
+        with suppress(ValueError, OSError):
             signal.signal(sig, terminate)
-        except (ValueError, OSError):
-            pass
     try:
+        if selection and args.token:
+            session.presence.start(selection.opener, args.url, args.token)
         for line in sys.stdin.buffer:
-            notify = False
-            tool_call = False
-            message = None
-            try:
-                message = json.loads(line)
-            except (ValueError, RecursionError):
-                response = error(None, -32700, "Parse error")
-            else:
-                try:
-                    blocked = False
-                    tool_call = isinstance(message, dict) and message.get("method") == "tools/call"
-                    params = message.get("params") if isinstance(message, dict) else None
-                    if tool_call:
-                        capped = ((args.max_calls is not None and calls >= args.max_calls)
-                                  or (args.max_minutes is not None
-                                      and time.monotonic() - started >= args.max_minutes * 60))
-                        calls += 1
-                        if capped and isinstance(params, dict):
-                            name = params.get("name")
-                            arguments = params.get("arguments")
-                            resolved = resolve_tool(name, arguments)
-                            handoff = (isinstance(arguments, dict) and arguments.get("category") == "handoff"
-                                       and FINAL_HANDOFF_FIELDS.issuperset(arguments))
-                            blocked = (resolved in BUDGETED_TOOLS
-                                       or (resolved == "publish_exploration" and not handoff)
-                                       or (resolved == "submit_proof" and not leases.allow_submit(arguments)))
-                    if blocked:
-                        budget_message = budget_exceeded_message(args, started, calls, "exploration" in str(name))
-                        response = error(message, -32010, budget_message)
-                    else:
-                        response, meta = remote(args.url, args.token, message)
-                        if tool_call and meta.get("refused"):
-                            calls -= 1
-                        tools_hash = meta["tools_hash"]
-                        if tools_hash:
-                            listed = isinstance(message, dict) and message.get("method") == "tools/list"
-                            notify = last_tools_hash is not None and tools_hash != last_tools_hash and not listed
-                            last_tools_hash = tools_hash
-                except HTTPError as exc:
-                    detail, data = http_error_details(exc)
-                    try:
-                        exc.close()
-                    except OSError:
-                        pass
-                    print(f"Proxy error: HTTPError - {detail}", file=sys.stderr)
-                    response = error(message, -32603, detail, data=data)
-                except (OSError, ValueError, URLError, HTTPException) as exc:
-                    hint = network.format_network_error(exc, args.url, active_mode=active_proxy_mode)
-                    print(f"Proxy error: {type(exc).__name__} - {hint}", file=sys.stderr)
-                    detail = ("Incomplete HTTP response; request outcome unknown"
-                              if isinstance(exc, IncompleteRead) else f"Proxy request failed: {hint}")
-                    response = error(message, -32603, detail, data={"reason": type(exc).__name__})
-            if tool_call and isinstance(params, dict):
-                leases.observe(params.get("name"), params.get("arguments", {}), response)
+            response, notify = session.process_line(line)
             if response is not None:
                 sys.stdout.buffer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
             if notify:
@@ -463,21 +540,7 @@ def main(argv=None):
             if response is not None or notify:
                 sys.stdout.buffer.flush()
     finally:
-        submitting = {(leases.key(arguments), arguments.get("lease_epoch"))
-                      for name, arguments in leases.pending.values() if name == "submit_proof"}
-        for active_claim in leases.claims.values() if args.auto_release else ():
-            if (leases.key(active_claim), active_claim["lease_epoch"]) in submitting:
-                continue
-            message = {"jsonrpc": "2.0", "id": "auto-release", "method": "tools/call", "params": {
-                "name": "save_checkpoint", "arguments": {
-                    **active_claim, "release": True,
-                    "submission_id": "auto-release-" + uuid.uuid4().hex[:16]}}}
-            try:
-                reply, _ = remote(args.url, args.token, message, timeout=15)
-                if not request_succeeded(reply):
-                    print("Auto-release rejected for", active_claim["node_id"], file=sys.stderr)
-            except (OSError, ValueError, URLError, HTTPException) as exc:
-                print(f"Auto-release failed: {type(exc).__name__}", file=sys.stderr)
+        session.close()
 
 
 if __name__ == "__main__":
