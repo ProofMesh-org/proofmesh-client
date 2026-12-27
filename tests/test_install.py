@@ -14,8 +14,7 @@ import pytest
 from proofmesh_client import bundle, cli, device_login
 from fake_host import SETUP_TOKEN
 
-TEMPLATE = Path(__file__).parents[1] / "proofmesh_client/installers/compose.yml"
-IMAGE = next(line.split()[1] for line in TEMPLATE.read_text(encoding="utf-8").splitlines() if line.strip().startswith("image:"))
+IMAGE = re.search(r"(?m)^ +image: (\S+)$", device_login.COMPOSE)[1]
 
 
 @pytest.fixture
