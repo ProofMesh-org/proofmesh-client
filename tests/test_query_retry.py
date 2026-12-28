@@ -12,34 +12,34 @@ def denied(delay):
 
 def tool(name, **arguments):
     return {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": name, "arguments": arguments}, "id": 8}
-
-def _opener(monkeypatch, responses, patch_sleep=False):
+def _opener(monkeypatch, responses):
     opener = Mock()
     opener.open.side_effect = responses
     monkeypatch.setattr(stdio, "opener", opener)
     sleep = Mock()
-    if patch_sleep:
-        monkeypatch.setattr(stdio.time, "sleep", sleep)
+    monkeypatch.setattr(stdio.time, "sleep", sleep)
     return opener, sleep
 
+def _assert_refused(reply, meta, data, code=-32013):
+    assert (reply["error"]["code"], reply["error"]["data"], meta["refused"]) == (code, data, True)
+
 def test_retry_is_bounded_and_exposes_cooldown(monkeypatch):
-    opener, sleep = _opener(monkeypatch, [denied("1"), denied("60")], patch_sleep=True)
+    opener, sleep = _opener(monkeypatch, [denied("1"), denied("60")])
     reply, meta = stdio.remote("https://example.test", None, tool("inspect_task", view="summary"))
     sleep.assert_called_once_with(1)
     assert opener.open.call_count == 2
-    assert reply["error"]["data"] == {"http_status": 429, "retry_after_seconds": 60}
-    assert meta["refused"]
+    _assert_refused(reply, meta, {"http_status": 429, "retry_after_seconds": 60})
 
 @pytest.mark.parametrize("delay", ["3", "60", "not-a-number"])
 def test_retry_rejects_retry_after_outside_short_backoff_window(monkeypatch, delay):
-    opener, sleep = _opener(monkeypatch, denied(delay), patch_sleep=True)
+    opener, sleep = _opener(monkeypatch, denied(delay))
     with pytest.raises(HTTPError):
         stdio.open_query(Request("https://example.test/api/tasks"), 10, retryable=True)
     assert opener.open.call_count == 1
     sleep.assert_not_called()
 
 def test_retry_after_equal_to_timeout_is_not_replayed(monkeypatch):
-    opener, sleep = _opener(monkeypatch, denied("1"), patch_sleep=True)
+    opener, sleep = _opener(monkeypatch, denied("1"))
     monkeypatch.setattr(stdio.time, "monotonic", lambda: 0.0)
     with pytest.raises(HTTPError):
         stdio.open_query(Request("https://example.test/api/tasks"), 1, retryable=True)
@@ -57,7 +57,7 @@ def test_never_replay_other_tools(monkeypatch, request_message):
     assert opener.open.call_count == 1
 
 def test_only_get_polling_can_retry(monkeypatch):
-    opener, _ = _opener(monkeypatch, [denied("2"), io.BytesIO(b"[]"), denied("1"), denied("60")], patch_sleep=True)
+    opener, _ = _opener(monkeypatch, [denied("2"), io.BytesIO(b"[]"), denied("1"), denied("60")])
     args = ["api", "/api/tasks?limit=5", "--url", "https://example.test"]
     assert cli.main(args) == 0
     assert cli.main([*args, "--data", "{}"]) == 1
@@ -84,12 +84,10 @@ def test_notification_and_short_timeout_never_retry(monkeypatch):
     tool("notices", action="list"),
 ])
 def test_read_poll_tools_retry_once_and_return_cooldown(monkeypatch, request_message):
-    opener, _ = _opener(monkeypatch, [denied("1"), denied("45")], patch_sleep=True)
+    opener, _ = _opener(monkeypatch, [denied("1"), denied("45")])
     reply, meta = stdio.remote("https://example.test", None, request_message)
     assert opener.open.call_count == 2
-    assert reply["error"]["code"] == -32013
-    assert reply["error"]["data"] == {"http_status": 429, "retry_after_seconds": 45}
-    assert meta["refused"]
+    _assert_refused(reply, meta, {"http_status": 429, "retry_after_seconds": 45})
 
 @pytest.mark.parametrize("path", [
     "/api/tasks/L-725/notes",
@@ -103,7 +101,7 @@ def test_read_poll_tools_retry_once_and_return_cooldown(monkeypatch, request_mes
     "/api/v4/projects/goldbach/knowledge/k1",
 ])
 def test_allowed_rest_reads_retry_once_on_get(monkeypatch, path):
-    opener, _ = _opener(monkeypatch, [denied("1"), io.BytesIO(b"{}")], patch_sleep=True)
+    opener, _ = _opener(monkeypatch, [denied("1"), io.BytesIO(b"{}")])
     assert cli.main(["api", path, "--url", "https://example.test"]) == 0
     assert opener.open.call_count == 2
 
@@ -122,7 +120,7 @@ def test_allowed_rest_reads_retry_once_on_get(monkeypatch, path):
     "/api/v4/projects/goldbach/unknown",
 ])
 def test_non_whitelisted_rest_paths_do_not_retry(monkeypatch, path):
-    opener, _ = _opener(monkeypatch, [denied("1")], patch_sleep=True)
+    opener, _ = _opener(monkeypatch, [denied("1")])
     assert cli.main(["api", path, "--url", "https://example.test"]) == 1
     assert opener.open.call_count == 1
 
@@ -132,16 +130,11 @@ def test_compression_required_429_is_structured_and_not_replayed(monkeypatch, ca
         body = io.BytesIO(b'{"error":"compression required","hint":"Send Accept-Encoding: gzip"}')
         return HTTPError("https://example.test", 429, "Too Many Requests", {"Retry-After": delay}, body)
 
-    opener, sleep = _opener(monkeypatch, [comp_err(), comp_err(), comp_err(), denied("30")], patch_sleep=True)
+    opener, sleep = _opener(monkeypatch, [comp_err(), comp_err(), comp_err(), denied("30")])
 
     reply, meta = stdio.remote("https://example.test", None, tool("claim_node"))
     assert opener.open.call_count == 1
-    assert reply["error"]["code"] == -32013
-    assert reply["error"]["data"] == {
-        "http_status": 429,
-        "error": "compression_required",
-    }
-    assert meta["refused"]
+    _assert_refused(reply, meta, {"http_status": 429, "error": "compression_required"})
 
     assert cli.main(["api", "/api/v4/projects", "--url", "https://example.test"]) == 1
     err = capsys.readouterr().err
@@ -168,13 +161,11 @@ def test_compression_required_429_is_structured_and_not_replayed(monkeypatch, ca
     ("replan_node", {"action": "list"}),
 ])
 def test_v4_orthogonal_read_tools_retry_once_on_429(monkeypatch, name, arguments):
-    opener, _ = _opener(monkeypatch, [denied("1"), denied("30")], patch_sleep=True)
+    opener, _ = _opener(monkeypatch, [denied("1"), denied("30")])
     msg = {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": name, "arguments": arguments}, "id": 9}
     reply, meta = stdio.remote("https://example.test", None, msg)
     assert opener.open.call_count == 2
-    assert reply["error"]["code"] == -32013
-    assert reply["error"]["data"] == {"http_status": 429, "retry_after_seconds": 30}
-    assert meta["refused"]
+    _assert_refused(reply, meta, {"http_status": 429, "retry_after_seconds": 30})
 
 @pytest.mark.parametrize(("name", "arguments"), [
     ("manage_lease", {"action": "renew"}),
