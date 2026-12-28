@@ -7,7 +7,7 @@
   },
   "files": {
     "client.pyz": {
-      "sha256": "63a3968dc89f10e7657a1a1d7290cff4f9fe8fcf4fd5308749e88a068f74adcd",
+      "sha256": "a2f107d818020bc9f6ff1195895435133dfeeb790dd75567c3dbd16eb6ba3955",
       "size": 46161
     },
     "install.sh": {
