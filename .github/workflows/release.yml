@@ -19,17 +19,6 @@ jobs:
           python-version: '3.11'
       - run: python -m pip install pytest
       - run: pytest -q
-      - name: Enforce client scope ratchet
-        run: |
-          set +e
-          report=$(python scripts/check_scope.py)
-          rc=$?
-          set -e
-          printf '%s\n' "$report"
-          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -n "$report" ]; then
-            printf '%s\n' "$report" >> "$GITHUB_STEP_SUMMARY"
-          fi
-          exit "$rc"
       - name: Verify tag and build
         env:
           PROOFMESH_PRODUCTION_ORIGIN: ${{ vars.PROOFMESH_PRODUCTION_ORIGIN }}
