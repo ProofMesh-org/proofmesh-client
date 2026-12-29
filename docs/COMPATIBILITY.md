@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 包版本 | `4.2.1` | 以 `pyproject.toml`、`proofmesh_client.__version__`、`client.pyz --version` 为准，与 Engine 版本独立 |
 | 契约与清单 | 契约 `1` / manifest `schema: 1` | `client-bundle.json` 声明 `contract: {min: 1, max: 1}`，不再提供 `client-catalog.json` |
-| 运行环境 | Python 3.11+（零第三方依赖） | 安装 Verifier（菜单 4）另需已启动的 Docker 与 Docker Compose v2（≥ 2.17） |
+| 运行环境 | Python 3.11+（零第三方依赖） | 安装 Verifier（菜单 3）另需已启动的 Docker 与 Docker Compose v2（≥ 2.17） |
 | 正式分发渠道名 | `v3-dist` / 同域 `/client/v3/` | `v3` 为保留的渠道与安装目录名（`ProofMesh/v3`），承载 4.x 制品，不代表包版本 |
 | 登录与凭据协议 | GitHub Device Flow → Host 签发角色 PAT（`pmt_...`） | 仅调用 `/auth/github/device/start` 与 `/auth/github/device/poll`（读取 `issued`）；拒绝 `device_token_version == 1`，不调用 `/api/github/join` 或 `/auth/github/device/activate` |
 | Verifier 接入协议 | HTTPS + `/v1/enroll`（兼容 `/v1/draft/enroll`）+ `pm-worker --service` | 内置 [Compose 模板](../proofmesh_client/installers/compose.yml) 锁定[参与者候选](participant-engine-lock.md)的固定镜像，与 Engine `deploy/verifier/compose.yml` 一致；若站点未返回 `worker_alias`，安装器拒绝破坏现有容器 |
@@ -45,7 +45,7 @@ Host 侧 v4 身份迁移与成员公告以 [ProofMesh 成员接入与 v4 升级]
 
 - `install`、`register`、`run`、`clients`、`connect`、`upgrade`、`--restart` 和自动卸载退出；客户端仅保留 `login`、`doctor`、`api`、`mcp` 四条命令，并输出标准启动参数由用户或其 Agent 注册。
 - `provide`、`prover-prompt`、`--agent-slot` 与无效的 `--allow-agent-approve-replan` 退出；Agent 自行调度，权限由 Host 决定。
-- Verifier 部署已随 ProofMesh v4（Cutover-3B）迁至独立服务 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier)（`pm-worker --service`）；原 `worker.pyz` 与直连 `pm-host` 的 Docker/Direct 路径退役（`--direct` 给出迁移提示）。菜单 4 自动通过 Docker Compose v2 以 `PM_VERIFY_WORKER_TOKEN_FILE` 运行统一验证节点（详见 [README 独立验证节点](../README.md#独立验证节点)）；旧 `participant-v3.1/v3.2` 容器由服务端兼容层平滑承载。
+- Verifier 部署已随 ProofMesh v4（Cutover-3B）迁至独立服务 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier)（`pm-worker --service`）；原 `worker.pyz` 与直连 `pm-host` 的 Docker/Direct 路径退役（`--direct` 给出迁移提示）。菜单 3 自动通过 Docker Compose v2 以 `PM_VERIFY_WORKER_TOKEN_FILE` 运行统一验证节点（详见 [README 独立验证节点](../README.md#独立验证节点)）；旧 `participant-v3.1/v3.2` 容器由服务端兼容层平滑承载。
 - MCP stdio 代理使用 v4 正交工具集（`list_work`、`inspect_task`、`search_knowledge`、`manage_lease`、`submit_proof(mode=draft|final)`、`decompose_node(mode=skeleton|refinement)`、`task_notes`、`notices`、`manage_task`、`replan_node`）；草稿验证统一通过 `submit_proof(mode="draft")`，正式提交复用同一工具的 `mode="final"`。内置草稿队列退役时，仍允许持有有效租约的成员提交正式证明；`api` 对 `/api/v4/projects` 等只读路径支持有界 429 重试（见[研究项目指引](RESEARCH_PROJECTS.md#3-gzip-压缩与-http-429-行为)）。
 - 迁移旧 MCP 调用时，按 `tools/list` 返回的参数模式改用正交工具，例如用 `manage_lease(action="renew")` 续租。按提交键查询 `get_verification_job` 时，`operation` 沿用 Host 保存的操作标识。需回退到旧调用时，配套恢复支持旧别名的 Host、客户端和调用方。
 - `status`、`planner-watch`、`live`、`dispatch-queue`、`tiers`、`search-toolkit`、`notes`、`proposals`、`credits`、`leaderboard`、`verifiers`、`metacognition`、`reflect`、`red-team` 及其别名改用 Web、MCP 或 `api`；`api` 不提供轮询、报表格式化及 `export-merged` / `certificate` 文件导出。
@@ -73,7 +73,7 @@ Engine 的 `dev` 流水线按 40 位 Engine 提交哈希构建独立 Client 测�
 curl -fsSL https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist/install.sh | sh -s -- verifier
 ```
 
-Windows PowerShell（省略末尾角色参数可打开四身份多选菜单）：
+Windows PowerShell（省略末尾角色参数可打开角色多选菜单）：
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist/install.ps1))) verifier
@@ -82,6 +82,8 @@ Windows PowerShell（省略末尾角色参数可打开四身份多选菜单）�
 ## 升级、回滚与卸载
 
 ### 成员侧升级
+
+新版安装菜单依次为 1 Prover、2 Planner、3 Verifier。只有交互菜单重新编号。为兼容旧脚本，显式安装参数 1 和 2 仍指向 Prover，3 指向 Planner，4 指向 Verifier。跨版本脚本请使用角色名 `prover`、`planner`、`verifier`，避免编号变化导致误选。旧安装参数 `researcher` 仍按 `prover` 处理，沿用原凭据和权限。
 
 - **推荐方式**：重新运行 [README](../README.md#快速接入) 的安装脚本。脚本自动校验 `client.pyz.sha256`、复用有效凭据并原子替换 `client.pyz`；如安装了 Verifier，会按事务方式拉取/重建容器并等待健康检查，随后自行重启使用 MCP 的 Agent。
 - **离线/手动替换 `client.pyz`**：从同一渠道下载 `client.pyz` 与 `client.pyz.sha256`，核对 SHA-256 一致后再替换目标路径中的 `client.pyz` 并重启 Agent。

@@ -28,18 +28,19 @@ def home(monkeypatch, tmp_path):
     return path
 
 def test_selections():
-    for count in range(1, 5):
-        for ids in itertools.combinations(range(4), count):
-            expected = {device_login.MODES[i] for i in ids}
+    roles = ("prover", "planner", "verifier")
+    for count in range(1, len(roles) + 1):
+        for ids in itertools.combinations(range(len(roles)), count):
+            expected = {roles[i] for i in ids}
             assert device_login.select_modes([str(i + 1) for i in ids]) == expected
             assert device_login.select_modes(sorted(expected)) == expected
-    assert device_login.select_modes(["all"]) == set(device_login.MODES)
+    assert device_login.select_modes(["all"]) == set(roles)
     with pytest.raises(ValueError):
-        device_login.select_modes(["5"])
+        device_login.select_modes(["4"])
 
-@pytest.mark.parametrize("selection", ["all", "1 4", "4"])
+@pytest.mark.parametrize("selection", ["all", "1 3", "3"])
 def test_verifier_uses_one_grant_and_only_prover_calls_mcp(home, fake_host, monkeypatch, capsys, selection):
-    roles = ["draft_verifier"] if selection == "4" else ["draft_verifier", "prover"]
+    roles = ["draft_verifier"] if selection == "3" else ["draft_verifier", "prover"]
     fake_host.device_pats = {role: {"role": role, "member_id": "m1", "token": "pmt_" + secrets.token_urlsafe(32)}
                              for role in roles}
     launched, preflights = [], []
@@ -52,14 +53,12 @@ def test_verifier_uses_one_grant_and_only_prover_calls_mcp(home, fake_host, monk
     starts = [data["roles"] for _, path, data in host.requests if path.endswith("/start")]
     assert starts == [sorted(roles + (["planner"] if selection == "all" else []))]
     assert preflights == [host.origin]
-    assert len(fake_host.mcp_calls) == (0 if selection == "4" else 2)
+    assert len(fake_host.mcp_calls) == (0 if selection == "3" else 2)
     assert launched == ["draft_verifier.token"]
     assert {p.stem for p in home.rglob("*.token")} == set(roles)
     assert "pmt_" not in output and "pm_device_" not in output
-    assert "已通过 GitHub 授权并签发凭据" in output
     if selection == "all":
-        assert "已跳过 Planner" in output and "共用" in output and "/api/v4/projects" in output
-        assert "当前未开放探索工单认领" not in output
+        assert "已跳过 Planner" in output
 
 def test_no_planner_grant_no_activation(home, fake_host, capsys):
     fake_host.device_pats = {}
@@ -94,8 +93,9 @@ def test_real_installer_and_generated_command(home, fake_host, tmp_path):
     bundle.build(fake_host.bundle)
     with fake_host as host:
         script = (host.bundle / "install.sh").read_text().replace("__ORIGIN__", host.origin)
-        result = subprocess.run(["sh", "-s", "--", "1", "2"], input=script, capture_output=True,
+        result = subprocess.run(["sh", "-s", "--", "prover", "researcher"], input=script, capture_output=True,
                                 text=True, timeout=20, check=True)
+        assert host.device_roles == {"prover"} and len(host.mcp_calls) == 2
         lines = result.stdout.splitlines()
         command = next(line for line in lines if " -I " in line)
         args = json.loads(next(line for line in lines if line.startswith("args：")).split("：", 1)[1])
@@ -123,9 +123,9 @@ def test_login_never_clobbers_existing_token(home, fake_host):
     assert token.read_text().strip() == original
     assert not any(path.endswith("/activate") for _, path, _ in host.requests)
 
-def test_granted_planner_separate_mcp_and_no_private_values(home, fake_host, capsys):
+def test_legacy_numeric_args_grant_prover_and_planner_without_verifier(home, fake_host, capsys):
     with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install", "1", "2", "3"]) == 0
+        assert cli.main(["login", "--url", host.origin, "--install", "2", "3"]) == 0
     text = capsys.readouterr().out
     assert text.count("复制开始") == 2
     assert "proofmesh-planner" in text
@@ -135,10 +135,10 @@ def test_granted_planner_separate_mcp_and_no_private_values(home, fake_host, cap
 def test_reinstall_reuses_prover_without_rotation(home, fake_host, capsys):
     with fake_host as host:
         args = ["login", "--url", host.origin, "--install"]
-        assert cli.main(args + ["2"]) == 0
+        assert cli.main(args + ["researcher"]) == 0
         first = next(home.rglob("prover.token"))
         initial = first.read_bytes()
-        assert cli.main(args + ["1", "3"]) == 0
+        assert cli.main(args + ["1", "researcher", "3"]) == 0
     assert [data["roles"] for _, path, data in host.requests if path.endswith("/start")] == [["prover"], ["planner"]]
     assert first.read_bytes() == initial
 
@@ -324,7 +324,7 @@ def test_powershell_install_and_reinstall(home, fake_host):
         installer.write_text(script, encoding="utf-8-sig")
         for _ in range(2):
             subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                            "-File", str(installer), "1", "2"], timeout=40, check=True)
+                            "-File", str(installer), "prover", "researcher"], timeout=40, check=True)
             assert (home / "ProofMesh/v3/client.pyz").read_bytes() == (host.bundle / "client.pyz").read_bytes()
     assert sum(path.endswith("/start") for _, path, _ in host.requests) == 1
 
@@ -396,7 +396,7 @@ def test_install_mcp_failure_returns_nonzero_without_exposing_token(home, monkey
         raise HTTPError("https://example.org/mcp", 503, "temporary failure", {}, io.BytesIO(b"{}"))
 
     monkeypatch.setattr(device_login.stdio, "remote", fail_remote)
-    assert device_login.finish_install("https://example.org", {"prover": token_path}, {"prover"}) == 1
+    assert device_login.finish_install("https://example.org", {"prover": token_path}) == 1
     captured = capsys.readouterr()
     assert "HTTP 503" in captured.err and token not in captured.out + captured.err
     assert token_path.read_text(encoding="utf-8").strip() == token

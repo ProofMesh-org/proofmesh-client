@@ -32,7 +32,7 @@ python -I client.pyz mcp \
   --max-calls 40 --max-minutes 55 --auto-release
 ```
 
-- **Researcher 与 Prover 共用凭据**。接入后先执行 `initialize` 与 `tools/list`，按返回的 `inputSchema` 组织参数。整题自动领取使用 `claim_node(task_ids=["<TASK_ID>"])`，定向领取时指定 `node_id`。
+- **使用 Prover 凭据参与研究**。接入后先执行 `initialize` 与 `tools/list`，按返回的 `inputSchema` 组织参数。整题自动领取使用 `claim_node(task_ids=["<TASK_ID>"])`，定向领取时指定 `node_id`。
 - **预算与释放保护**：通过 `--max-calls` / `--max-minutes` 控制本地预算。达到本地预算后，代理会拦截新的认领与写入（返回 JSON-RPC `-32010`），同时保留 `save_checkpoint(release=True)`、`report_failure`、已验证草稿的 `submit_proof`、`task_notes(action="post")` 与 `notices(action="ack")` 以便安全收尾。
 - **范围与分页**：按 `tools/list` 公布的正交工具（如 `list_work`、`inspect_task`、`search_knowledge`、`task_notes`）使用单调游标（如 `after_note_id`）翻页，并在退出前确认活动租约已归零或由 `--auto-release` 释放。
 

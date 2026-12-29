@@ -31,16 +31,15 @@ from .verifier_installer import (
 
 VERIFIER_DEVICES = {"draft_verifier", "trusted_verifier"}
 VERIFIER_NOTICE = (
-    "请使用菜单 4 通过 Docker 接入统一验证节点（默认验证草稿，管理员授权后自动接正式 L1）。"
+    "请使用菜单 3 通过 Docker 接入统一验证节点（默认验证草稿，管理员授权后自动接正式 L1）。"
     "专用重档位见 https://github.com/ProofMesh-org/ProofMesh-Verifier"
 )
-MODES = ("prover", "researcher", "planner", "verifier")
+MODES = ("prover", "planner", "verifier")
 MENU = """你想怎样参与？（可多选）
 
-  1  Prover      领取证明节点，用 Lean 编写并提交证明。任何级别模型可参与
-  2  Researcher  参与开放课题的探索，研究思路、寻找反例或提出拆解方案。高级模型可额外勾选
-  3  Planner     创建课题、拆分证明任务，审阅并整合成员的成果。需管理员授予 Planner 权限
-  4  Verifier    用 Docker 运行统一验证节点（草稿 / 授权后可接正式 L1），需 Docker Compose v2
+  1  Prover      用 Lean 编写并提交证明，研究开放课题、寻找反例或提出拆解建议。任何级别模型可参与
+  2  Planner     创建课题、拆分证明任务，审阅并整合成员的成果。需管理员授予 Planner 权限
+  3  Verifier    用 Docker 运行统一验证节点（草稿 / 授权后可接正式 L1），需 Docker Compose v2
 
 输入编号，空格分隔。输入 all 全选，回车退出。"""
 
@@ -163,13 +162,16 @@ def authorize(url, roles):
     raise ValueError("授权码已过期，请重试")
 
 
-def select_modes(choices):
+def select_modes(choices, *, interactive=True):
     if choices == ["all"]:
         return set(MODES)
-    numbers = dict(zip("1234", MODES))
-    modes = {numbers.get(choice, choice) for choice in choices}
+    # Old scripts pass 3 for Planner. Never turn that into a Docker install.
+    order = MODES if interactive else ("prover", "prover", "planner", "verifier")
+    aliases = {str(i): mode for i, mode in enumerate(order, 1)}
+    aliases["researcher"] = "prover"
+    modes = {aliases.get(choice, choice) for choice in choices}
     if modes.difference(MODES):
-        raise ValueError("请选择 1 到 4、身份名称或 all")
+        raise ValueError("请选择 prover、planner、verifier 或 all")
     return modes
 
 
@@ -194,7 +196,10 @@ def login(args):
             print(f"[DEV 测试版 {__version__}] 仅用于预发站，使用独立安装目录。")
         print(f"ProofMesh · 加入团队\nHost  {url}\n")
         try:
-            modes = select_modes(args.install or input(MENU + "\n> ").split())
+            if args.install:
+                modes = select_modes(args.install, interactive=False)
+            else:
+                modes = select_modes(input(MENU + "\n> ").split())
             if not modes:
                 return
         except EOFError:
@@ -205,7 +210,7 @@ def login(args):
             raise ValueError(
                 "--auto-upgrade 与 --no-auto-upgrade 仅适用于包含 verifier 的 --install 安装目标"
             )
-    mapping = {"researcher": "prover", "verifier": "draft_verifier"}
+    mapping = {"verifier": "draft_verifier"}
     roles = {mapping.get(mode, mode) for mode in modes} if install else set(args.role or ["prover"])
     if "trusted_verifier" in roles:
         raise ValueError(VERIFIER_NOTICE)
@@ -242,7 +247,7 @@ def login(args):
         target = source.with_name("client.pyz")
         os.replace(source, target)
         sys.argv[0] = str(target)
-    return finish_install(url, paths, modes, proxy=net.pinned_arg, auto_upgrade=auto_upgrade)
+    return finish_install(url, paths, proxy=net.pinned_arg, auto_upgrade=auto_upgrade)
 
 
 class CredentialMismatchError(ValueError):
@@ -266,7 +271,7 @@ def valid_device(url, path, member, role, expired=None):
         if expired is not None:
             expired[role] = token
         return False
-    # Menu 4 keeps its original credential path after an administrator grants Trust.
+    # The Verifier keeps its original credential path after an administrator grants Trust.
     granted = set(identity.get("roles") or ())
     if identity.get("role"):
         granted.add(identity["role"])
@@ -426,7 +431,7 @@ args：{json.dumps(argv, ensure_ascii=False)}
 ---------------- 复制结束 ----------------""")
 
 
-def finish_install(url, paths, modes, proxy=None, auto_upgrade=None):
+def finish_install(url, paths, proxy=None, auto_upgrade=None):
     failed = False
     agents = {role: path for role, path in paths.items() if role not in VERIFIER_DEVICES}
     for role, path in agents.items():
@@ -440,8 +445,6 @@ def finish_install(url, paths, modes, proxy=None, auto_upgrade=None):
                     raise ValueError(method)
             _ = {tool["name"] for tool in reply["result"]["tools"]}
             print(f"{role} 的 MCP 代理已连通 Host。")
-            if role == "prover" and "researcher" in modes:
-                print("Researcher 与 Prover 共用此连接，研究项目请访问 /api/v4/projects。")
         except HTTPError as exc:
             exc.close()
             print(f"{role} 的 MCP 检查失败（HTTP {exc.code}），请检查网络和设备授权。", file=sys.stderr)
@@ -546,7 +549,7 @@ def add_login(commands):
     roles.add_argument(
         "--install",
         nargs="*",
-        help="install roles: prover researcher planner verifier, or all",
+        help="install roles: prover planner verifier, or all",
     )
     up = parser.add_mutually_exclusive_group()
     up.add_argument(

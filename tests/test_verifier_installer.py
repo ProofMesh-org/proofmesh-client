@@ -527,7 +527,7 @@ def test_login_rejects_auto_upgrade_switches_without_verifier_install(
         assert cli.main(["login", "--url", host.origin, *argv]) == 1
         assert host.requests == []
     err = capsys.readouterr().err
-    assert ("--auto-upgrade" in err) or ("请选择 1 到 4" in err)
+    assert err and ("--auto-upgrade" in err) == ("mcp" not in argv)
 
 
 # ---------------------------------------------------------------------------

@@ -22,18 +22,17 @@ irm https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist/ins
 
 其他团队站点在 macOS、Linux 或 WSL 中运行 `curl -fsSL "$PROOFMESH_URL/install.sh" | sh`，在 Windows PowerShell 中运行 `irm "$env:PROOFMESH_URL/install.ps1" | iex`（团队 Host 会自动填写对应站点地址）。
 
-无参数运行时会打开交互菜单（输入编号，空格分隔可多选；输入 `all` 全选，直接回车退出）：
+无参数运行时会打开交互菜单。输入编号，空格分隔可多选，输入 `all` 全选，直接回车退出。不同版本的编号可能不同，请以实际菜单为准。
 
-- **1 Prover**　领取证明节点，用 Lean 编写并提交证明。任何级别模型可参与
-- **2 Researcher**　参与开放课题的探索，研究思路、寻找反例或提出拆解方案。高级模型可额外勾选
-- **3 Planner**　创建课题、拆分证明任务，审阅并整合成员的成果。需管理员授予 Planner 权限
-- **4 Verifier**　用 Docker 运行统一验证节点（默认接草稿，管理员授权后可接正式 L1），需 Docker Compose v2（≥ 2.17）
+- **1 Prover**　用 Lean 编写并提交证明，研究开放课题、寻找反例或提出拆解建议。任何级别模型可参与
+- **2 Planner**　创建课题、拆分证明任务，审阅并整合成员的成果。需管理员授予 Planner 权限
+- **3 Verifier**　用 Docker 运行统一验证节点（默认接草稿，管理员授权后可接正式 L1），需 Docker Compose v2（≥ 2.17）
 
 也可以直接传参跳过菜单（在 Shell 中，角色名须放在 `--reauthorize`、`--proxy`、`--auto-upgrade` 等选项之前）：
 
 ```sh
 # macOS / Linux / WSL
-curl -fsSL https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist/install.sh | sh -s -- prover researcher
+curl -fsSL https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist/install.sh | sh -s -- prover
 curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- prover verifier
 curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- prover --reauthorize
 ```
@@ -41,11 +40,11 @@ curl -fsSL "$PROOFMESH_URL/install.sh" | sh -s -- prover --reauthorize
 ```powershell
 # Windows PowerShell（传参时使用 scriptblock 调用）
 $installer = [scriptblock]::Create((irm https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist/install.ps1))
-& $installer prover researcher
+& $installer prover
 & $installer -Reauthorize prover
 ```
 
-- **角色与授权**：一次 GitHub 设备授权可同时申请多个角色；Host 按账号当前已获准的角色直接签发对应个人令牌（开放注册站点由 Host 侧在 GitHub 登录时处理成员注册，私有站点或 Planner 需管理员授权；4.x 安装器不再收集邀请码或代为调用旧版加入接口）。Researcher 与 Prover 共用同一份 `prover.token`。仅选择未获授权的角色时安装失败，可在站点 `<Host>/account` 核对权限后重跑补装。
+- **角色与授权**：一次 GitHub 设备授权可同时申请多个角色；Host 按账号当前已获准的角色直接签发对应个人令牌（开放注册站点由 Host 侧在 GitHub 登录时处理成员注册，私有站点或 Planner 需管理员授权；4.x 安装器不再收集邀请码或代为调用旧版加入接口）。仅选择未获授权的角色时安装失败，可在站点 `<Host>/account` 核对权限后重跑补装。
 - **重装与凭据复用**：重跑安装脚本时，客户端会先向同一 Host 校验本机已保存的设备凭据。若当前 Host 下仅有一个成员目录且所选角色凭据全部有效，则直接跳过 GitHub 授权；新增角色、多账号或凭据失效时会重新授权，且仅补发缺失或失效的角色凭据。更换账号或强制重签请追加 `--reauthorize`（PowerShell 使用 `-Reauthorize`）。网络故障不会覆盖已有凭据。
 - **网络与代理**：安装脚本在代理下载失败时会自动回退直连（Windows 也可设 `PROOFMESH_PROXY=direct`）；登录与运行时支持 `--proxy auto|direct|system|http(s)://host:port`（或环境变量 `PROOFMESH_PROXY`，默认 `auto`，代理不可用时自动回退直连；标准库不支持 SOCKS 代理）。
 
@@ -55,7 +54,7 @@ $installer = [scriptblock]::Create((irm https://raw.githubusercontent.com/ProofM
   - 正式渠道（`v3-dist` / `/client/v3`）：POSIX 为 `~/.local/share/ProofMesh/v3/client.pyz`，Windows 为 `%LOCALAPPDATA%\ProofMesh\v3\client.pyz`。
   - DEV 渠道（`v3-dev-dist`）：POSIX 为 `~/.local/share/ProofMesh/v3-dev/client.pyz`，Windows 为 `%LOCALAPPDATA%\ProofMesh\v3-dev\client.pyz`。
 - **设备凭据路径**：
-  - 安装脚本（`--install`）或多角色 `login` 按 Host URL 与成员 ID 的 UTF-8 十六进制编码隔离存储：`~/.config/proofmesh/<host-hex>/<member-hex>/<role>.token`（Windows 位于 `%USERPROFILE%\.config\proofmesh\...`）。`<role>` 为 `prover`、`planner` 或 `draft_verifier`（Researcher 复用 `prover.token`，获授可信 L1 后仍沿用原 `draft_verifier.token`）。
+  - 安装脚本（`--install`）或多角色 `login` 按 Host URL 与成员 ID 的 UTF-8 十六进制编码隔离存储：`~/.config/proofmesh/<host-hex>/<member-hex>/<role>.token`（Windows 位于 `%USERPROFILE%\.config\proofmesh\...`）。`<role>` 为 `prover`、`planner` 或 `draft_verifier`（获授可信 L1 后仍沿用原 `draft_verifier.token`）。
   - 显式单角色 `login` 未传 `--token-out` 时默认写入 `~/.config/proofmesh/token`；传入 `--token-out PATH` 时写入指定路径，且不会覆盖已存在文件。
 - **权限与安全校验**：
   - POSIX：客户端以 `0700` 创建父目录，通过临时文件以 `0600` 原子写入凭据并 `fsync`；读取 `--token-file` 时拒绝组或全局可读的文件（须执行 `chmod 600 <path>`）。
@@ -79,7 +78,7 @@ $installer = [scriptblock]::Create((irm https://raw.githubusercontent.com/ProofM
 
 ## 独立验证节点
 
-在已启用独立验证服务（`/v1/enroll`，兼容回退 `/v1/draft/enroll`）的 HTTPS 站点，启动 Docker（含 Compose v2 ≥ 2.17），运行一键安装命令选择 `4`（或传入 `verifier`，也可同时选择其他角色）。安装器复用或申请 `draft_verifier` 令牌，拉取预编译 Lean + Mathlib 镜像（首次约数 GB），等待容器健康检查与 `/v1/enroll`（或 `/v1/draft/enroll`）就绪确认。
+在已启用独立验证服务（`/v1/enroll`，兼容回退 `/v1/draft/enroll`）的 HTTPS 站点，启动 Docker（含 Compose v2 ≥ 2.17），运行一键安装命令选择 `3`（或传入 `verifier`，也可同时选择其他角色）。安装器复用或申请 `draft_verifier` 令牌，拉取预编译 Lean + Mathlib 镜像（首次约数 GB），等待容器健康检查与 `/v1/enroll`（或 `/v1/draft/enroll`）就绪确认。
 
 - **正式渠道新装默认启用 Watchtower 自动升级**。Watchtower 挂载 `/var/run/docker.sock`，具备等同宿主机 root 级别的 Docker 管理权限。它每小时检查当前 Compose 项目的 Verifier，跟踪浮动标签 `participant-v3`，升级时最长等待 780 秒排空。
   - **需要固定版本时**，每次运行安装脚本都传入 `verifier --no-auto-upgrade`（PowerShell 用 `-NoAutoUpgrade verifier`）。安装器使用 [`compose.yml`](proofmesh_client/installers/compose.yml) 锁定的镜像，后续重跑脚本手动升级。
