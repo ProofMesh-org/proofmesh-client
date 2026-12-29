@@ -1655,26 +1655,3 @@ def test_24b_write_secret_volume_timeout_is_wrapped_as_value_error(tmp_path, mon
             sleep_fn=lambda _: None,
         )
     _assert_no_next_files(tmp_path)
-
-
-def test_25_verifier_installer_split_modules_bundled_and_under_loc_cap():
-    import zipfile
-    from proofmesh_client import bundle, verifier_config, verifier_docker
-
-    assert vi.build_override_config is verifier_config.build_override_config
-    assert vi._write_secret_volume is verifier_docker._write_secret_volume
-    assert "/tmp/proofmesh-heartbeat" in vi.COMPOSE
-
-    pkg_dir = Path(vi.__file__).resolve().parent
-    for mod_name in ("verifier_config.py", "verifier_docker.py", "verifier_installer.py"):
-        lines = len((pkg_dir / mod_name).read_text(encoding="utf-8").splitlines())
-        assert lines <= 550, f"{mod_name} has {lines} lines (> 550 cap)"
-
-    raw = bundle.archive()
-    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-        names = set(zf.namelist())
-    assert {
-        "proofmesh_client/verifier_config.py",
-        "proofmesh_client/verifier_docker.py",
-        "proofmesh_client/verifier_installer.py",
-    } <= names

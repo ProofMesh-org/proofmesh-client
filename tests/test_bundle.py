@@ -47,9 +47,7 @@ def test_zipapp_contains_only_the_client_package(tmp_path):
     assert "proofmesh_client/stdio.py" in names
     assert "proofmesh_client/verifier_installer.py" in names
     assert "proofmesh_client/local_config.py" not in names
-    assert not any(name in ("proofmesh/server.py", "proofmesh/service.py") for name in names)
-    assert not any(name.startswith("proofmesh/") and not name.startswith("proofmesh_client/")
-                   for name in names)
+    assert not any(name.startswith("proofmesh/") for name in names)
 
 
 def test_zipapp_runs_without_site_packages(tmp_path):
