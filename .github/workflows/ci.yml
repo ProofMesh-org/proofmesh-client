@@ -150,7 +150,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/ProofMesh
-          # Match the packaged participant-v3.5.1 template to the Engine v4.4.0 candidate.
+          # Update both static candidate refs and the offline template together (docs/participant-engine-lock.md).
           # Keep engine-smoke on v4.2.1 for backwards compatibility.
           ref: be5bfa6f416122eb76f90b8c0eef2ce00fdc3b7e
           path: engine
@@ -166,8 +166,10 @@ jobs:
       - name: Verify the reviewed Verifier revision matches the Engine manifest
         run: |
           set -euo pipefail
-          pinned=$(jq -er '.verifier.commit' engine/tests/cross_repo/workbenches-v1.json)
-          test "$(git -C independent-verifier rev-parse HEAD)" = "$pinned"
+          pinned=$(git -C independent-verifier rev-parse HEAD)
+          jq -e --arg sha "$pinned" '.verifier.repo == "ProofMesh-org/ProofMesh-Verifier" and .verifier.commit == $sha' \
+            engine/tests/cross_repo/workbenches-v1.json
+          jq -e --arg sha "$pinned" '.verifier == $sha' engine/deploy/production/release.json
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'

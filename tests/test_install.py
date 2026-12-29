@@ -2,6 +2,7 @@ import io
 import itertools
 import json
 import os
+import re
 import secrets
 import shlex
 import subprocess
@@ -14,6 +15,8 @@ import pytest
 
 from proofmesh_client import bundle, cli, device_login
 from fake_host import SETUP_TOKEN
+
+IMAGE = next(line.split()[1] for line in device_login.COMPOSE.splitlines() if line.strip().startswith("image:"))
 
 @pytest.fixture
 def home(monkeypatch, tmp_path):
@@ -268,7 +271,8 @@ def test_verifier_compose_defaults_and_secret_mount(verifier_install, home):
     assert "PM_VERIFY_DRAIN_TIMEOUT_SECS:-750" in base_yml
     assert "read_only: true" in base_yml and "PM_VERIFY_WORKSPACE_LOCK:-/tmp/proofmesh-workspace.lock" in base_yml
     assert all(k not in base_yml for k in ("PM_VERIFY_URL:", "PM_VERIFY_WORKER_TOKEN:", "PM_VERIFY_WORKER_ID:"))
-    assert "participant-v3.5.1" in base_yml and (home / "participant.auto-upgrade.yml").exists()
+    assert re.fullmatch(r"ghcr\.io/proofmesh-org/proofmesh-verifier:participant-v3\.\d+\.\d+", IMAGE)
+    assert IMAGE in base_yml and (home / "participant.auto-upgrade.yml").exists()
     overlay = json.loads((home / "participant.override.yml").read_text())
     verifier = overlay["services"]["verifier"]
     assert "entrypoint" not in verifier and verifier["stop_grace_period"] == "780s"
@@ -423,7 +427,6 @@ def test_installed_console_command_format(home, monkeypatch, capsys, proxy):
         assert f'"--proxy", "{proxy}"' in output.out
 
 def test_device_pat_one_grant_multiple_roles(home, fake_host, capsys):
-    import secrets
     fake_host.device_pats = {role: {"member_id": "m1", "role": role, "token_id": "pat_" + role,
                                     "token": "pmt_" + secrets.token_urlsafe(32)}
                              for role in ("planner", "prover")}
@@ -518,9 +521,7 @@ def test_install_verifier_skips_pull_when_cached_and_redacts_failure_logs(home, 
     monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "draft1", "worker_alias": "draft1", "ready": True})
     def fake_run(argv, **kwargs):
         cmds.append(argv)
-        if argv[:3] == ["docker", "image", "inspect"]:
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        if argv[:2] == ["docker", "run"]:
+        if argv[:3] == ["docker", "image", "inspect"] or argv[:2] == ["docker", "run"]:
             return subprocess.CompletedProcess(argv, 0, "", "")
         if "up" in argv:
             raise subprocess.CalledProcessError(1, argv)
@@ -749,9 +750,7 @@ def test_install_verifier_auto_upgrade_enable_and_disable_cleanup(home, monkeypa
     monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "a" * 64, "worker_alias": "draft-wt1", "ready": True})
     def fake_run(argv, **kwargs):
         cmds.append(argv)
-        if argv[:3] == ["docker", "image", "inspect"]:
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        if argv[:2] == ["docker", "run"]:
+        if argv[:3] == ["docker", "image", "inspect"] or argv[:2] == ["docker", "run"]:
             return subprocess.CompletedProcess(argv, 0, "", "")
         assert "PM_DRAFT_PAT" not in kwargs["env"] and token not in str(argv)
         return subprocess.CompletedProcess(argv, 0, "", "")
@@ -797,7 +796,7 @@ def test_install_verifier_auto_upgrade_enable_and_disable_cleanup(home, monkeypa
     assert rm_idx < up_idx and str(auto_file) in cmds[rm_idx]
     assert "--remove-orphans" in cmds[up_idx] and str(auto_file) not in cmds[up_idx]
     meta = json.loads((home / "participant.json").read_text())
-    assert meta["auto_upgrade"] is False and meta["image"].endswith(":participant-v3.5.1")
+    assert meta["auto_upgrade"] is False and meta["image"] == IMAGE
     assert str(auto_file) not in meta["compose_files"]
 
     # Manual deletion of auto_file before disabling still runs --remove-orphans without rm -sf.
@@ -838,7 +837,7 @@ def test_auto_upgrade_cli_flags_prompt_and_dev_refusal(home, fake_host, monkeypa
         assert seen == [None] and "/var/run/docker.sock" not in capsys.readouterr().out
     # DEV image inside COMPOSE also refuses direct install_verifier(..., auto_upgrade=True).
     monkeypatch.setattr(device_login, "__version__", "4.1.0")
-    monkeypatch.setattr(device_login, "COMPOSE", device_login.COMPOSE.replace("participant-v3.5.1", "participant-v3-dev-" + "0" * 40))
+    monkeypatch.setattr(device_login, "COMPOSE", device_login.COMPOSE.replace(IMAGE.split(":")[1], "participant-v3-dev-" + "0" * 40))
     tok_path = home / "draft_verifier.token"
     device_login.atomic_write(tok_path, "pmt_" + secrets.token_urlsafe(32))
     with pytest.raises(ValueError, match="DEV"):
@@ -895,8 +894,6 @@ def test_install_verifier_preserves_auto_upgrade_on_rerun(home, monkeypatch, cap
     monkeypatch.setattr(device_login, "request", lambda *a, **kw: {"worker_id": "a" * 64, "worker_alias": "draft-keep1", "ready": True})
     def fake_run(argv, **kwargs):
         cmds.append(argv)
-        if argv[:3] == ["docker", "image", "inspect"]:
-            return subprocess.CompletedProcess(argv, 0, "", "")
         return subprocess.CompletedProcess(argv, 0, "", "")
     monkeypatch.setattr(subprocess, "run", fake_run)
     class FakeTTY(io.StringIO):
@@ -956,7 +953,7 @@ def test_install_verifier_preserves_auto_upgrade_on_rerun(home, monkeypatch, cap
     assert any(c[-3:] == ["rm", "-sf", "watchtower"] for c in cmds)
     assert not auto_file.exists()
     meta = json.loads(meta_file.read_text())
-    assert meta["auto_upgrade"] is False and meta["image"].endswith(":participant-v3.5.1")
+    assert meta["auto_upgrade"] is False and meta["image"] == IMAGE
     capsys.readouterr()
 
     # Explicit auto_upgrade=False (--no-auto-upgrade) disables even when auto_file exists.
@@ -967,7 +964,7 @@ def test_install_verifier_preserves_auto_upgrade_on_rerun(home, monkeypatch, cap
     assert any(c[-3:] == ["rm", "-sf", "watchtower"] for c in cmds)
     assert not auto_file.exists()
     meta = json.loads(meta_file.read_text())
-    assert meta["auto_upgrade"] is False and meta["image"].endswith(":participant-v3.5.1")
+    assert meta["auto_upgrade"] is False and meta["image"] == IMAGE
 
     # DEV build never preserves existing auto_file and never prompts.
     device_login.install_verifier("https://example.org", path, auto_upgrade=True)
