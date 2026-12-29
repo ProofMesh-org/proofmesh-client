@@ -1,14 +1,14 @@
 {
   "schema": 1,
-  "client_version": "4.2.1",
+  "client_version": "4.2.2",
   "contract": {
     "min": 1,
     "max": 1
   },
   "files": {
     "client.pyz": {
-      "sha256": "a2f107d818020bc9f6ff1195895435133dfeeb790dd75567c3dbd16eb6ba3955",
-      "size": 46161
+      "sha256": "ef6ea2c38f97d92bc7e61c275f1fa9014c7baeeedbc0d04eea932560c76b249e",
+      "size": 50271
     },
     "install.sh": {
       "sha256": "dc2a0e50c61883ed89591327981a1a12377c86673b35aa61036ee444948fa81f",
