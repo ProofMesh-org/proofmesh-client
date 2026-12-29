@@ -60,14 +60,14 @@ def test_verifier_uses_one_grant_and_only_prover_calls_mcp(home, fake_host, monk
 def test_no_planner_grant_no_activation(home, fake_host, capsys):
     fake_host.device_pats = {}
     with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install", "2"]) == 1
+        assert cli.main(["login", "--url", host.origin, "--install", "3"]) == 1
     assert not any(path in ("/api/github/join", "/auth/github/device/activate") for _, path, _ in host.requests)
     assert not list(home.rglob("*.token"))
     captured = capsys.readouterr()
     assert host.origin + "/account" in captured.out + captured.err
     assert "管理员" in captured.out + captured.err
 
-@pytest.mark.parametrize("args", [["--install", "1", "2"], ["--role", "prover"]])
+@pytest.mark.parametrize("args", [["--install", "1", "3"], ["--role", "prover"]])
 def test_legacy_setup_rejected_without_followup_requests(home, fake_host, capsys, args):
     fake_host.device_pats = None
     with fake_host as host:
@@ -120,9 +120,9 @@ def test_login_never_clobbers_existing_token(home, fake_host):
     assert token.read_text().strip() == original
     assert not any(path.endswith("/activate") for _, path, _ in host.requests)
 
-def test_granted_planner_separate_mcp_and_no_private_values(home, fake_host, capsys):
+def test_legacy_numeric_args_grant_prover_and_planner_without_verifier(home, fake_host, capsys):
     with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install", "1", "2"]) == 0
+        assert cli.main(["login", "--url", host.origin, "--install", "2", "3"]) == 0
     text = capsys.readouterr().out
     assert text.count("复制开始") == 2
     assert "proofmesh-planner" in text
@@ -135,14 +135,14 @@ def test_reinstall_reuses_prover_without_rotation(home, fake_host, capsys):
         assert cli.main(args + ["researcher"]) == 0
         first = next(home.rglob("prover.token"))
         initial = first.read_bytes()
-        assert cli.main(args + ["1", "researcher", "2"]) == 0
+        assert cli.main(args + ["1", "researcher", "3"]) == 0
     assert [data["roles"] for _, path, data in host.requests if path.endswith("/start")] == [["prover"], ["planner"]]
     assert first.read_bytes() == initial
 
 def test_wrong_pat_never_publishes_partial_batch(home, fake_host):
     fake_host.device_pats["prover"]["token"] = "wrong"
     with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install", "1", "2"]) == 1
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 1
     assert not list(home.rglob("*.token"))
 
 def _authorize(monkeypatch, replies, sleep=lambda _: None):
@@ -428,13 +428,13 @@ def test_device_pat_one_grant_multiple_roles(home, fake_host, capsys):
                                     "token": "pmt_" + secrets.token_urlsafe(32)}
                              for role in ("planner", "prover")}
     with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install", "1", "2"]) == 0
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "2", "3"]) == 0
         assert [(path, data) for _, path, data in host.requests if path.startswith("/auth/")] == [
             ("/auth/github/device/start", {"roles": ["planner", "prover"]}),
             ("/auth/github/device/poll", {"device_code": "dev"})]
         for role, device in fake_host.device_pats.items():
             assert next(home.rglob(role + ".token")).read_text().strip() == device["token"]
-        assert cli.main(["login", "--url", host.origin, "--install", "1", "2", "--reauthorize"]) == 0
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "2", "3", "--reauthorize"]) == 0
         assert sum(path.endswith("/revoke") for _, path, _ in host.requests) == 2
     assert "pmt_" not in capsys.readouterr().out
 
@@ -442,7 +442,7 @@ def test_device_pat_reject_mixed_members(home, fake_host):
     fake_host.device_pats = {role: {"member_id": member, "role": role, "token": "pmt_" + role}
                              for role, member in [("prover", "m1"), ("planner", "m2")]}
     with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install", "1", "2"]) == 1
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 1
     assert not list(home.rglob("*.token"))
 
 def test_device_pat_add_role_skips_valid_existing_tokens_without_revoke(home, fake_host, monkeypatch, capsys):
@@ -454,10 +454,10 @@ def test_device_pat_add_role_skips_valid_existing_tokens_without_revoke(home, fa
     monkeypatch.setattr(device_login, "preflight_verifier", lambda url: None)
     monkeypatch.setattr(device_login, "install_verifier", lambda url, path, auto_upgrade=None: None)
     with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install", "verifier"]) == 0
+        assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 0
         initial_verifier = next(home.rglob("draft_verifier.token")).read_bytes()
         host.requests.clear()
-        assert cli.main(["login", "--url", host.origin, "--install", "prover", "verifier"]) == 0
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "4"]) == 0
         starts = [data["roles"] for _, path, data in host.requests if path.endswith("/start")]
         assert starts == [["prover"]]
         assert not any(path.endswith("/revoke") for _, path, _ in host.requests)
@@ -478,7 +478,7 @@ def test_reinstall_after_promotion_keeps_same_verifier_pat(home, fake_host, monk
     monkeypatch.setattr(device_login, "preflight_verifier", lambda url: None)
     monkeypatch.setattr(device_login, "install_verifier", lambda url, path, auto_upgrade=None: None)
     with fake_host as host:
-        args = ["login", "--url", host.origin, "--install", "verifier"]
+        args = ["login", "--url", host.origin, "--install", "4"]
         assert cli.main(args) == 0
         host.device_pats = {"trusted_verifier": dict(device, role="trusted_verifier")}
         host.requests.clear()
@@ -505,7 +505,7 @@ def test_device_pat_partial_reuse_rejects_account_mismatch(home, fake_host, monk
             lambda url, roles: {"status": "approved", "member_id": "m2",
                                 "issued": {"planner": fake_host.device_pats["planner"]}},
         )
-        assert cli.main(["login", "--url", host.origin, "--install", "1", "2"]) == 1
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 1
         monkeypatch.setattr(device_login, "authorize", orig_poll)
     assert "不一致" in capsys.readouterr().err
     assert not list(home.rglob("planner.token"))
@@ -623,7 +623,7 @@ def test_preflight_verifier_checks_env_and_endpoint(monkeypatch, capsys):
 def test_preflight_blocks_before_github_oauth(home, fake_host, monkeypatch, capsys):
     monkeypatch.setattr(device_login, "preflight_verifier", lambda url: (_ for _ in ()).throw(ValueError("未找到 docker")))
     with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install", "verifier"]) == 1
+        assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 1
     assert "未找到 docker" in capsys.readouterr().err
     assert not host.requests
 
@@ -814,27 +814,27 @@ def test_auto_upgrade_cli_flags_prompt_and_dev_refusal(home, fake_host, monkeypa
     monkeypatch.setattr(device_login, "install_verifier", lambda url, path, **kw: seen.append(kw.get("auto_upgrade")))
     with fake_host as host:
         with pytest.raises(SystemExit):
-            cli.main(["login", "--url", host.origin, "--install", "verifier", "--auto-upgrade", "--no-auto-upgrade"])
-        assert cli.main(["login", "--url", host.origin, "--install", "verifier", "--auto-upgrade"]) == 0
-        assert cli.main(["login", "--url", host.origin, "--install", "verifier", "--no-auto-upgrade"]) == 0
+            cli.main(["login", "--url", host.origin, "--install", "4", "--auto-upgrade", "--no-auto-upgrade"])
+        assert cli.main(["login", "--url", host.origin, "--install", "4", "--auto-upgrade"]) == 0
+        assert cli.main(["login", "--url", host.origin, "--install", "4", "--no-auto-upgrade"]) == 0
         assert seen == [True, False]
         # Without explicit flags, login defers interactive prompt & existing-state check to install_verifier.
         seen.clear()
         class FakeTTY(io.StringIO):
             def isatty(self): return True
         monkeypatch.setattr(sys, "stdin", FakeTTY("y\n"))
-        assert cli.main(["login", "--url", host.origin, "--install", "verifier"]) == 0
+        assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 0
         monkeypatch.setattr(sys, "stdin", FakeTTY("\n"))
-        assert cli.main(["login", "--url", host.origin, "--install", "verifier"]) == 0
+        assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 0
         assert seen == [None, None]
         # DEV build refuses --auto-upgrade before OAuth and skips interactive prompt.
         seen.clear()
         host.requests.clear()
         monkeypatch.setattr(device_login, "__version__", "4.1.0.dev0+g0123456789ab")
-        assert cli.main(["login", "--url", host.origin, "--install", "verifier", "--auto-upgrade"]) == 1
+        assert cli.main(["login", "--url", host.origin, "--install", "4", "--auto-upgrade"]) == 1
         assert "DEV" in capsys.readouterr().err and not host.requests
         monkeypatch.setattr(sys, "stdin", FakeTTY("y\n"))
-        assert cli.main(["login", "--url", host.origin, "--install", "verifier"]) == 0
+        assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 0
         assert seen == [None] and "/var/run/docker.sock" not in capsys.readouterr().out
     # DEV image inside COMPOSE also refuses direct install_verifier(..., auto_upgrade=True).
     monkeypatch.setattr(device_login, "__version__", "4.1.0")
@@ -870,14 +870,14 @@ def test_revoked_verifier_pat_rotates_resyncs_volume_and_verifies_new_token(home
     monkeypatch.setattr(device_login, "request", fake_req)
     monkeypatch.setattr(subprocess, "run", fake_run)
     with fake_host as host:
-        assert cli.main(["login", "--url", host.origin, "--install", "verifier"]) == 0
+        assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 0
         tok_file = next(home.rglob("draft_verifier.token"))
         assert tok_file.read_text().strip() == old_tok and synced == [old_tok]
         # Revoke PAT on host and issue rotated PAT.
         fake_host.device_pats["draft_verifier"]["token"] = new_tok
         host.get_results["/api/health"] = (401, {})
         verified.clear()
-        assert cli.main(["login", "--url", host.origin, "--install", "verifier"]) == 0
+        assert cli.main(["login", "--url", host.origin, "--install", "4"]) == 0
         assert tok_file.read_text().strip() == new_tok
         assert synced == [old_tok, new_tok]
         assert verified == [new_tok, new_tok]

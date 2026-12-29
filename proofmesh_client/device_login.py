@@ -162,14 +162,16 @@ def authorize(url, roles):
     raise ValueError("授权码已过期，请重试")
 
 
-def select_modes(choices):
+def select_modes(choices, *, interactive=True):
     if choices == ["all"]:
         return set(MODES)
-    aliases = {str(i): mode for i, mode in enumerate(MODES, 1)}
+    # Old scripts pass 3 for Planner. Never turn that into a Docker install.
+    order = MODES if interactive else ("prover", "prover", "planner", "verifier")
+    aliases = {str(i): mode for i, mode in enumerate(order, 1)}
     aliases["researcher"] = "prover"
     modes = {aliases.get(choice, choice) for choice in choices}
     if modes.difference(MODES):
-        raise ValueError("请选择 1 到 3、身份名称或 all")
+        raise ValueError("请选择 prover、planner、verifier 或 all")
     return modes
 
 
@@ -194,7 +196,10 @@ def login(args):
             print(f"[DEV 测试版 {__version__}] 仅用于预发站，使用独立安装目录。")
         print(f"ProofMesh · 加入团队\nHost  {url}\n")
         try:
-            modes = select_modes(args.install or input(MENU + "\n> ").split())
+            if args.install:
+                modes = select_modes(args.install, interactive=False)
+            else:
+                modes = select_modes(input(MENU + "\n> ").split())
             if not modes:
                 return
         except EOFError:

@@ -75,7 +75,7 @@ Windows PowerShell（省略末尾角色参数可打开角色多选菜单）：
 
 ### 成员侧升级
 
-新版安装菜单依次为 1 Prover、2 Planner、3 Verifier。旧菜单的 2 和 3 分别用于研究和规划，4 用于验证。升级或回滚时，脚本请使用角色名 `prover`、`planner`、`verifier`，避免编号变化导致误选。旧安装参数 `researcher` 仍按 `prover` 处理，沿用原凭据和权限。
+新版安装菜单依次为 1 Prover、2 Planner、3 Verifier。只有交互菜单重新编号。为兼容旧脚本，显式安装参数 1 和 2 仍指向 Prover，3 指向 Planner，4 指向 Verifier。跨版本脚本请使用角色名 `prover`、`planner`、`verifier`，避免编号变化导致误选。旧安装参数 `researcher` 仍按 `prover` 处理，沿用原凭据和权限。
 
 - **推荐方式**：重新运行 [README](../README.md#快速接入) 的安装脚本。脚本自动校验 `client.pyz.sha256`、复用有效凭据并原子替换 `client.pyz`；如安装了 Verifier，会按事务方式拉取/重建容器并等待健康检查，随后自行重启使用 MCP 的 Agent。
 - **离线/手动替换 `client.pyz`**：从同一渠道下载 `client.pyz` 与 `client.pyz.sha256`，核对 SHA-256 一致后再替换目标路径中的 `client.pyz` 并重启 Agent。
