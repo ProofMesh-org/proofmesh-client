@@ -33,6 +33,14 @@ Host 侧 v4 身份迁移与成员公告以 [ProofMesh 成员接入与 v4 升级]
   3. 重跑安装器时会按同一 Host 校验已有设备凭据，单账号且所选角色均有效时自动跳过登录，更换账号使用 `--reauthorize`（PowerShell 使用 `-Reauthorize`）。客户端不会自动向其他站点发送旧版令牌或显式单角色 `login` 产生的独立文件。
   4. 将 Agent 配置中的 `mcp PROFILE` 替换为终端输出的 `mcp --url ... --token-file ...`，启动 Agent 核对 `initialize`、`tools/list` 与身份；确认无误后再按原平台方式清理旧 systemd 服务、计划任务、keyring、DPAPI、profile 和组件账本。
 
+### 重新授权和中断恢复
+
+普通安装发现已保存的 PAT 与成员或角色不符时会停止。核对账号和站点后，使用安装器的 `--reauthorize`（PowerShell 使用 `-Reauthorize`）重新授权。已验证有效的角色会保留原凭据。独立的 `--token-out` 文件仍须选择新路径。
+
+替换时客户端先将旧文件移到同目录的 `.<文件名>.conflict-*`，核验后再发布新文件。多角色写入失败会尝试逆序回滚。进程中途退出可能留下冲突副本或部分已更新的文件，持有旧文件写入句柄的程序仍能继续写入。
+
+恢复前先停止相关安装器和写入程序。将冲突副本视为私密凭据，勿打印或上传。仅当原路径空缺、能确认唯一副本的来源且它是私有普通文件时，才将其移回原名，避免覆盖已有文件。POSIX 上确认权限为 `600`。如原路径已被占用或副本来源不明，保留各版本并在账号页核对、撤销不再使用的凭据，再重新授权。Windows 上请保留目录中的 `.proofmesh.lock`。
+
 ### 相对 2.x 的命令变化
 
 - `install`、`register`、`run`、`clients`、`connect`、`upgrade`、`--restart` 和自动卸载退出；客户端仅保留 `login`、`doctor`、`api`、`mcp` 四条命令，并输出标准启动参数由用户或其 Agent 注册。

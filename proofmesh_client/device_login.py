@@ -19,7 +19,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
 from . import __version__, network, stdio, verifier_installer
-from .util import atomic_write
+from .util import atomic_write, commit_credential_files
 from .validation import validate_host_url
 from .verifier_installer import (
     AUTO_IMAGE,
@@ -245,6 +245,14 @@ def login(args):
     return finish_install(url, paths, modes, proxy=net.pinned_arg, auto_upgrade=auto_upgrade)
 
 
+class CredentialMismatchError(ValueError):
+    """Saved token is accepted by Host, but its identity does not match (member, role)."""
+
+    def __init__(self, path, token):
+        super().__init__(f"{path} 与当前身份不匹配，请使用 --reauthorize 重新授权")
+        self.token = token
+
+
 def valid_device(url, path, member, role, expired=None):
     if path.is_symlink():
         raise ValueError(f"拒绝使用符号链接 {path}")
@@ -268,7 +276,7 @@ def valid_device(url, path, member, role, expired=None):
         or identity.get("member_id") != member
         or not (role in granted or promoted)
     ):
-        raise ValueError(f"{path} 与当前身份不匹配")
+        raise CredentialMismatchError(path, token)
     return True
 
 
@@ -290,7 +298,7 @@ def device_paths(args, url, install, roles):
                 reused = {
                     role: p
                     for role in sorted(roles)
-                    if (p := folder / (role + ".token")).is_file()
+                    if ((p := folder / (role + ".token")).is_symlink() or p.is_file())
                     and valid_device(url, p, cached_member, role)
                 }
                 if len(reused) == len(roles):
@@ -328,42 +336,49 @@ def device_paths(args, url, install, roles):
     roles = request_roles & allowed
     if not roles and not reused:
         raise ValueError("未接入任何身份")
-    if install or len(roles) > 1:
+    managed = install or len(roles) > 1
+    if managed:
         root = host / member.encode().hex()
         if root.is_symlink():
             raise ValueError(f"拒绝使用符号链接 {root}")
-    paths, pending, expired = dict(reused), [], {}
+    paths, pending, keep_existing, expired = dict(reused), [], [], {}
     for role in sorted(roles):
-        filename = role + ".token" if install or len(roles) > 1 else "token"
+        filename = role + ".token" if managed else "token"
         path = (args.token_out or root / filename).expanduser().absolute()
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         paths[role] = path
-        if path.is_symlink() or (path.exists() and not install):
-            raise ValueError(f"{path} 已存在，请另选路径")
-        if path.exists() and valid_device(url, path, member, role, expired):
-            extra = issued[role]
-            revoke_path = "/api/me/tokens/" + quote(extra["token_id"], safe="") + "/revoke"
-            request(url, revoke_path, extra["token"], b"{}")
-            continue
-        pending.append(role)
-    if pending:
-        for role in pending:
-            device = issued[role]
-            if (
-                device["role"] != role
-                or device.get("member_id") != member
-                or not device["token"].startswith("pmt_")
-            ):
-                raise ValueError("Host 返回的设备凭据不匹配")
-        for role in pending:
+        if path.is_symlink():
+            raise ValueError(f"拒绝使用符号链接 {path}")
+        if path.exists():
+            if not install:
+                raise ValueError(f"{path} 已存在，请另选路径")
             try:
-                if role in expired and stdio.read_token_file(paths[role]) != expired[role]:
-                    raise ValueError("凭据文件已变化，请重新运行安装脚本")
-                atomic_write(paths[role], issued[role]["token"] + "\n", replace=role in expired)
-            except OSError as exc:
-                raise ValueError(
-                    f"设备已授权但无法写入 {paths[role]}，请核对设备并重新授权"
-                ) from exc
+                is_valid = valid_device(url, path, member, role, expired)
+            except CredentialMismatchError as exc:
+                if not args.reauthorize:
+                    raise
+                expired[role] = exc.token
+                is_valid = False
+            if is_valid:
+                keep_existing.append(role)
+                continue
+        pending.append(role)
+    for role in sorted(roles):
+        device = issued[role]
+        if (
+            device["role"] != role
+            or device.get("member_id") != member
+            or not isinstance(device.get("token"), str)
+            or not device["token"].startswith("pmt_")
+        ):
+            raise ValueError("Host 返回的设备凭据不匹配")
+    for role in keep_existing:
+        extra = issued[role]
+        revoke_path = "/api/me/tokens/" + quote(extra["token_id"], safe="") + "/revoke"
+        request(url, revoke_path, extra["token"], b"{}")
+    if pending:
+        commit_credential_files(
+            paths, pending, {role: issued[role]["token"] for role in pending}, expired, managed=managed
+        )
         if install:
             print(
                 f"已通过 GitHub 授权并签发凭据（成员 {member}：{', '.join(pending)}）。",

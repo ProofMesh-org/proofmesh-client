@@ -36,6 +36,7 @@ class FakeHost:
         self.get_results = {}
         self.requests = []
         self.mcp_calls = []
+        self.mcp_auth = []
         self.ping_headers = []
         self.ping_replies = repeat((200, {}))
         self._server = None
@@ -160,6 +161,7 @@ class FakeHost:
                         return self._send(200, {"worker_id": "draft1", "worker_alias": "draft-1234567890ab", "ready": True})
                     return self._send(401, {"error": "credential required"})
                 if path == "/mcp":
+                    owner.mcp_auth.append(self.headers.get("Authorization"))
                     if not self._authorized():
                         return self._send(401, {"error": "credential required"})
                     if owner.mode == "rate_limit":
