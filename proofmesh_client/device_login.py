@@ -356,6 +356,9 @@ def device_paths(args, url, install, roles):
             except CredentialMismatchError as exc:
                 if not args.reauthorize:
                     raise
+                # A valid token for another role may still be the user's
+                # working credential. Snapshot it for an atomic replacement,
+                # but never revoke it as part of this role's reauthorization.
                 expired[role] = exc.token
                 is_valid = False
             if is_valid:

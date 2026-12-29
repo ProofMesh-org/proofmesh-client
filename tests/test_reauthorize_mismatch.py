@@ -52,6 +52,24 @@ def _assert_no_token_leak(capsys):
     return captured
 
 
+def test_issue_87_plain_rejects_and_reauthorize_self_heals_without_revoking_prover(home, fake_host, capsys):
+    with fake_host as host:
+        assert cli.main(["login", "--url", host.origin, "--install", "1", "3"]) == 0
+        planner_path = _token_path(home, host.origin, "m1", "planner")
+        prover_path = _token_path(home, host.origin, "m1", "prover")
+        prover_bytes = prover_path.read_bytes()
+        device_login.atomic_write(planner_path, prover_bytes)
+        host.requests.clear(); host.mcp_auth.clear()
+        assert cli.main(["login", "--url", host.origin, "--install", "3"]) == 1
+        captured = _assert_no_token_leak(capsys); assert "不匹配" in captured.err and "--reauthorize" in captured.err
+        assert planner_path.read_bytes() == prover_bytes and prover_path.read_bytes() == prover_bytes
+        assert not any(path == "/auth/github/device/start" for _, path, _ in host.requests); host.requests.clear()
+        assert cli.main(["login", "--url", host.origin, "--install", "3", "--reauthorize"]) == 0; _assert_no_token_leak(capsys)
+        assert planner_path.read_text(encoding="utf-8").strip() == "pmt_planner"
+        assert prover_path.read_bytes() == prover_bytes and any(path == "/auth/github/device/start" for _, path, _ in host.requests)
+        assert not any(path.endswith("/pat_prover/revoke") for _, path, _ in host.requests); assert host.mcp_auth == ["Bearer pmt_planner"] * 2
+
+
 @pytest.mark.parametrize("case", ["wrong_role", "wrong_member", "health_not_ok"])
 def test_reauthorize_replaces_mismatched_pat(home, fake_host, capsys, case):
     fake_host.device_pats["planner"]["token"] = "pmt_new_planner"
