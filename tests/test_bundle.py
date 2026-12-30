@@ -5,6 +5,8 @@ import re
 import subprocess
 import sys
 import zipfile
+from pathlib import Path
+
 import pytest
 
 from proofmesh_client import __version__
@@ -31,6 +33,11 @@ def test_bundle_is_deterministic_and_matches_manifest(tmp_path, origin):
     second = bundle.build(tmp_path / "two", production_origin=origin)
     assert (tmp_path / "one/client.pyz").read_bytes() == (tmp_path / "two/client.pyz").read_bytes()
     assert second == first
+    with zipfile.ZipFile(tmp_path / "one/client.pyz") as archive:
+        for name in ("install.sh", "install.ps1"):
+            assert archive.read("proofmesh_client/installers/" + name) == (tmp_path / "one" / name).read_bytes()
+        compose = Path("proofmesh_client/installers/compose.yml")
+        assert archive.read(compose.as_posix()) == compose.read_bytes().replace(b"\r\n", b"\n")
     assert (tmp_path / "one" / "client.pyz.sha256").read_text().strip() == first["files"]["client.pyz"]["sha256"]
     for name in first["files"]:
         data = (tmp_path / "one" / name).read_bytes()

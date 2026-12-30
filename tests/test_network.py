@@ -72,20 +72,27 @@ def forwarding_proxy_server():
         yield origin, hits
 
 @pytest.fixture
-def http_proxy_status_server():
-    state = {"status": 407, "seen": []}
+def http_proxy_status_server(monkeypatch):
+    monkeypatch.setenv("no_proxy", "localhost")
+    monkeypatch.setattr(network, "resolve_ips", lambda url: ([], "offline"))
+    state = {"status": 407, "seen": [], "host_auth": []}
 
     class Handler(BaseHTTPRequestHandler):
         log_message = lambda *_args: None
 
         def do_GET(self):
+            state["host_auth"].append(self.headers.get("Authorization"))
             state["seen"].append((self.path, self.headers.get("Proxy-Authorization")))
             self.send_response(state["status"])
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        do_CONNECT = do_GET
+
     with _serve(Handler) as origin:
         yield state, f"http://user:proxy-secret@{origin.removeprefix('http://')}"
+
+
 def _assert_proxy_request(state):
     assert state["seen"] and state["seen"][0][0] == "http://host.invalid/api/web/bootstrap"
     assert state["seen"][0][1]
@@ -212,6 +219,31 @@ def test_explicit_proxy_failure_preserves_actionable_redacted_diagnostic(http_pr
     _assert_proxy_request(state)
     assert "HTTP 407" in message and "proxy-secret" not in message and "user:" not in message
     assert "doctor --url http://host.invalid" in message
+
+def test_doctor_reports_proxy_connect_failure_without_credentials(http_proxy_status_server, capsys):
+    state, proxy_url = http_proxy_status_server
+    url = "https://host.invalid"
+    assert cli.main(["doctor", "--url", url, "--proxy", proxy_url, "--token", "pmt_example"]) == 1
+    output = capsys.readouterr()
+    assert "407" in output.err and f"doctor --url {url}" in output.err
+    assert not any(state["host_auth"])
+    assert state["seen"] and all(path == "host.invalid:443" and auth for path, auth in state["seen"])
+    for secret in ("user:", "proxy-secret", "pmt_example", state["seen"][0][1]):
+        assert secret not in output.out + output.err
+
+
+def test_explicit_proxy_success_redacts_terminal_output(http_proxy_status_server):
+    state, proxy_url = http_proxy_status_server
+    state["status"] = 200
+    output = io.StringIO()
+    selection = network.preflight_and_select(
+        "http://host.invalid", proxy_url, always_probe=True, stream=output, timeout=2
+    )
+    _assert_proxy_request(state)
+    assert selection.proxy_url == proxy_url
+    assert "http://***@" in output.getvalue()
+    assert "user:" not in output.getvalue() and "proxy-secret" not in output.getvalue()
+
 
 def test_login_install_persists_direct_proxy_into_mcp_config_after_fallback(tmp_path, fake_host, bad_proxy_server, monkeypatch, capsys):
     for key in ("HOME", "USERPROFILE", "LOCALAPPDATA"):
