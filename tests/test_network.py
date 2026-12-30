@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import secrets
 import socket
 import ssl
 import subprocess
@@ -112,6 +113,56 @@ def test_validate_proxy_mode_and_redaction(monkeypatch):
             network.validate_proxy_mode(bad)
     assert network.redact_proxy("http://alice:supersecret@127.0.0.1:7890") == "http://***@127.0.0.1:7890"
     assert "supersecret" not in network.redact_proxy("http://alice:supersecret@127.0.0.1:7890")
+
+@pytest.mark.parametrize("raw, expected", [
+    ("http://user:pass@proxy:8080", "http://***@proxy:8080"),
+    ("user:pass@proxy:8080", "***@proxy:8080"),
+    ("user:pass@[::1]:8080", "***@[::1]:8080"),
+    ("user:p@ss:word@proxy:8080", "***@proxy:8080"),
+    ("proxy:8080", "proxy:8080"),
+    ("  https://proxy:8080/private?token=secret#fragment  ", "https://proxy:8080"),
+    ("http://user:pass@[::1]/secret", "http://***@[::1]"),
+])
+def test_redact_proxy_displays_only_endpoint(raw, expected):
+    assert network.redact_proxy(raw) == expected
+
+
+@pytest.mark.parametrize("raw", [
+    "user:secret@",
+    "user:secret@:8080",
+    "user:secret@[::1",
+    "user:secret@proxy:bad",
+    "user:secret@proxy:",
+    "user:secret@proxy..example",
+    "http://user:secret@proxy:65536",
+    "http://user:secret@bad host",
+    "user:secret@proxy\n",
+    "user:secret@proxy\x00",
+    "user:secret@proxy\\other",
+    "user:1234/path@proxy",
+    "http://secret?part@proxy",
+    "bad_scheme://user:secret@proxy",
+])
+def test_redact_proxy_fails_closed(raw):
+    assert network.redact_proxy(raw) == "<redacted-proxy>"
+
+
+def test_malformed_proxy_exceptions_do_not_echo_credentials(monkeypatch, capsys):
+    # urllib includes the entire proxy in its "no authority" ValueError.
+    proxy = "user:/secret@127.0.0.1:8080"
+    monkeypatch.setenv("https_proxy", proxy)
+    monkeypatch.setenv("no_proxy", "localhost")
+    url = "https://127.0.0.1"
+    assert cli.main(["doctor", "--url", url, "--proxy", "system"]) == 1
+    doctor = capsys.readouterr()
+    message = network.format_network_error(ValueError(repr(proxy)), url, active_mode="system")
+    for output in (doctor.out, doctor.err, message):
+        assert "secret" not in output and "<redacted-proxy>" in output
+
+    with pytest.raises(ValueError) as exc:
+        network.validate_proxy_mode("http://user:pass@[secret]:8080")
+    assert "secret" not in str(exc.value)
+
 
 def test_resolve_ips_times_out_without_blocking(monkeypatch):
     release = threading.Event()
@@ -230,6 +281,38 @@ def test_doctor_reports_proxy_connect_failure_without_credentials(http_proxy_sta
     assert state["seen"] and all(path == "host.invalid:443" and auth for path, auth in state["seen"])
     for secret in ("user:", "proxy-secret", "pmt_example", state["seen"][0][1]):
         assert secret not in output.out + output.err
+
+
+@pytest.mark.parametrize("status", [407, 502])
+def test_bare_proxy_connect_failure_redacts_doctor_and_stdio(
+    http_proxy_status_server, status, monkeypatch, capsys
+):
+    state, proxy_url = http_proxy_status_server
+    state["status"] = status
+    endpoint = proxy_url.rsplit("@", 1)[1]
+    secret = secrets.token_hex(16)
+    monkeypatch.delenv("https_proxy", raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", f"user:{secret}@{endpoint}")
+    args = ["--url", "https://host.invalid", "--proxy", "system", "--token", ""]
+
+    assert cli.main(["doctor", *args]) == 1
+    doctor = capsys.readouterr()
+    assert len(state["seen"]) == 1
+
+    request = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    proc = subprocess.run(
+        [sys.executable, "-m", stdio.__name__, *args],
+        cwd=Path(__file__).resolve().parents[1], input=json.dumps(request) + "\n",
+        capture_output=True, encoding="utf-8", timeout=10, check=True,
+    )
+    reply = json.loads(proc.stdout)
+    assert reply["id"] == 1 and reply["error"]["code"] == -32603
+    assert len(state["seen"]) == 2
+    assert all(path == "host.invalid:443" and auth for path, auth in state["seen"])
+    for output in (doctor.out, doctor.err, proc.stderr, reply["error"]["message"]):
+        assert str(status) in output and f"***@{endpoint}" in output
+    for value in (secret, "user:", state["seen"][0][1]):
+        assert value not in doctor.out + doctor.err + proc.stderr + proc.stdout
 
 
 def test_explicit_proxy_success_redacts_terminal_output(http_proxy_status_server):

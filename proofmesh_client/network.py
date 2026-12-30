@@ -3,6 +3,7 @@
 import errno
 import os
 import queue
+import re
 import socket
 import ssl
 import sys
@@ -13,11 +14,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 from .http_transport import build_opener
 
 PROXY_MODES = ("auto", "direct", "system")
+REDACTED_PROXY = "<redacted-proxy>"
 PROBE_TIMEOUT = 6.0
 DNS_TIMEOUT_S = 10
 SOCKS_SCHEMES = ("socks", "socks4", "socks4a", "socks5", "socks5h")
@@ -55,23 +57,38 @@ def origin_of(url):
 
 
 def is_socks_proxy(proxy_url):
-    if not proxy_url:
-        return False
-    scheme = urlsplit(proxy_url).scheme.lower()
-    return scheme in SOCKS_SCHEMES or proxy_url.lower().startswith("socks")
+    # Avoid parsing an untrusted authority just to inspect the SOCKS prefix.
+    return bool(proxy_url and proxy_url.lstrip().lower().startswith("socks"))
 
 
 def redact_proxy(proxy_url):
-    if not proxy_url:
+    """Display only the endpoint of a proxy URL or a bare urllib authority."""
+    if proxy_url is None:
         return ""
-    parts = urlsplit(proxy_url)
-    if parts.username is None and parts.password is None:
-        return proxy_url
-    host = parts.hostname or ""
+    raw = proxy_url.strip()
+    if not proxy_url.isprintable() or " " in raw:
+        return REDACTED_PROXY
+    has_scheme = "://" in raw
+    try:
+        parts = urlsplit(raw if has_scheme else "//" + raw)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return REDACTED_PROXY
+    if not host or (has_scheme and not parts.scheme):
+        return REDACTED_PROXY
+    # A delimiter in userinfo can make urlsplit mistake credentials for a host.
+    if raw.count("@") != parts.netloc.count("@"):
+        return REDACTED_PROXY
+    endpoint = parts.netloc.rpartition("@")[2]
+    if ".." in host or not re.fullmatch(
+        r"(?:[a-zA-Z0-9_][a-zA-Z0-9._-]*|\[[0-9a-fA-F:.]+\])(?::[0-9]+)?", endpoint
+    ):
+        return REDACTED_PROXY
     if ":" in host:
         host = f"[{host}]"
-    netloc = f"***@{host}" + (f":{parts.port}" if parts.port is not None else "")
-    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    scheme = f"{parts.scheme}://" if has_scheme else ""
+    mask = "***@" if "@" in parts.netloc else ""
+    return f"{scheme}{mask}{host}" + (f":{port}" if port is not None else "")
 
 
 def validate_proxy_mode(value):
@@ -84,7 +101,10 @@ def validate_proxy_mode(value):
     lower = mode.lower()
     if lower in PROXY_MODES:
         return lower
-    parts = urlsplit(mode)
+    try:
+        parts = urlsplit(mode)
+    except ValueError:
+        raise ValueError(f"Invalid proxy URL ({REDACTED_PROXY})") from None
     if parts.scheme.lower() in SOCKS_SCHEMES:
         raise ValueError(
             f"不支持 SOCKS 代理 ({redact_proxy(mode)})：Python 标准库仅支持 HTTP(S) 代理；"
@@ -147,6 +167,9 @@ def resolve_ips(url):
 
 def describe_network_error(exc, url, proxy=None):
     reason = exc.reason if isinstance(exc, URLError) else exc
+    # urllib exceptions can quote an entire malformed proxy, including userinfo.
+    if proxy and redact_proxy(proxy) == REDACTED_PROXY:
+        return f"代理连接失败 ({type(reason).__name__})"
     winerr = getattr(reason, "winerror", None)
     errnum = getattr(reason, "errno", None)
     text = str(reason)
@@ -196,7 +219,9 @@ def probe_host(url, *, route, proxy_url=None, extra_handlers=(), timeout=PROBE_T
         if route != "direct" and code in (407, 502, 503, 504):
             return ProbeResult(False, route, proxy_url, code, elapsed, f"代理返回 HTTP {code}")
         return ProbeResult(True, route, proxy_url, code, elapsed)
-    except (URLError, TimeoutError, OSError, HTTPException) as exc:
+    except (URLError, TimeoutError, OSError, HTTPException, ValueError) as exc:
+        if isinstance(exc, ValueError) and not proxy_url:
+            raise
         elapsed = int((time.monotonic() - started) * 1000)
         return ProbeResult(False, route, proxy_url, None, elapsed, describe_network_error(exc, url, proxy_url))
 
