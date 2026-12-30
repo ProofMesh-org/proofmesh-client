@@ -108,7 +108,7 @@ def check_file(path, data):
         name = path.removeprefix(PACKAGE + "/")
         if name in INSTALLERS:
             return
-        if not name.endswith(".py") or Path(name).name in {"worker.py", "pm_worker.py"}:
+        if name.startswith("installers/") or not name.endswith(".py") or Path(name).name in {"worker.py", "pm_worker.py"}:
             yield "unexpected client asset or Worker code"
         else:
             yield from check_module(name, data)
