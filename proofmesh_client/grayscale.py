@@ -14,28 +14,67 @@ PMEV_MODULE_SOFT_WARN_BYTES = 512 * 1024             # 512 KiB (524,288 B)
 PMEV_TOTAL_MODULES_MAX_BYTES = 16 * 1024 * 1024      # 16 MiB (16,777,216 B)
 PMEV_DEFINITIONS_BUDGET_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB (2,097,152 B)
 
+# Keep in exact sync with pm-host `pmev_dag.rs::RESERVED_ROOTS` and `pmev-scheduler`.
+RESERVED_ROOTS = frozenset({
+    "aesop",
+    "all",
+    "batteries",
+    "cli",
+    "conjectures",
+    "importgraph",
+    "init",
+    "lake",
+    "lean",
+    "leansearchclient",
+    "lib",
+    "main",
+    "mathlib",
+    "new",
+    "pmanchor",
+    "pmseal",
+    "plausible",
+    "proofmesh",
+    "proofwidgets",
+    "qq",
+    "researchsupport",
+    "statements",
+    "std",
+})
+WINDOWS_DEVICE_SEGMENTS = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{d}" for d in range(10)}
+    | {f"lpt{d}" for d in range(10)}
+)
+_KERNEL_AXIOMS = frozenset({"Classical.choice", "Quot.sound", "propext"})
+
 _SKIP_DIRS = frozenset({".git", ".lake", ".github", "__pycache__", "build"})
-_MODULE_SEGMENT_RE = re.compile(r"^(?:[A-Za-z_\u0080-\uffff][A-Za-z0-9_'\u0080-\uffff]*|«[^»\r\n]+»)$")
+_MODULE_SEGMENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+_CONST_SEGMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*$")
 _OUTER_TOKEN_RE = re.compile(r'--[^\n]*|/-|"(?:\\.|[^"\\])*"')
 _BLOCK_COMMENT_RE = re.compile(r"/-|-/")
 _HEADER_PRELUDE_RE = re.compile(r"\s*prelude\b")
-_HEADER_IMPORT_RE = re.compile(r"\s*(?:(?:public|meta)\s+)*import\s+(?:all\s+)?([^\s;]+)")
+_FORBIDDEN_IMPORT_MOD_RE = re.compile(r"^[ \t]*(?:public|meta)\s+import\b")
 _MIDFILE_IMPORT_RE = re.compile(r"(?m)^[ \t]*(?:(?:public|meta)\s+)*import\b")
-_DEF_DECL_RE = re.compile(
-    r"(?m)^[ \t]*(?:@\[[^\]\n]*\]\s*)*"
-    r"(?:(?:private|protected|noncomputable|partial|unsafe|scoped|local)\s+)*"
-    r"(?:def|abbrev|structure|inductive|class|instance)\b"
+_DECL_TOKEN_RE = re.compile(
+    r"\n|@\[|[()\[\]{}⦃⦄]|:=|[A-Za-z_][A-Za-z0-9_'!?.]*|[^\s()\[\]{}⦃⦄:@A-Za-z_]+|[@:]"
 )
-_THEOREM_DECL_RE = re.compile(
-    r"(?m)^[ \t]*(?:@\[[^\]\n]*\]\s*)*"
-    r"(?:(?:private|protected|noncomputable)\s+)*"
-    r"(theorem)\s+\S+"
-)
-_TOP_DECL_BOUNDARY_RE = re.compile(
-    r"(?m)^[ \t]*(?:@\[[^\]\n]*\]\s*)*"
-    r"(?:(?:private|protected|noncomputable|partial|unsafe|scoped|local)\s+)*"
-    r"(?:theorem|lemma|def|abbrev|structure|inductive|class|instance|axiom|opaque|example|namespace|section|end)\b"
-)
+_DECL_MODIFIERS = frozenset({
+    "noncomputable",
+    "private",
+    "protected",
+    "scoped",
+    "local",
+    "partial",
+    "unsafe",
+})
+_DEF_KEYWORDS = frozenset({
+    "def",
+    "abbrev",
+    "structure",
+    "inductive",
+    "class",
+    "instance",
+})
 _OPEN_BRACKETS = frozenset("([{⦃")
 _CLOSE_BRACKETS = frozenset(")]}⦄")
 
@@ -49,10 +88,74 @@ class SubmissionValidationError(ValueError):
         self.details = details
 
 
-def _valid_module_name(name):
-    if not isinstance(name, str) or not name or name.startswith(".") or name.endswith("."):
+def is_windows_device_segment(segment):
+    return isinstance(segment, str) and segment.lower() in WINDOWS_DEVICE_SEGMENTS
+
+
+def is_valid_module_identifier(name):
+    """Match pm-host `pmev_dag.rs::is_valid_module_identifier` strictly."""
+    if not isinstance(name, str) or not name or len(name) > 256 or not name.isascii():
         return False
-    return all(_MODULE_SEGMENT_RE.fullmatch(part) for part in name.split("."))
+    parts = name.split(".")
+    return all(
+        bool(_MODULE_SEGMENT_RE.fullmatch(part)) and not is_windows_device_segment(part)
+        for part in parts
+    )
+
+
+def _validate_user_module_name(name, *, index=None):
+    extra = {"index": index} if index is not None else {}
+    if not isinstance(name, str) or not name:
+        raise SubmissionValidationError(
+            f"缺少合法的 module_name：{name!r}",
+            error_code="invalid_module_name",
+            **extra,
+        )
+    parts = name.split(".")
+    for part in parts:
+        if is_windows_device_segment(part):
+            raise SubmissionValidationError(
+                f"模块名 {name!r} 包含 Windows 保留设备名分段 {part!r}",
+                error_code="windows_reserved_module_name",
+                module_name=name,
+                segment=part,
+                **extra,
+            )
+    if not is_valid_module_identifier(name):
+        raise SubmissionValidationError(
+            f"模块名 {name!r} 非法（每段须为 ASCII 标识符 ^[A-Za-z][A-Za-z0-9_]*$ 且总长 <= 256）",
+            error_code="invalid_module_name",
+            module_name=name,
+            **extra,
+        )
+    first_root = parts[0].lower()
+    if first_root in RESERVED_ROOTS:
+        raise SubmissionValidationError(
+            f"模块名 {name!r} 使用了系统保留根命名空间 {first_root!r}",
+            error_code="reserved_module_root",
+            module_name=name,
+            reserved_root=first_root,
+            **extra,
+        )
+
+
+def _validate_import_module_name(target, *, module_name=None):
+    ctx = f"模块 {module_name} 的 " if module_name else ""
+    if not is_valid_module_identifier(target):
+        raise SubmissionValidationError(
+            f"{ctx}import 模块名非法：{target!r}",
+            error_code="invalid_import",
+            imported_module=target,
+            **({"module_name": module_name} if module_name else {}),
+        )
+    first_root = target.split(".", 1)[0].lower()
+    if first_root in ("lake", "all"):
+        raise SubmissionValidationError(
+            f"{ctx}Mode-M 禁止导入保留模块 {target!r}",
+            error_code="invalid_import",
+            imported_module=target,
+            **({"module_name": module_name} if module_name else {}),
+        )
 
 
 def derive_module_name(rel_path):
@@ -78,13 +181,27 @@ def derive_module_name(rel_path):
             path=str(rel_path),
         )
     for part in parts:
-        if not _MODULE_SEGMENT_RE.fullmatch(part):
+        if is_windows_device_segment(part):
             raise SubmissionValidationError(
-                f"路径分段 {part!r} 不是合法的 Lean 模块标识符（来自 {rel_path}）",
+                f"路径分段 {part!r} 为 Windows 保留设备名（来自 {rel_path}）",
+                error_code="windows_reserved_module_name",
+                path=str(rel_path),
+                segment=part,
+            )
+        if not part.isascii() or not _MODULE_SEGMENT_RE.fullmatch(part):
+            raise SubmissionValidationError(
+                f"路径分段 {part!r} 不是合法的 ASCII Lean 模块标识符（来自 {rel_path}）",
                 error_code="invalid_module_name",
                 path=str(rel_path),
             )
-    return ".".join(parts)
+    candidate = ".".join(parts)
+    if len(candidate) > 256:
+        raise SubmissionValidationError(
+            f"模块名长度超过 256 字符上限：{candidate!r}",
+            error_code="invalid_module_name",
+            path=str(rel_path),
+        )
+    return candidate
 
 
 def _blank_preserving_newlines(segment):
@@ -136,61 +253,257 @@ def _mask_comments_and_strings(code, *, strip_strings=True):
     return "".join(chunks)
 
 
-def _extract_theorem_signatures(code, masked_body, body_offset):
-    """Extract 'theorem <Name> ...' declaration headers before depth-0 ':='."""
+def _pop_matching_end(scopes, target):
+    if not scopes:
+        return
+    if not target:
+        scopes.pop()
+        return
+    kind, val = scopes[-1]
+    if kind == "section":
+        if val == target:
+            scopes.pop()
+        return
+    # kind == "namespace", val is list[str]
+    joined = ".".join(val)
+    if joined == target:
+        scopes.pop()
+        return
+    if val[-1] == target:
+        if len(val) == 1:
+            scopes.pop()
+        else:
+            scopes[-1] = ("namespace", val[:-1])
+        return
+    target_segs = target.split(".")
+    collected = []
+    idx = len(scopes) - 1
+    while idx >= 0 and scopes[idx][0] == "namespace" and len(collected) < len(target_segs):
+        segs = scopes[idx][1]
+        collected = segs + collected
+        if collected == target_segs:
+            del scopes[idx:]
+            return
+        if len(collected) > len(target_segs) and collected[-len(target_segs):] == target_segs:
+            keep = len(collected) - len(target_segs)
+            scopes[idx] = ("namespace", segs[:keep])
+            del scopes[idx + 1 :]
+            return
+        idx -= 1
+
+
+def _analyze_declarations(code, masked_body, body_offset):
+    """Scan comment-masked Lean source tracking `namespace`/`section`/`end`, skipping `private theorem`."""
+    has_definitions = False
     signatures = []
-    for match in _THEOREM_DECL_RE.finditer(masked_body):
-        thm_rel = match.start(1)
-        scan_end_match = _TOP_DECL_BOUNDARY_RE.search(masked_body, match.end())
-        limit = scan_end_match.start() if scan_end_match else len(masked_body)
-        depth = 0
-        assign_pos = None
-        idx = thm_rel
-        while idx < limit:
-            ch = masked_body[idx]
-            if ch in _OPEN_BRACKETS:
-                depth += 1
-            elif ch in _CLOSE_BRACKETS:
-                depth = max(0, depth - 1)
-            elif depth == 0 and ch == ":" and idx + 1 < limit and masked_body[idx + 1] == "=":
-                assign_pos = idx
-                break
-            idx += 1
-        if assign_pos is not None:
-            raw_header = code[body_offset + thm_rel : body_offset + assign_pos]
-            comment_free = _mask_comments_and_strings(raw_header, strip_strings=False)
-            cleaned = " ".join(comment_free.split())
-            if cleaned:
-                signatures.append(cleaned)
-    return signatures
+    scopes = []  # [("namespace", ["Foo", "Bar"]) | ("section", "Sec" | None)]
+    depth = 0
+    line_start = True
+    pending_modifiers = False
+    seen_private = False
+
+    it = _DECL_TOKEN_RE.finditer(masked_body)
+    for match in it:
+        tok = match.group(0)
+        if tok == "\n":
+            line_start = True
+            if depth == 0 and not pending_modifiers:
+                seen_private = False
+            continue
+        if tok == "@[":
+            if depth == 0 and (line_start or pending_modifiers):
+                pending_modifiers = True
+            depth += 1
+            line_start = False
+            continue
+        if tok in _OPEN_BRACKETS:
+            depth += 1
+            line_start = False
+            continue
+        if tok in _CLOSE_BRACKETS:
+            depth = max(0, depth - 1)
+            line_start = False
+            continue
+        if depth > 0:
+            continue
+
+        first_ch = tok[0]
+        if first_ch.isalpha() or first_ch == "_":
+            at_cmd_head = line_start or pending_modifiers
+            line_start = False
+            if not at_cmd_head:
+                continue
+            if tok in _DECL_MODIFIERS:
+                pending_modifiers = True
+                if tok == "private":
+                    seen_private = True
+                continue
+            is_private = seen_private
+            pending_modifiers = False
+            seen_private = False
+
+            if tok in _DEF_KEYWORDS:
+                has_definitions = True
+                continue
+            if tok in ("namespace", "section", "end"):
+                line_end = masked_body.find("\n", match.end())
+                rest = masked_body[match.end() : line_end if line_end != -1 else len(masked_body)].strip()
+                first_arg = rest.split(None, 1)[0] if rest else None
+                if tok == "namespace":
+                    if first_arg and is_valid_module_identifier(first_arg):
+                        scopes.append(("namespace", first_arg.split(".")))
+                elif tok == "section":
+                    sec = first_arg if (first_arg and is_valid_module_identifier(first_arg)) else None
+                    scopes.append(("section", sec))
+                else:
+                    _pop_matching_end(scopes, first_arg)
+                continue
+            if tok == "theorem":
+                thm_after = match.end()
+                inner_depth = 0
+                assign_pos = None
+                for sub in it:
+                    stok = sub.group(0)
+                    if stok == "@[" or stok in _OPEN_BRACKETS:
+                        inner_depth += 1
+                    elif stok in _CLOSE_BRACKETS:
+                        inner_depth = max(0, inner_depth - 1)
+                    elif inner_depth == 0 and stok == ":=":
+                        assign_pos = sub.start()
+                        break
+                if assign_pos is not None and not is_private:
+                    raw_after = code[body_offset + thm_after : body_offset + assign_pos]
+                    comment_free = _mask_comments_and_strings(raw_after, strip_strings=False).strip()
+                    if comment_free:
+                        name_end = len(comment_free)
+                        for idx, ch in enumerate(comment_free):
+                            if ch.isspace() or ch in "({[⦃:":
+                                name_end = idx
+                                break
+                        decl_name = comment_free[:name_end]
+                        tail = comment_free[name_end:]
+                        ns_segments = [seg for kind, val in scopes if kind == "namespace" for seg in val]
+                        if not ns_segments:
+                            full_name = decl_name
+                        else:
+                            prefix_joined = ".".join(ns_segments)
+                            if decl_name.startswith(prefix_joined + "."):
+                                full_name = decl_name
+                            else:
+                                full_name = f"{prefix_joined}.{decl_name}"
+                        signatures.append(" ".join(f"theorem {full_name}{tail}".split()))
+                continue
+
+        line_start = False
+        pending_modifiers = False
+        seen_private = False
+
+    return has_definitions, signatures
 
 
-def inspect_lean_source(code):
-    """Inspect Lean 4 source for top-level imports, definition declarations, and theorem signatures."""
-    if not isinstance(code, str):
-        raise SubmissionValidationError("模块 code 字段必须为 UTF-8 字符串", error_code="invalid_module_code")
-    masked = _mask_comments_and_strings(code, strip_strings=True)
+def _parse_header_imports(masked):
+    """Parse top-of-file Lean `import` lines (matching Mode-M rules) and return `(imports, body_offset)`."""
+    n = len(masked)
     pos = 0
     prelude = _HEADER_PRELUDE_RE.match(masked, pos)
     if prelude:
         pos = prelude.end()
     header_imports = []
     seen_imports = set()
-    while True:
-        imp = _HEADER_IMPORT_RE.match(masked, pos)
-        if not imp:
-            break
-        target = imp.group(1)
-        if not _valid_module_name(target):
+    while pos < n:
+        line_end = masked.find("\n", pos)
+        next_pos = n if line_end == -1 else line_end + 1
+        line = masked[pos:next_pos]
+        trimmed = line.strip()
+        if not trimmed:
+            pos = next_pos
+            continue
+        if _FORBIDDEN_IMPORT_MOD_RE.match(line):
             raise SubmissionValidationError(
-                f"顶层 import 模块名非法：{target!r}",
+                "Mode-M 多文件模式不支持 `public import` 或 `meta import`",
                 error_code="invalid_import",
-                imported_module=target,
             )
-        if target not in seen_imports:
-            seen_imports.add(target)
-            header_imports.append(target)
-        pos = imp.end()
+        if trimmed == "import" or (trimmed.startswith("import") and trimmed[6:7].isspace()):
+            rest = trimmed[6:].strip()
+            if not rest:
+                raise SubmissionValidationError("空的 `import` 语句", error_code="invalid_import")
+            tokens = rest.split()
+            if tokens[0] == "all":
+                raise SubmissionValidationError(
+                    "Mode-M 多文件模式禁止 `import all`",
+                    error_code="invalid_import",
+                )
+            for target in tokens:
+                _validate_import_module_name(target)
+                if target not in seen_imports:
+                    seen_imports.add(target)
+                    header_imports.append(target)
+            pos = next_pos
+            continue
+        break
+    return header_imports, pos
+
+
+def _validate_explicit_signature(raw_sig, module_name):
+    if not isinstance(raw_sig, str):
+        raise SubmissionValidationError(
+            f"模块 {module_name} 的 signatures 项必须为字符串",
+            error_code="invalid_module_signatures",
+            module_name=module_name,
+        )
+    visible = _mask_comments_and_strings(raw_sig, strip_strings=False)
+    single = " ".join(visible.split())
+    if (
+        ":=" in single
+        or "--" in single
+        or "/-" in single
+        or any(ord(c) < 32 or c in ("\x7f", "\u2028", "\u2029") for c in single)
+    ):
+        raise SubmissionValidationError(
+            f"模块 {module_name} 的 theorem signature 不得包含 ':='、注释或控制字符",
+            error_code="invalid_module_signatures",
+            module_name=module_name,
+        )
+    if not single.startswith("theorem "):
+        raise SubmissionValidationError(
+            f"模块 {module_name} 的 signature 必须以 'theorem <FullAsciiName>' 开头：{single!r}",
+            error_code="invalid_module_signatures",
+            module_name=module_name,
+        )
+    rest = single[len("theorem ") :].lstrip()
+    end = len(rest)
+    for idx, ch in enumerate(rest):
+        if ch.isspace() or ch in "({[⦃:":
+            end = idx
+            break
+    const_name = rest[:end]
+    if (
+        not const_name
+        or len(const_name) > 256
+        or not const_name.isascii()
+        or ":" not in rest[end:]
+        or not all(_CONST_SEGMENT_RE.fullmatch(p) for p in const_name.split("."))
+    ):
+        raise SubmissionValidationError(
+            f"模块 {module_name} 的 theorem signature 语法非法：{single!r}",
+            error_code="invalid_module_signatures",
+            module_name=module_name,
+        )
+    if const_name in _KERNEL_AXIOMS:
+        raise SubmissionValidationError(
+            f"模块 {module_name} 的定理名 {const_name!r} 与内核公理冲突",
+            error_code="invalid_module_signatures",
+            module_name=module_name,
+        )
+    return single
+
+
+def inspect_lean_source(code):
+    """Inspect Lean 4 source for top-level imports, definition declarations, and namespace-qualified theorem signatures."""
+    if not isinstance(code, str):
+        raise SubmissionValidationError("模块 code 字段必须为 UTF-8 字符串", error_code="invalid_module_code")
+    masked = _mask_comments_and_strings(code, strip_strings=True)
+    header_imports, pos = _parse_header_imports(masked)
 
     masked_body = masked[pos:]
     if _MIDFILE_IMPORT_RE.search(masked_body):
@@ -199,8 +512,7 @@ def inspect_lean_source(code):
             error_code="invalid_import",
         )
 
-    has_definitions = bool(_DEF_DECL_RE.search(masked_body))
-    signatures = _extract_theorem_signatures(code, masked_body, pos)
+    has_definitions, signatures = _analyze_declarations(code, masked_body, pos)
     return {
         "imports": header_imports,
         "has_definitions": has_definitions,
@@ -222,8 +534,10 @@ def _parse_module_spec(spec):
     text = str(spec)
     if "=" in text and not Path(text).exists():
         left, right = text.split("=", 1)
-        if _valid_module_name(left.strip()) and right.strip():
-            return left.strip(), Path(right.strip())
+        candidate = left.strip()
+        if candidate and right.strip() and "=" not in candidate and "/" not in candidate and "\\" not in candidate:
+            _validate_user_module_name(candidate)
+            return candidate, Path(right.strip())
     return None, Path(text)
 
 
@@ -368,13 +682,16 @@ def pack_modules(*, module_dir=None, module_files=None, root_module=None, base_d
     for explicit_name, raw_p, resolved in explicit_specs:
         if resolved in seen_resolved:
             if explicit_name is not None:
+                canonical_rel = explicit_name.replace(".", "/") + ".lean"
                 entries = [
-                    (rel, explicit_name if res == resolved else ename, res)
+                    (canonical_rel if res == resolved else rel, explicit_name if res == resolved else ename, res)
                     for rel, ename, res in entries
                 ]
             continue
         seen_resolved.add(resolved)
-        if anchor_dir is not None and resolved.is_relative_to(anchor_dir):
+        if explicit_name is not None:
+            rel_posix = explicit_name.replace(".", "/") + ".lean"
+        elif anchor_dir is not None and resolved.is_relative_to(anchor_dir):
             rel_posix = resolved.relative_to(anchor_dir).as_posix()
         elif not raw_p.is_absolute():
             rel_posix = raw_p.as_posix().lstrip("./")
@@ -399,20 +716,18 @@ def pack_modules(*, module_dir=None, module_files=None, root_module=None, base_d
 
     raw_items = []
     module_names = set()
+    folded_names = set()
     for rel_posix, explicit_name, resolved in entries:
         mod_name = explicit_name if explicit_name is not None else derive_module_name(rel_posix)
-        if not _valid_module_name(mod_name):
+        _validate_user_module_name(mod_name)
+        folded = mod_name.lower()
+        if folded in folded_names:
             raise SubmissionValidationError(
-                f"非法模块名：{mod_name!r}",
-                error_code="invalid_module_name",
-                module_name=mod_name,
-            )
-        if mod_name in module_names:
-            raise SubmissionValidationError(
-                f"存在重复的模块名：{mod_name}",
+                f"存在重复的模块名（大小写不敏感）：{mod_name}",
                 error_code="duplicate_module_name",
                 module_name=mod_name,
             )
+        folded_names.add(folded)
         module_names.add(mod_name)
         code = _read_lean_file(resolved)
         raw_items.append((rel_posix, mod_name, resolved, code))
@@ -424,6 +739,8 @@ def pack_modules(*, module_dir=None, module_files=None, root_module=None, base_d
         role = infer_module_role(code, inspected=info)
         deps = [imp for imp in info["imports"] if imp in module_names]
         ext_imports = [imp for imp in info["imports"] if imp not in module_names]
+        # Note ([F-05]): Do NOT auto-inject derived `signatures` into the wire JSON
+        # when not explicitly provided by the caller, letting pm-host perform authoritative derivation.
         entry = {
             "module_name": mod_name,
             "path": rel_posix,
@@ -432,8 +749,6 @@ def pack_modules(*, module_dir=None, module_files=None, root_module=None, base_d
             "imports": ext_imports,
             "deps": deps,
         }
-        if role == "proof" and info["signatures"]:
-            entry["signatures"] = info["signatures"]
         if root_module is not None and _matches_root_selector(root_module, mod_name, rel_posix, resolved):
             if root_matched:
                 raise SubmissionValidationError(
@@ -502,6 +817,7 @@ def validate_modules_list(modules, *, extra_source_bytes=0):
 
     normalized = []
     module_names = set()
+    folded_names = set()
     for index, item in enumerate(modules):
         if not isinstance(item, dict):
             raise SubmissionValidationError(
@@ -510,23 +826,31 @@ def validate_modules_list(modules, *, extra_source_bytes=0):
                 index=index,
             )
         mod = dict(item)
-        mod_name = mod.get("module_name")
-        rel_path = mod.get("path")
-        if (mod_name is None or mod_name == "") and isinstance(rel_path, str) and rel_path.strip():
-            mod_name = derive_module_name(rel_path)
-            mod["module_name"] = mod_name
-        if not _valid_module_name(mod_name):
+        raw_name = mod.get("module_name")
+        mod_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+        raw_path = mod.get("path")
+        rel_path = raw_path.strip() if isinstance(raw_path, str) and raw_path.strip() else None
+        derived_name = derive_module_name(rel_path) if rel_path is not None else None
+        if mod_name is not None and derived_name is not None and mod_name != derived_name:
             raise SubmissionValidationError(
-                f"modules[{index}] 缺少合法的 module_name：{mod_name!r}",
-                error_code="invalid_module_name",
+                f"modules[{index}] 的 module_name {mod_name!r} 与 path {rel_path!r} 推导模块名 {derived_name!r} 不一致",
+                error_code="module_path_mismatch",
                 index=index,
+                module_name=mod_name,
+                path=rel_path,
             )
-        if mod_name in module_names:
+        if mod_name is None:
+            mod_name = derived_name
+        _validate_user_module_name(mod_name, index=index)
+        mod["module_name"] = mod_name
+        folded = mod_name.lower()
+        if folded in folded_names:
             raise SubmissionValidationError(
-                f"modules 中存在重复模块名：{mod_name}",
+                f"modules 中存在重复模块名（大小写不敏感）：{mod_name}",
                 error_code="duplicate_module_name",
                 module_name=mod_name,
             )
+        folded_names.add(folded)
         module_names.add(mod_name)
         normalized.append(mod)
 
@@ -534,14 +858,15 @@ def validate_modules_list(modules, *, extra_source_bytes=0):
     definitions_bytes = 0
     warnings = []
     dep_graph = {}
+    external_import_roots = set()
     root_count = 0
 
     for mod in normalized:
         mod_name = mod["module_name"]
         code = mod.get("code")
-        if not isinstance(code, str):
+        if not isinstance(code, str) or not code.strip():
             raise SubmissionValidationError(
-                f"模块 {mod_name} 的 code 字段必须为字符串",
+                f"模块 {mod_name} 的 code 字段必须为非空字符串",
                 error_code="invalid_module_code",
                 module_name=mod_name,
             )
@@ -561,9 +886,10 @@ def validate_modules_list(modules, *, extra_source_bytes=0):
             )
 
         info = inspect_lean_source(code)
+        explicit_sigs = mod.get("signatures")
         role = mod.get("role")
         if role is None:
-            role = infer_module_role(code, signatures=mod.get("signatures"), inspected=info)
+            role = infer_module_role(code, signatures=explicit_sigs, inspected=info)
             mod["role"] = role
         elif role not in ("definitions", "proof"):
             raise SubmissionValidationError(
@@ -573,8 +899,22 @@ def validate_modules_list(modules, *, extra_source_bytes=0):
                 role=role,
             )
 
-        if role == "proof" and "signatures" not in mod and info["signatures"]:
-            mod["signatures"] = info["signatures"]
+        # Respect explicit `signatures` when provided; NEVER force-inject auto-derived `signatures` ([F-05]).
+        if explicit_sigs is not None:
+            if not isinstance(explicit_sigs, list):
+                raise SubmissionValidationError(
+                    f"模块 {mod_name} 的 signatures 必须为字符串数组",
+                    error_code="invalid_module_signatures",
+                    module_name=mod_name,
+                )
+            if role == "definitions" and explicit_sigs:
+                raise SubmissionValidationError(
+                    f"模块 {mod_name} 为 role='definitions'，不得声明 signatures",
+                    error_code="invalid_module_signatures",
+                    module_name=mod_name,
+                )
+            if role == "proof" and explicit_sigs:
+                mod["signatures"] = [_validate_explicit_signature(s, mod_name) for s in explicit_sigs]
 
         inferred_deps = [imp for imp in info["imports"] if imp in module_names]
         inferred_imports = [imp for imp in info["imports"] if imp not in module_names]
@@ -611,18 +951,28 @@ def validate_modules_list(modules, *, extra_source_bytes=0):
                     error_code="invalid_import",
                     module_name=mod_name,
                 )
+            routed_from_explicit = []
+            cleaned_ext_imports = []
             for imp in explicit_imports:
-                if not _valid_module_name(imp):
-                    raise SubmissionValidationError(
-                        f"模块 {mod_name} 的 imports 包含非法模块名：{imp!r}",
-                        error_code="invalid_import",
-                        module_name=mod_name,
-                        imported_module=imp,
-                    )
-            if inferred_imports:
-                mod["imports"] = list(dict.fromkeys([*explicit_imports, *inferred_imports]))
+                trimmed_imp = imp.strip()
+                if trimmed_imp in module_names:
+                    routed_from_explicit.append(trimmed_imp)
+                else:
+                    _validate_import_module_name(trimmed_imp, module_name=mod_name)
+                    cleaned_ext_imports.append(trimmed_imp)
+            if routed_from_explicit:
+                merged_deps = list(dict.fromkeys([*merged_deps, *routed_from_explicit]))
+                mod["deps"] = merged_deps
+            final_ext_imports = list(dict.fromkeys([*cleaned_ext_imports, *inferred_imports]))
+            mod["imports"] = final_ext_imports
         elif inferred_imports:
-            mod["imports"] = inferred_imports
+            final_ext_imports = inferred_imports
+            mod["imports"] = final_ext_imports
+        else:
+            final_ext_imports = []
+
+        for ext_imp in final_ext_imports:
+            external_import_roots.add(ext_imp.split(".", 1)[0].lower())
 
         if mod_name in merged_deps:
             raise SubmissionValidationError(
@@ -661,6 +1011,16 @@ def validate_modules_list(modules, *, extra_source_bytes=0):
             actual_bytes=total_bytes,
             limit_bytes=PMEV_TOTAL_MODULES_MAX_BYTES,
         )
+
+    for mod in normalized:
+        first_root = mod["module_name"].split(".", 1)[0].lower()
+        if first_root in external_import_roots:
+            raise SubmissionValidationError(
+                f"模块 {mod['module_name']!r} 的顶层命名空间 {first_root!r} 与外部 import 库冲突",
+                error_code="import_root_collision",
+                module_name=mod["module_name"],
+                root=first_root,
+            )
 
     _check_dag_acyclic(dep_graph)
     return normalized, warnings
@@ -712,9 +1072,15 @@ def prepare_submission_payload(payload):
                 error_code="pmev_channel_required",
                 verifier_channel="default",
             )
+        helpers = payload.get("helpers")
+        if isinstance(helpers, str) and helpers.strip():
+            raise SubmissionValidationError(
+                "多文件 modules 模式不支持顶层 helpers 字段，请将辅助定义或引理放入独立模块",
+                error_code="helpers_forbidden_with_modules",
+            )
         if extra_bytes > PMEV_SINGLE_MODULE_MAX_BYTES:
             raise SubmissionValidationError(
-                f"附加根模块 proof_body/helpers 源码 ({extra_bytes} B) 超过单模块 4 MiB ({PMEV_SINGLE_MODULE_MAX_BYTES} B) 上限",
+                f"附加根模块 proof_body 源码 ({extra_bytes} B) 超过单模块 4 MiB ({PMEV_SINGLE_MODULE_MAX_BYTES} B) 上限",
                 error_code="module_size_exceeded",
                 actual_bytes=extra_bytes,
                 limit_bytes=PMEV_SINGLE_MODULE_MAX_BYTES,

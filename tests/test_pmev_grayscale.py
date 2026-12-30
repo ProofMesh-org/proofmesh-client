@@ -18,8 +18,11 @@ from proofmesh_client.grayscale import (
     PMEV_SINGLE_FILE_MAX_BYTES,
     PMEV_SINGLE_MODULE_MAX_BYTES,
     PMEV_TOTAL_MODULES_MAX_BYTES,
+    RESERVED_ROOTS,
     SubmissionValidationError,
     derive_module_name,
+    inspect_lean_source,
+    is_valid_module_identifier,
     pack_modules,
     prepare_submission_payload,
 )
@@ -138,14 +141,19 @@ def test_multifile_directory_packing_role_inference_and_import_dag(tmp_path):
     assert lemma_mod["role"] == "proof"
     assert lemma_mod["deps"] == ["GrayWork.Defs"]
     assert lemma_mod["imports"] == ["Mathlib.Tactic"]
-    assert lemma_mod["signatures"] == [
+    # Wire payload omits auto-derived `signatures` when caller did not explicitly pass them ([F-05]).
+    assert "signatures" not in lemma_mod
+    assert inspect_lean_source(lemma_mod["code"])["signatures"] == [
         'theorem GrayWork.LemmaA.ok (n : Nat := 0) : "def in str" = "def in str" ∧ myConst = 42'
     ]
 
     assert root_mod["role"] == "proof"
     assert root_mod["is_root"] is True
     assert root_mod["deps"] == ["GrayWork.Defs", "GrayWork.LemmaA"]
-    assert root_mod["signatures"] == ["theorem GrayWork.Root.main : myConst + 0 = 42"]
+    assert "signatures" not in root_mod
+    assert inspect_lean_source(root_mod["code"])["signatures"] == [
+        "theorem GrayWork.Root.main : myConst + 0 = 42"
+    ]
 
     # Omitting verifier_channel on multi-file payload auto-sets verifier_channel="pmev".
     normalized, warnings = prepare_submission_payload({"node_id": "n1", "modules": packed})
@@ -688,4 +696,283 @@ def test_explicit_module_flags_data_file_role_overrides_and_lease_tracker_multif
                 if m.get("method") == "tools/call" and (m.get("params") or {}).get("name") == "save_checkpoint"
             ]
             assert len(releases) == 1 and releases[0]["params"]["arguments"]["release"] is True
+
+
+def test_f05_namespace_scopes_private_filter_modifier_stripping_and_no_wire_signature_override(tmp_path):
+    # Exact Round 1 staging repro: `namespace GrayNs.Root ... theorem main ... end GrayNs.Root`
+    repro_src = (
+        "namespace GrayNs.Root\n"
+        "theorem main : 42 + 0 = 42 := rfl\n"
+        "end GrayNs.Root\n"
+    )
+    assert inspect_lean_source(repro_src)["signatures"] == [
+        "theorem GrayNs.Root.main : 42 + 0 = 42"
+    ]
+
+    # Complex nested namespaces, named/unnamed sections, private theorem filtering,
+    # @[...] / protected / noncomputable stripping, default arg `:=`, and multi-segment end.
+    complex_src = (
+        "import Init\n"
+        "namespace GrayNs\n"
+        "section LocalHelpers\n"
+        "@[simp]\n"
+        "private noncomputable theorem secret_aux (k : Nat := 1) : k = k := rfl\n"
+        "namespace Sub.Inner\n"
+        "@[simp]\n"
+        "protected noncomputable theorem goal (n : Nat := 42) : n + 0 = n := by\n"
+        "  simpa\n"
+        "theorem GrayNs.Sub.Inner.already_prefixed : True := trivial\n"
+        "section\n"
+        "private theorem secret_in_unnamed_sec : True := trivial\n"
+        "theorem sec_visible:True:=trivial\n"
+        "end\n"
+        "end Inner\n"
+        "end Sub\n"
+        "end LocalHelpers\n"
+        "theorem after_inner : 1 = 1 := rfl\n"
+        "end GrayNs\n"
+        "namespace Alpha\n"
+        "namespace Beta\n"
+        "theorem combined_close : 2 = 2 := rfl\n"
+        "end Alpha.Beta\n"
+        "theorem top_level_after_end : 3 = 3 := rfl\n"
+    )
+    info = inspect_lean_source(complex_src)
+    assert info["has_definitions"] is False
+    assert info["signatures"] == [
+        "theorem GrayNs.Sub.Inner.goal (n : Nat := 42) : n + 0 = n",
+        "theorem GrayNs.Sub.Inner.already_prefixed : True",
+        "theorem GrayNs.Sub.Inner.sec_visible:True",
+        "theorem GrayNs.after_inner : 1 = 1",
+        "theorem Alpha.Beta.combined_close : 2 = 2",
+        "theorem top_level_after_end : 3 = 3",
+    ]
+
+    # Wire JSON behavior: pack_modules & prepare_submission_payload must NOT inject `signatures`
+    # when omitted by caller, while preserving explicit `signatures` when provided.
+    pkg = tmp_path / "ns_pkg"
+    (pkg / "GrayNs").mkdir(parents=True)
+    (pkg / "GrayNs" / "Root.lean").write_text(repro_src, encoding="utf-8")
+    packed = pack_modules(module_dir=pkg, root_module="GrayNs.Root")
+    assert len(packed) == 1
+    assert "signatures" not in packed[0]
+
+    norm_omitted, _ = prepare_submission_payload({"modules": packed})
+    assert "signatures" not in norm_omitted["modules"][0]
+
+    norm_explicit, _ = prepare_submission_payload(
+        {
+            "modules": [
+                {
+                    "module_name": "GrayNs.Root",
+                    "role": "proof",
+                    "code": repro_src,
+                    "signatures": ["theorem   GrayNs.Root.main  :  42 + 0 = 42"],
+                }
+            ]
+        }
+    )
+    assert norm_explicit["modules"][0]["signatures"] == [
+        "theorem GrayNs.Root.main : 42 + 0 = 42"
+    ]
+
+    # Invalid explicit signatures (containing `:=`, kernel axiom collision, or on `definitions`) are rejected.
+    for bad_mod in (
+        {
+            "module_name": "GrayNs.Bad1",
+            "role": "proof",
+            "code": repro_src,
+            "signatures": ["theorem GrayNs.Bad1.t : True := trivial"],
+        },
+        {
+            "module_name": "GrayNs.Bad2",
+            "role": "proof",
+            "code": repro_src,
+            "signatures": ["private theorem GrayNs.Bad2.t : True"],
+        },
+        {
+            "module_name": "GrayNs.Bad3",
+            "role": "proof",
+            "code": repro_src,
+            "signatures": ["theorem Classical.choice : True"],
+        },
+        {
+            "module_name": "GrayNs.Bad4",
+            "role": "definitions",
+            "code": "def GrayNs.Bad4.c : Nat := 1\n",
+            "signatures": ["theorem GrayNs.Bad4.t : True"],
+        },
+    ):
+        with pytest.raises(SubmissionValidationError) as exc_sig:
+            prepare_submission_payload({"modules": [bad_mod]})
+        assert exc_sig.value.error_code == "invalid_module_signatures"
+
+
+def test_f08_module_name_ascii_reserved_roots_windows_devices_case_uniqueness_and_verify_draft(
+    fake_host, tmp_path, capsys, monkeypatch
+):
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+
+    # 1. RESERVED_ROOTS blocked case-insensitively on user modules.
+    for reserved_mod in (
+        "Main",
+        "main",
+        "Lib.Helper",
+        "Init.Custom",
+        "Std.Data",
+        "Mathlib.Fake",
+        "ProofMesh.Internal",
+        "PmSeal.Anchor",
+        "pmseal.hack",
+        "PmAnchor.Goal",
+        "Lake.Build",
+        "All.Everything",
+        "Aesop.Custom",
+        "Batteries.Extra",
+        "Lean.Expr",
+        "Qq.Meta",
+    ):
+        with pytest.raises(SubmissionValidationError) as exc_res:
+            prepare_submission_payload(
+                {"modules": [{"module_name": reserved_mod, "code": "theorem t : True := trivial\n"}]}
+            )
+        assert exc_res.value.error_code == "reserved_module_root", reserved_mod
+
+    # Directory packing also rejects reserved roots like Main.lean or PmSeal/Foo.lean.
+    bad_dir = tmp_path / "reserved_dir"
+    (bad_dir / "PmSeal").mkdir(parents=True)
+    (bad_dir / "PmSeal" / "Foo.lean").write_text("theorem t : True := trivial\n", encoding="utf-8")
+    with pytest.raises(SubmissionValidationError) as exc_dir_res:
+        pack_modules(module_dir=bad_dir)
+    assert exc_dir_res.value.error_code == "reserved_module_root"
+
+    # 2. Windows device names blocked in any segment (case-insensitively).
+    for win_mod in ("CON", "Gray.prn", "Aux.Sub", "Gray.Work.nul", "Gray.COM1", "lpt9.Test", "Gray.com0"):
+        assert not is_valid_module_identifier(win_mod)
+        with pytest.raises(SubmissionValidationError) as exc_win:
+            prepare_submission_payload(
+                {"modules": [{"module_name": win_mod, "code": "theorem t : True := trivial\n"}]}
+            )
+        assert exc_win.value.error_code == "windows_reserved_module_name", win_mod
+
+    with pytest.raises(SubmissionValidationError) as exc_win_path:
+        derive_module_name("Gray/AUX/Lemma.lean")
+    assert exc_win_path.value.error_code == "windows_reserved_module_name"
+
+    # 3. Strict ASCII identifier segments `^[A-Za-z][A-Za-z0-9_]*$` & path consistency.
+    for invalid_name in (
+        "_LeadingUnderscore",
+        "Gray._Hidden",
+        "Gray.Prime'Name",
+        "Gray.1DigitStart",
+        "Gray.引理",
+        "«Guillemet».Mod",
+        "Gray..Empty",
+        "A." + ("B" * 256),
+    ):
+        assert not is_valid_module_identifier(invalid_name)
+        with pytest.raises(SubmissionValidationError) as exc_id:
+            prepare_submission_payload(
+                {"modules": [{"module_name": invalid_name, "code": "theorem t : True := trivial\n"}]}
+            )
+        assert exc_id.value.error_code == "invalid_module_name", invalid_name
+
+    with pytest.raises(SubmissionValidationError) as exc_mismatch:
+        prepare_submission_payload(
+            {
+                "modules": [
+                    {
+                        "module_name": "Gray.Alpha",
+                        "path": "Gray/Beta.lean",
+                        "code": "theorem t : True := trivial\n",
+                    }
+                ]
+            }
+        )
+    assert exc_mismatch.value.error_code == "module_path_mismatch"
+
+    # 4. Case-insensitive duplicate module_name detection (`Gray.LemmaA` vs `gray.lemmaa`).
+    with pytest.raises(SubmissionValidationError) as exc_dup:
+        prepare_submission_payload(
+            {
+                "modules": [
+                    {"module_name": "Gray.LemmaA", "code": "theorem a : True := trivial\n"},
+                    {"module_name": "gray.lemmaa", "code": "theorem b : True := trivial\n"},
+                ]
+            }
+        )
+    assert exc_dup.value.error_code == "duplicate_module_name"
+
+    # 5. Mode-M forbidden import forms (`import all`, `public import`, `import Lake`).
+    for bad_import_code in (
+        "import all Init\ntheorem t : True := trivial\n",
+        "public import Init\ntheorem t : True := trivial\n",
+        "import Lake\ntheorem t : True := trivial\n",
+    ):
+        with pytest.raises(SubmissionValidationError) as exc_imp:
+            prepare_submission_payload(
+                {"modules": [{"module_name": "Gray.Imp", "code": bad_import_code}]}
+            )
+        assert exc_imp.value.error_code == "invalid_import"
+
+    # 6. MCP `verify_draft` preflight validation and normalization in ProxySession.
+    with fake_host as host:
+        stdio.configure_network(host.origin + "/mcp", "direct", quiet=True)
+        sess = _session(url=host.origin + "/mcp", max_calls=2)
+        before_posts = len(host.post_meta)
+
+        # Invalid `verify_draft` (reserved root / oversized default single-file) fails fast locally (-32602)
+        # without sending HTTP traffic or deducting call budget.
+        for bad_args, expected_err in (
+            (
+                {"modules": [{"module_name": "PmSeal.Spoof", "code": "theorem t : True := trivial\n"}]},
+                "reserved_module_root",
+            ),
+            (
+                {"proof_body": "a" * (DEFAULT_SINGLE_FILE_MAX_BYTES + 1)},
+                "single_file_size_exceeded",
+            ),
+            (
+                {
+                    "verifier_channel": "default",
+                    "modules": [{"module_name": "Gray.Root", "code": "theorem t : True := trivial\n"}],
+                },
+                "pmev_channel_required",
+            ),
+        ):
+            bad_draft_req = {
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "tools/call",
+                "params": {"name": "verify_draft", "arguments": bad_args},
+            }
+            rep, _ = sess.process_message(bad_draft_req)
+            assert rep["error"]["code"] == -32602
+            assert rep["error"]["data"]["error"] == expected_err
+            assert sess.calls == 0
+            assert len(host.post_meta) == before_posts
+
+        # Valid multi-file `verify_draft` (> 64 KiB) auto-sets `verifier_channel="pmev"`, omits `signatures`, and gzips.
+        large_draft_code = "-- " + ("step " * 16_000) + "\nnamespace Gray.Draft\ntheorem ok : True := trivial\nend Gray.Draft\n"
+        good_draft_req = {
+            "jsonrpc": "2.0",
+            "id": 92,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_draft",
+                "arguments": {
+                    "node_id": "n1",
+                    "modules": [{"path": "Gray/Draft.lean", "code": large_draft_code, "is_root": True}],
+                },
+            },
+        }
+        ok_rep, _ = sess.process_message(good_draft_req)
+        assert "result" in ok_rep
+        assert sess.calls == 1
+        assert host.post_meta[-1]["content_encoding"] == "gzip"
+        sent_args = host.mcp_calls[-1]["params"]["arguments"]
+        assert sent_args["verifier_channel"] == "pmev"
+        assert sent_args["modules"][0]["module_name"] == "Gray.Draft"
+        assert "signatures" not in sent_args["modules"][0]
+
 

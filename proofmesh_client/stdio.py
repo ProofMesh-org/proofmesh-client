@@ -196,7 +196,7 @@ class LeaseTracker:
             return rejected or isinstance(response, dict) and "error" in response
         data = None
         digest = None
-        if name in (*SUBMISSIONS, "get_verification_job"):
+        if name in (*SUBMISSIONS, "verify_draft", "get_verification_job"):
             data = tool_data(response)
             if not isinstance(data, dict):
                 return
@@ -497,7 +497,7 @@ class ProxySession:
             name = params.get("name")
             if budget_message := self.budget_error(name, args):
                 return error(message, -32010, budget_message), False
-            if name == "submit_proof" and isinstance(args, dict):
+            if name in ("submit_proof", "verify_draft") and isinstance(args, dict):
                 try:
                     normalized_args, warnings = prepare_submission_payload(args)
                 except SubmissionValidationError as exc:
