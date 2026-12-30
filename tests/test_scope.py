@@ -60,6 +60,21 @@ def test_rejects_boundary_violations_without_executing_code(package, capsys, sou
     assert error in capsys.readouterr().err
 
 
+def test_accepts_nested_client_package(package, capsys):
+    nested = package / "nested"
+    nested.mkdir()
+    (package / "__init__.py").write_text("version = 1\n")
+    (nested / "__init__.py").write_text("from .module import version\n")
+    module = nested / "module.py"
+    module.write_text("from .. import version\n")
+    git("add", ".")
+    assert check_scope.main([]) == 0
+    capsys.readouterr()
+    module.write_text("from ... import engine\n")
+    assert check_scope.main([]) == 1
+    assert "outside client package" in capsys.readouterr().err
+
+
 def test_rejects_worker_and_declared_dependencies_together(package, capsys):
     (package / "installers").mkdir()
     (package / "installers/pm-worker").write_bytes(b"binary")
