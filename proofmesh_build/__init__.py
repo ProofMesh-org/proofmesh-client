@@ -72,7 +72,7 @@ def archive(assets=None, version=__version__):
                b"from proofmesh_client.__main__ import main\nraise SystemExit(main())\n")
         for path in sorted(root.rglob("*.py")):
             name = path.relative_to(root).as_posix()
-            if name == "bundle.py":
+            if name == "bundle.py" or name.startswith("installers/"):
                 continue
             data = path.read_bytes()
             if name == "__init__.py" and version != __version__:
