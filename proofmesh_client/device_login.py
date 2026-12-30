@@ -259,7 +259,7 @@ def add_login(commands):
     parser.add_argument(
         "--proxy",
         default=None,
-        help="network proxy mode: auto, direct, system, or http(s)://host:port",
+        help="network proxy mode: auto, direct, system, or http://host:port",
     )
     parser.add_argument("--direct", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--publish", action="store_true", help=argparse.SUPPRESS)

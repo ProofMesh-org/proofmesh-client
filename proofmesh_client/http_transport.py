@@ -192,9 +192,42 @@ class KeepAliveHTTPSHandler(_KeepAlive, urllib.request.HTTPSHandler):
     pass
 
 
+class UnsupportedHTTPSProxy(ValueError):
+    def __init__(self):
+        super().__init__(
+            "不支持 HTTPS 代理 (https://)，无法加密到代理的连接。请使用 --proxy direct 或可信的 HTTP 代理端口"
+        )
+
+
+def is_https_proxy(proxy):
+    # Inspect only the scheme, even if the authority is malformed or contains secrets.
+    return bool(proxy and proxy.lstrip().lower().startswith("https://"))
+
+
+class _ProxyHandler(urllib.request.ProxyHandler):
+    def proxy_open(self, req, proxy, scheme):
+        # urllib discards the proxy scheme before CONNECT and only wraps TLS to the Host.
+        if is_https_proxy(proxy):
+            if req.host and urllib.request.proxy_bypass(req.host):
+                return None
+            raise UnsupportedHTTPSProxy()
+        return super().proxy_open(req, proxy, scheme)
+
+
 def build_opener(*handlers, pool=None, proxy_handler=None):
     http = KeepAliveHTTPHandler()
     https = KeepAliveHTTPSHandler()
     http.pool = https.pool = pool if pool is not None else _DEFAULT_POOL
-    chain = (proxy_handler, http, https, *handlers) if proxy_handler is not None else (http, https, *handlers)
+    # Guard the captured mapping for both positional and keyword ProxyHandlers.
+    chain = [http, https]
+    if proxy_handler is not None:
+        handlers = (proxy_handler, *handlers)
+    for handler in handlers:
+        if isinstance(handler, type):
+            handler = handler()
+        if isinstance(handler, urllib.request.ProxyHandler):
+            handler = _ProxyHandler(handler.proxies)
+        chain.append(handler)
+    if not any(isinstance(handler, _ProxyHandler) for handler in chain):
+        chain.append(_ProxyHandler())
     return urllib.request.build_opener(*chain)

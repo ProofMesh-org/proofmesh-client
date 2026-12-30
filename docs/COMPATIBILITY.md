@@ -24,6 +24,7 @@
 
 Host 侧 v4 身份迁移与成员公告以 [ProofMesh 成员接入与 v4 升级](https://github.com/ProofMesh-org/ProofMesh/blob/dev/docs/MEMBER_ONBOARDING.md) 为准（参见 `ProofMesh-org/ProofMesh#1097`），此处仅说明客户端侧操作边界：
 
+- **HTTPS 代理迁移与回退**：检查 `--proxy`、`PROOFMESH_PROXY` 和系统代理（包括 `HTTPS_PROXY`、`HTTP_PROXY`）。客户端拒绝使用 `https://` 代理，MCP 会在启动时退出。若允许直连，使用 `--proxy direct` 或设置 `PROOFMESH_PROXY=direct`。若必须经代理，请向管理员确认可信的 HTTP 代理端口，勿直接替换 URL 前缀。保留 Host 的 `https://` 地址。回退旧客户端时也应保留上述安全配置，旧版可能明文发送 CONNECT 和代理凭据。
 - **客户端版本 vs 凭据是否需重签**：
   - 使用 2.14.0 等旧客户端的成员须升级至 4.x（以解决 gzip 压缩协商与 v4 协议兼容）。
   - 旧版 OAuth 授权或旧 GitHub v1 设备凭据须通过新版安装器重新授权；仍有效的成员令牌或已签发的角色 PAT 可先用 `doctor` 验证，能正常连接即继续使用，无需无故重签。

@@ -1,3 +1,4 @@
+import base64
 import gzip
 import hashlib
 import io
@@ -14,6 +15,7 @@ from contextlib import contextmanager, nullcontext
 from http.client import InvalidURL
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import Mock
 from urllib.error import URLError
 
 import pytest
@@ -213,6 +215,124 @@ def _proxy_env_dict(proxy_url, **extra):
     for key in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
         env[key] = proxy_url
     return env
+
+
+HTTPS_PROXY_URL = "HtTpS://proxy-user:proxy-secret@proxy.invalid:8443/private?token=hidden"
+HOST = "https://host.invalid"
+
+
+@pytest.fixture
+def no_proxy_io(monkeypatch):
+    # Let a regression reach the first CONNECT write without touching the network.
+    sock = Mock()
+    sock.sendall.side_effect = OSError("unexpected write")
+    connect = Mock(return_value=sock)
+    monkeypatch.setattr(socket, "create_connection", connect)
+    monkeypatch.setattr(socket, "getaddrinfo", Mock(side_effect=OSError("unexpected DNS")))
+    monkeypatch.setattr(socket, "socket", Mock(side_effect=OSError("unexpected socket")))
+    monkeypatch.delenv("PROOFMESH_PROXY", raising=False)
+    for key in ("http_proxy", "https_proxy", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY", "REQUEST_METHOD"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HTTP_PROXY", HTTPS_PROXY_URL)
+    monkeypatch.setenv("HTTPS_PROXY", HTTPS_PROXY_URL)
+    yield
+    sock.sendall.assert_not_called()
+    connect.assert_not_called()
+    socket.socket.assert_not_called()
+    socket.getaddrinfo.assert_not_called()
+
+
+def _assert_https_proxy_error(message):
+    assert "HTTPS" in message and "--proxy direct" in message
+    auth = base64.b64encode(b"proxy-user:proxy-secret").decode()
+    for value in ("proxy-user", "proxy-secret", "proxy.invalid", "private", "hidden", auth):
+        assert value not in message
+
+
+@pytest.mark.parametrize("mode", [HTTPS_PROXY_URL, "system", "auto"])
+def test_https_proxy_rejected_before_preflight_and_doctor(no_proxy_io, mode, capsys, monkeypatch):
+    if mode == HTTPS_PROXY_URL:
+        _set_proxy_env(monkeypatch, "http://other.invalid")
+    with pytest.raises(ValueError) as exc:
+        network.preflight_and_select(HOST, mode, always_probe=True)
+    _assert_https_proxy_error(str(exc.value))
+    assert cli.main(["doctor", "--url", HOST, "--proxy", mode]) == 1
+    output = capsys.readouterr()
+    _assert_https_proxy_error(output.err + output.out)
+
+
+@pytest.mark.parametrize("route, proxy", [("explicit", HTTPS_PROXY_URL), ("system", HTTPS_PROXY_URL), ("system", None)])
+def test_https_proxy_probe_never_connects(no_proxy_io, route, proxy):
+    result = network.probe_host(HOST, route=route, proxy_url=proxy)
+    assert not result.ok and result.status is None
+    _assert_https_proxy_error(result.error)
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+@pytest.mark.parametrize("source", ["system", "keyword", "positional"])
+def test_transport_blocks_https_proxy_before_connect(no_proxy_io, scheme, source, monkeypatch):
+    if source == "system":
+        opener = http_transport.build_opener()
+        # Check the captured proxy even after the environment changes.
+        _set_proxy_env(monkeypatch, "http://other.invalid")
+    else:
+        _set_proxy_env(monkeypatch, "http://other.invalid")
+        proxy = urllib.request.ProxyHandler({scheme: HTTPS_PROXY_URL})
+        opener = (http_transport.build_opener(proxy) if source == "positional"
+                  else http_transport.build_opener(proxy_handler=proxy))
+    request = urllib.request.Request(f"{scheme}://host.invalid")
+    with pytest.raises(ValueError) as exc:
+        opener.open(request, timeout=1)
+    _assert_https_proxy_error(str(exc.value))
+    assert not request.has_header("Proxy-authorization")
+    _assert_https_proxy_error(network.format_network_error(exc.value, HOST))
+
+
+@pytest.mark.parametrize("mode", [HTTPS_PROXY_URL, "system", "auto", None])
+def test_mcp_https_proxy_is_fatal_before_session(no_proxy_io, mode, monkeypatch, capsys):
+    args = ["mcp", "--url", HOST, "--token", ""]
+    if mode in (HTTPS_PROXY_URL, None):
+        _set_proxy_env(monkeypatch, "http://other.invalid")
+    if mode is None:
+        monkeypatch.setenv("PROOFMESH_PROXY", HTTPS_PROXY_URL)
+    else:
+        args += ["--proxy", mode]
+    monkeypatch.setattr(stdio, "ProxySession", lambda *_: pytest.fail("started a session"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(args)
+    assert exc.value.code == 2
+    output = capsys.readouterr()
+    assert not output.out and "warning" not in output.err
+    _assert_https_proxy_error(output.err)
+
+
+def test_malformed_https_proxy_is_rejected_without_parsing_authority(no_proxy_io, monkeypatch):
+    proxy = "https://proxy-user:proxy-secret@[private"
+    monkeypatch.setenv("https_proxy", proxy)
+    for mode in (proxy, "system"):
+        with pytest.raises(ValueError) as exc:
+            network.preflight_and_select(HOST, mode)
+        _assert_https_proxy_error(str(exc.value))
+
+
+def test_https_proxy_bypass_and_direct_still_work(fake_host, monkeypatch):
+    _set_proxy_env(monkeypatch, HTTPS_PROXY_URL)
+    with fake_host as host:
+        for mode in ("direct", "system"):
+            if mode == "system":
+                monkeypatch.setenv("no_proxy", host.origin.removeprefix("http://"))
+            selection = network.preflight_and_select(host.origin, mode)
+            with selection.opener.open(host.origin + "/api/runtime", timeout=2) as resp:
+                assert json.load(resp)["service"] == "ProofMesh"
+
+
+def test_ps1_downloader_blocks_https_proxy(no_proxy_io, monkeypatch, ps1_downloader, tmp_path):
+    monkeypatch.setattr(sys, "argv", ["-", HOST, str(tmp_path / "client.pyz")])
+    with pytest.raises(SystemExit) as exc:
+        exec(ps1_downloader, {})
+    assert "HTTPS" in str(exc.value) and "PROOFMESH_PROXY=direct" in str(exc.value)
+    assert "proxy-secret" not in str(exc.value)
+
 
 def test_auto_fallback_from_broken_proxy_to_direct(fake_host, bad_proxy_server, monkeypatch):
     _set_proxy_env(monkeypatch, bad_proxy_server)

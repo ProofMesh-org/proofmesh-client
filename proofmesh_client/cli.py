@@ -81,7 +81,7 @@ def main(argv=None):
     for command in (check, api):
         command.add_argument("--url", required=command is api)
         command.add_argument("--proxy", default=None,
-                             help="network proxy mode: auto, direct, system, or http(s)://host:port")
+                             help="network proxy mode: auto, direct, system, or http://host:port")
         stdio.add_credentials(command)
     api.add_argument("path", metavar="PATH")
     api.add_argument("--data", metavar="JSON")

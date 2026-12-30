@@ -47,7 +47,8 @@ $installer = [scriptblock]::Create((irm https://raw.githubusercontent.com/ProofM
 
 - **角色与授权**：一次 GitHub 设备授权可同时申请多个角色；Host 按账号当前已获准的角色直接签发对应个人令牌（开放注册站点由 Host 侧在 GitHub 登录时处理成员注册，私有站点或 Planner 需管理员授权；4.x 安装器不再收集邀请码或代为调用旧版加入接口）。Researcher 与 Prover 共用同一份 `prover.token`。仅选择未获授权的角色时安装失败，可在站点 `<Host>/account` 核对权限后重跑补装。
 - **重装与凭据复用**：重跑安装脚本时，客户端会先向同一 Host 校验本机已保存的设备凭据。若当前 Host 下仅有一个成员目录且所选角色凭据全部有效，则直接跳过 GitHub 授权；新增角色、多账号或凭据失效时会重新授权，且仅补发缺失或失效的角色凭据。更换账号或强制重签请追加 `--reauthorize`（PowerShell 使用 `-Reauthorize`）。网络故障不会覆盖已有凭据。
-- **网络与代理**：安装脚本在代理下载失败时会自动回退直连（Windows 也可设 `PROOFMESH_PROXY=direct`）；登录与运行时支持 `--proxy auto|direct|system|http(s)://host:port`（或环境变量 `PROOFMESH_PROXY`，默认 `auto`，代理不可用时自动回退直连；标准库不支持 SOCKS 代理）。
+- **网络与代理**：登录与运行时支持 `--proxy auto|direct|system|http://host:port` 或环境变量 `PROOFMESH_PROXY`。默认 `auto` 会在代理不可达时尝试直连。安装脚本下载失败时也会尝试直连。
+  - HTTPS Host 仍受支持。客户端和 Windows 下载器无法加密到代理的连接，遇到 `https://` 代理会在连接前停止，`auto` 也不会回退。请按网络策略使用 `--proxy direct`（Windows 下载器可设 `PROOFMESH_PROXY=direct`）或可信的 HTTP 代理端口。客户端不支持 SOCKS 代理。
 
 ## 凭据路径与权限
 

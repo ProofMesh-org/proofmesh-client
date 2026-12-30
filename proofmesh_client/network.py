@@ -16,7 +16,7 @@ from http.client import HTTPException, InvalidURL
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
-from .http_transport import build_opener
+from .http_transport import UnsupportedHTTPSProxy, build_opener, is_https_proxy
 
 PROXY_MODES = ("auto", "direct", "system")
 REDACTED_PROXY = "<redacted-proxy>"
@@ -97,8 +97,10 @@ def validate_proxy_mode(value):
         raw = os.environ.get("PROOFMESH_PROXY", "").strip()
         return validate_proxy_mode(raw) if raw else "auto"
     mode = value.strip()
+    if is_https_proxy(mode):
+        raise UnsupportedHTTPSProxy()
     if not mode or any(ch.isspace() for ch in mode) or not mode.isprintable():
-        raise ValueError("--proxy must be auto, direct, system, or an http(s):// proxy URL")
+        raise ValueError("--proxy must be auto, direct, system, or an http:// proxy URL")
     lower = mode.lower()
     if lower in PROXY_MODES:
         return lower
@@ -108,11 +110,11 @@ def validate_proxy_mode(value):
         raise ValueError(f"Invalid proxy URL ({REDACTED_PROXY})") from None
     if parts.scheme.lower() in SOCKS_SCHEMES:
         raise ValueError(
-            f"不支持 SOCKS 代理 ({redact_proxy(mode)})：Python 标准库仅支持 HTTP(S) 代理；"
+            f"不支持 SOCKS 代理 ({redact_proxy(mode)})：Python 标准库仅支持 HTTP 代理；"
             "请改用 HTTP 代理端口或传 --proxy direct"
         )
-    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
-        raise ValueError("--proxy must be auto, direct, system, or an http(s)://host:port URL")
+    if parts.scheme != "http" or not parts.hostname:
+        raise ValueError("--proxy must be auto, direct, system, or an http://host:port URL")
     return mode
 
 
@@ -124,7 +126,7 @@ def effective_proxy(url):
     if not host or not scheme:
         return None, None
     try:
-        if urllib.request.proxy_bypass(host):
+        if urllib.request.proxy_bypass(parts.netloc):
             return None, None
     except OSError:
         pass
@@ -140,6 +142,18 @@ def effective_proxy(url):
     env_keys = (f"{scheme}_proxy", f"{scheme.upper()}_PROXY", "all_proxy", "ALL_PROXY")
     source = "环境变量" if any(os.environ.get(k) for k in env_keys) else "系统代理"
     return proxy_url, source
+
+
+def _selected_proxy(url, requested):
+    if requested == "direct":
+        return None, None
+    if requested not in PROXY_MODES:
+        return requested, "命令行 --proxy"
+    proxy, source = effective_proxy(url)
+    # Reject before DNS and before auto can start a parallel direct probe.
+    if is_https_proxy(proxy):
+        raise UnsupportedHTTPSProxy()
+    return proxy, source
 
 
 def resolve_ips(url):
@@ -168,6 +182,8 @@ def resolve_ips(url):
 
 def describe_network_error(exc, url, proxy=None):
     reason = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(reason, UnsupportedHTTPSProxy):
+        return str(reason)
     # ProxyHandler parses before NO_PROXY, and InvalidURL may quote a URL suffix.
     # Keep response decoding errors (ValueError subclasses) distinct.
     if type(reason) is ValueError or isinstance(reason, InvalidURL):
@@ -202,6 +218,8 @@ def build_proxy_opener(mode, extra_handlers=()):
     elif mode in ("auto", "system"):
         handler = None
     else:
+        if is_https_proxy(mode):
+            raise UnsupportedHTTPSProxy()
         handler = urllib.request.ProxyHandler({"http": mode, "https": mode})
     return build_opener(*extra_handlers, proxy_handler=handler)
 
@@ -210,6 +228,8 @@ def open_request(opener, request, timeout):
     """Sanitize opener errors before CLI callers can print a raw ValueError."""
     try:
         return opener.open(request, timeout=timeout)
+    except UnsupportedHTTPSProxy:
+        raise
     except ValueError:
         raise ValueError(INVALID_PROXY) from None
 
@@ -219,12 +239,16 @@ def probe_host(url, *, route, proxy_url=None, extra_handlers=(), timeout=PROBE_T
     origin = origin_of(url)
     target = origin + "/api/web/bootstrap"
     mode = route if route in ("direct", "system") else proxy_url
-    opener = build_proxy_opener(mode, extra_handlers)
     started = time.monotonic()
     try:
+        if route == "system" and is_https_proxy(proxy_url):
+            raise UnsupportedHTTPSProxy()
+        opener = build_proxy_opener(mode, extra_handlers)
         with open_request(opener, urllib.request.Request(target), timeout) as resp:
             resp.read(1024)
             return ProbeResult(True, route, proxy_url, resp.status, int((time.monotonic() - started) * 1000))
+    except UnsupportedHTTPSProxy as exc:
+        return ProbeResult(False, route, None, None, 0, str(exc))
     except HTTPError as exc:
         code = exc.code
         exc.close()
@@ -305,15 +329,11 @@ def preflight_and_select(url, mode=None, *, extra_handlers=(), quiet=False, alwa
     """Select the working transport route and optionally print preflight status."""
     out = stream if stream is not None else sys.stdout
     requested = validate_proxy_mode(mode)
-    proxy_url, proxy_source = effective_proxy(url)
+    proxy_url, proxy_source = _selected_proxy(url, requested)
     host = urlsplit(url).hostname or url
 
     if requested != "auto":
-        if requested == "direct":
-            proxy_url = None
-        elif requested != "system":
-            proxy_url, proxy_source = requested, "命令行 --proxy"
-        elif is_socks_proxy(proxy_url):
+        if is_socks_proxy(proxy_url):
             raise ValueError(
                 f"检测到 SOCKS 代理 ({redact_proxy(proxy_url)}，{proxy_source})，Python 标准库不支持 SOCKS；"
                 "请改用 --proxy direct 或 HTTP 代理端口"
@@ -370,13 +390,11 @@ def diagnose_network(url, mode=None, *, extra_handlers=(), timeout=PROBE_TIMEOUT
     """Run dual-path (proxy vs direct) diagnostics for doctor and return chosen NetworkSelection."""
     out = stream if stream is not None else sys.stdout
     requested = validate_proxy_mode(mode)
+    proxy_url, proxy_source = _selected_proxy(url, requested)
     host = urlsplit(url).hostname or url
     ips, dns_err = resolve_ips(url)
     print(f"DNS {host}: {dns_err or ', '.join(ips)}", file=out)
 
-    proxy_url, proxy_source = effective_proxy(url)
-    if requested not in PROXY_MODES:
-        proxy_url, proxy_source = requested, "命令行 --proxy"
     print(f"Proxy: {redact_proxy(proxy_url)} ({proxy_source})" if proxy_url else "Proxy: none (direct)", file=out)
 
     proxy_res = None
@@ -410,6 +428,9 @@ def diagnose_network(url, mode=None, *, extra_handlers=(), timeout=PROBE_TIMEOUT
 
 
 def format_network_error(exc, url, *, active_mode=None):
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(reason, UnsupportedHTTPSProxy):
+        return str(reason)
     proxy_url, proxy_source = effective_proxy(url)
     effective_proxy_url = None if active_mode == "direct" else (active_mode if active_mode and active_mode not in PROXY_MODES else proxy_url)
     detail = describe_network_error(exc, url, effective_proxy_url)

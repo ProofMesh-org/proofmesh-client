@@ -496,7 +496,7 @@ def main(argv=None):
     parser.add_argument("--url", required=True, help="Host base URL or full /mcp endpoint")
     add_credentials(parser)
     parser.add_argument("--proxy", default=None,
-                        help="network proxy mode: auto, direct, system, or http(s)://host:port")
+                        help="network proxy mode: auto, direct, system, or http://host:port")
     parser.add_argument("--max-minutes", type=float, default=os.getenv("PROOFMESH_MAX_MINUTES"))
     parser.add_argument("--max-calls", type=int, default=os.getenv("PROOFMESH_MAX_CALLS"))
     parser.add_argument("--auto-release", action="store_true",
@@ -518,6 +518,8 @@ def main(argv=None):
         selection = configure_network(args.url, args.proxy, quiet=True)
         if selection.fallback_reason:
             print(f"ProofMesh MCP: {selection.fallback_reason}，已自动切换直连", file=sys.stderr)
+    except network.UnsupportedHTTPSProxy as exc:
+        parser.error(str(exc))
     except ValueError as exc:
         selection = None
         print(f"ProofMesh MCP warning: {exc}", file=sys.stderr)

@@ -20,8 +20,14 @@ $tmp = Join-Path $dir ('.client-' + [IO.Path]::GetRandomFileName())
 try {
     'import gzip,hashlib,os,pathlib,sys,urllib.error as e,urllib.request as u
 R=type("R",(u.HTTPRedirectHandler,),{"redirect_request":lambda *a:(_ for _ in ()).throw(RuntimeError("redirect"))})
+class Proxy(u.ProxyHandler):
+    def proxy_open(self,req,proxy,scheme):
+        if proxy.lstrip().lower().startswith("https://"):
+            if req.host and u.proxy_bypass(req.host): return None
+            sys.exit("HTTPS proxies are unsupported. Use PROOFMESH_PROXY=direct or a trusted HTTP proxy.")
+        return super().proxy_open(req,proxy,scheme)
 def fetch(direct,t):
-    o=u.build_opener(u.ProxyHandler({}),R) if direct else u.build_opener(R)
+    o=u.build_opener(Proxy({} if direct else None),R)
     def get(p):
         with o.open(u.Request(sys.argv[1]+"/"+p,headers={"Accept-Encoding":"gzip"}),timeout=t) as r:
             b=r.read()
