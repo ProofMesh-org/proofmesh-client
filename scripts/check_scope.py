@@ -70,6 +70,7 @@ def check_call(node, name, aliases, allowed):
 def check_module(name, data):
     """Inspect lazy and conditional imports as well as the CLI and Docker call sites."""
     allowed = sys.stdlib_module_names - {"sqlite3", "_sqlite3"} | {PACKAGE}
+    package_depth = len(Path(name).parts)
     if name == "bundle.py":  # Build entry point, excluded from client.pyz.
         allowed |= {"proofmesh_build"}
     tree = ast.parse(data, filename=name)
@@ -82,7 +83,7 @@ def check_module(name, data):
                 if alias.name.split(".")[0] not in allowed:
                     yield f"line {node.lineno}: forbidden import {alias.name}"
         elif isinstance(node, ast.ImportFrom):
-            if node.level > 1:
+            if node.level > package_depth:
                 yield f"line {node.lineno}: import outside client package"
             elif not node.level:
                 if node.module.split(".")[0] not in allowed:
@@ -107,7 +108,7 @@ def check_file(path, data):
         name = path.removeprefix(PACKAGE + "/")
         if name in INSTALLERS:
             return
-        if "/" in name or not name.endswith(".py") or name in {"worker.py", "pm_worker.py"}:
+        if not name.endswith(".py") or Path(name).name in {"worker.py", "pm_worker.py"}:
             yield "unexpected client asset or Worker code"
         else:
             yield from check_module(name, data)
