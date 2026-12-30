@@ -70,13 +70,14 @@ def archive(assets=None, version=__version__):
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as bundle:
         _write(bundle, "__main__.py",
                b"from proofmesh_client.__main__ import main\nraise SystemExit(main())\n")
-        for path in sorted(root.glob("*.py")):
-            if path.name == "bundle.py":
+        for path in sorted(root.rglob("*.py")):
+            name = path.relative_to(root).as_posix()
+            if name == "bundle.py":
                 continue
             data = path.read_bytes()
-            if path.name == "__init__.py" and version != __version__:
+            if name == "__init__.py" and version != __version__:
                 data = data.replace(__version__.encode(), version.encode())
-            _write(bundle, f"{PACKAGE}/{path.name}", data)
+            _write(bundle, f"{PACKAGE}/{name}", data)
         for name, data in sorted((assets or installer_files()).items()):
             _write(bundle, f"{PACKAGE}/installers/{name}", data)
     return output.getvalue()
