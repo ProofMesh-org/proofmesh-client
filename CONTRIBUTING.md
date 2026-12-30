@@ -7,12 +7,15 @@ python -m venv .venv
 . .venv/bin/activate
 python -m pip install -e '.[dev]'
 pytest -q
+python scripts/check_scope.py
 python scripts/check_version.py "v$(python -c 'import proofmesh_client; print(proofmesh_client.__version__)')"
 python -m proofmesh_client.bundle dist
 python scripts/check_bundle.py dist
 python -I dist/client.pyz --version
 sh -n dist/install.sh
 ```
+
+`check_scope.py` 默认从仓库根目录读取 Git 跟踪文件的工作树内容，新文件需先 `git add`。CI 与发布流程使用 `--head` 读取提交，并把报告写入作业摘要。包总行数包含安装脚本、Compose、注释与空行，和 `2849eef` 的差值仅供评审。空包、读取或解析失败、运行时依赖、未评审的子命令及越界进程调用会报错。静态检查与 CI 的实际导入隔离、打包和 Engine 模板比对互补。
 
 发布前请将 `check_version.py` 的参数显式指定为目标发布标签（例如当前版本对应 `v4.2.1`），确保 `pyproject.toml` 与 `proofmesh_client/__init__.py` 一致。
 
