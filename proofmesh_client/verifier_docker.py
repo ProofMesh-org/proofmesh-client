@@ -14,11 +14,17 @@ from .verifier_config import (
     _format_cmd,
     _legacy_rollback_env,
 )
+from .verifier_rollback import _cleanup_files, _cleanup_result, _rollback_result
+from .verifier_secrets import _OCTAL_MODE_RE as _OCTAL_MODE_RE
+from .verifier_secrets import _OWNER_RE as _OWNER_RE
+from .verifier_secrets import _SNAP_HEADER_RE as _SNAP_HEADER_RE
+from .verifier_secrets import (
+    _bind_secret_cmd,
+    _parse_secret_snapshot,
+    _secret_volume_cmd,
+)
 
 COMPOSE_PULL_TIMEOUT_S = 600
-_OCTAL_MODE_RE = re.compile(r"^[0-7]{3,4}$")
-_OWNER_RE = re.compile(r"^\d+:\d+$")
-_SNAP_HEADER_RE = re.compile(r"^([0-7]{3,4}):(\d+):(\d+)$")
 _PAT_RE = re.compile(r"pmt_[A-Za-z0-9_-]+")
 _IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{12,64}$")
@@ -51,21 +57,7 @@ def check_docker():
 
 def _can_bind_secret(image, token_file):
     """Check whether the container user can read a read-only bind-mounted token file."""
-    cmd = [
-        "docker",
-        "run",
-        "--rm",
-        "--network=none",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges:true",
-        "--mount",
-        f"type=bind,source={token_file},target=/run/secrets/draft_pat,readonly",
-        "--entrypoint",
-        "/bin/sh",
-        image,
-        "-c",
-        "test -r /run/secrets/draft_pat",
-    ]
+    cmd = _bind_secret_cmd(image, token_file)
     return _run_quietly(cmd, env=None, timeout=30)
 
 
@@ -84,41 +76,9 @@ def _write_secret_volume(
     bytes before executing `mv -f`; if reading the previous secret fails, the
     helper exits non-zero without replacing /secret/draft_pat.
     """
-    if not _OCTAL_MODE_RE.fullmatch(mode):
-        raise ValueError("无效的凭据权限模式")
-    if not _OWNER_RE.fullmatch(owner):
-        raise ValueError("无效的凭据属主格式")
-
-    payload = token if isinstance(token, bytes) else (token + "\n").encode("utf-8")
-    script = (
-        "umask 077 && tmp=$(mktemp /secret/.pat.XXXXXX) && "
-        "trap 'rm -f \"$tmp\"' EXIT && "
-        f'cat >"$tmp" && chown {owner} "$tmp" && chmod {mode} "$tmp" && '
+    cmd, payload = _secret_volume_cmd(
+        image, vol_name, token, snapshot=snapshot, mode=mode, owner=owner,
     )
-    if snapshot:
-        script += (
-            "{ if [ -f /secret/draft_pat ]; then "
-            "stat -c '%a:%u:%g' /secret/draft_pat && cat /secret/draft_pat || exit 1; "
-            "fi; } && "
-        )
-    script += 'mv -f "$tmp" /secret/draft_pat'
-
-    cmd = [
-        "docker",
-        "run",
-        "--rm",
-        "-i",
-        "--network=none",
-        "--user",
-        "0:0",
-        "-v",
-        f"{vol_name}:/secret",
-        "--entrypoint",
-        "/bin/sh",
-        image,
-        "-c",
-        script,
-    ]
     res = subprocess.run(
         cmd,
         input=payload,
@@ -127,29 +87,7 @@ def _write_secret_volume(
         stderr=subprocess.DEVNULL,
         timeout=30,
     )
-    if not snapshot:
-        return None
-
-    raw = res.stdout
-    if isinstance(raw, str):
-        raw = raw.encode("utf-8")
-    elif raw is None:
-        raw = b""
-    if not raw:
-        return None
-
-    header, sep, old_bytes = raw.partition(b"\n")
-    if not sep:
-        raise ValueError("读取 Verifier 旧凭据快照失败，请检查 Docker 卷状态后重试。")
-    try:
-        header_text = header.decode("ascii")
-    except UnicodeDecodeError as exc:
-        raise ValueError("读取 Verifier 旧凭据快照失败，请检查 Docker 卷状态后重试。") from exc
-    match = _SNAP_HEADER_RE.fullmatch(header_text)
-    if not match:
-        raise ValueError("读取 Verifier 旧凭据快照失败，请检查 Docker 卷状态后重试。")
-    old_mode, uid, gid = match.groups()
-    return (old_bytes, old_mode, f"{uid}:{gid}")
+    return _parse_secret_snapshot(res.stdout) if snapshot else None
 
 
 def _restore_secret_volume(image, vol_name, snap):
@@ -322,57 +260,12 @@ def _rollback_verifier(
 
     if not has_prev:
         if container_touched:
-            cleanup_files = []
-            for cand, final in cand_pairs:
-                if cand.exists():
-                    cleanup_files.append(cand)
-                elif commit_started and final.exists():
-                    cleanup_files.append(final)
-            if len(cleanup_files) != len(cand_pairs):
-                cleanup_files = []
+            cleanup_files = _cleanup_files(cand_pairs, commit_started)
             down_cmd = _compose_cmd(project, cleanup_files) + ["down", "--remove-orphans"]
             down_ok = _run_quietly(down_cmd, env, DOWN_TIMEOUT_SECS)
         else:
             down_ok = True
-
-        failed_files = restore_configs()
-        files_ok = not failed_files
-        if down_ok and files_ok:
-            return ("cleaned", "")
-
-        manual_down = _format_cmd(
-            ["docker", "compose", "-p", project, "down", "--remove-orphans"]
-        )
-        fallback_ps = _format_cmd(
-            [
-                "docker",
-                "ps",
-                "-a",
-                "--filter",
-                f"label=com.docker.compose.project={project}",
-                "-q",
-            ]
-        )
-        failed_list = "、".join(str(p) for p in failed_files)
-        if not down_ok and files_ok:
-            return (
-                "cleanup_failed",
-                f"已清理本地配置文件，但未能自动停止/清理已启动的容器，请手动执行：{manual_down}"
-                f"（如仍残留容器，可通过 {fallback_ps} 查出后执行 docker rm -f）",
-            )
-        if down_ok and not files_ok:
-            return (
-                "cleanup_failed",
-                f"已停止并清理容器，但未能恢复或清理部分配置文件（{failed_list}），"
-                "请手动删除残留配置文件后重试。",
-            )
-        return (
-            "cleanup_failed",
-            f"且未能自动清理已启动的容器与部分配置文件（{failed_list}），"
-            f"请先手动执行：{manual_down}"
-            f"（如仍残留容器，可通过 {fallback_ps} 查出后执行 docker rm -f），"
-            "再手动清理残留配置文件后重试。",
-        )
+        return _cleanup_result(project, down_ok, restore_configs())
 
     if vol_mutated and prev_used_vol and vol_snap is not None:
         cred_ok = False
@@ -435,39 +328,12 @@ def _rollback_verifier(
     finally:
         rb_override.unlink(missing_ok=True)
 
-    if rb_ok:
-        if prev_image_id:
-            try:
-                actual_image_id, running = _inspect_verifier(prev_dc, rb_env)
-            except ValueError:
-                actual_image_id, running = None, False
-            if actual_image_id == prev_image_id and running == restart_verifier:
-                if not running:
-                    return ("restored", "已恢复旧配置并核对旧镜像 ID，Verifier 容器保持停止。")
-                return (
-                    "restored",
-                    "已恢复旧配置并重新启动旧 Verifier 服务（已按旧镜像 ID 核对并恢复旧容器）；"
-                    "若远程 participant-v3 存在异常，建议执行 --no-auto-upgrade 停用自动更新以防 Watchtower 再次升级到故障镜像。",
-                )
-            if actual_image_id == prev_image_id:
-                reason = "旧镜像 ID 一致，但容器运行状态与回滚前不符"
-            else:
-                actual_desc = (actual_image_id[:19] + "...") if actual_image_id else "未知"
-                reason = f"核对旧镜像 ID 失败（期望 {prev_image_id[:19]}...，实际 {actual_desc}）"
-            return (
-                "restore_failed",
-                f"已执行回滚，{reason}；"
-                f"若远程 participant-v3 存在异常，请立即执行 --no-auto-upgrade 切回固定版本，或手动核查：{manual_cmd}",
-            )
-        return ("restored", "已恢复旧配置并重新启动旧 Verifier 服务。")
-
-    if prev_image_id:
-        return (
-            "restore_failed",
-            f"已恢复旧凭据与配置，但按旧镜像 ID（{prev_image_id[:19]}...）自动恢复旧服务失败；"
-            f"若远程 participant-v3 存在异常，建议执行 --no-auto-upgrade 切回固定版本，或手动核查：{manual_cmd}",
-        )
-    return (
-        "restore_failed",
-        f"已恢复旧凭据与配置，但自动重启旧服务失败，请手动执行：{manual_cmd}",
+    actual_image_id, running = None, False
+    if rb_ok and prev_image_id:
+        try:
+            actual_image_id, running = _inspect_verifier(prev_dc, rb_env)
+        except ValueError:
+            pass
+    return _rollback_result(
+        rb_ok, prev_image_id, restart_verifier, actual_image_id, running, manual_cmd,
     )
