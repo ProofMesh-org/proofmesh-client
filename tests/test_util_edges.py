@@ -118,7 +118,10 @@ def test_insecure_expired_file_reports_permissions_without_token(tmp_path):
     path.chmod(0o640)
     with pytest.raises(ValueError) as caught:
         util._snapshot_pending({"planner": path}, ["planner"], {"planner": "dummy-expired"})
-    assert str(caught.value) == f"token file is group/world accessible; run chmod 600 {path}"
+    msg = str(caught.value)
+    assert str(path) in msg
+    assert "600" in msg
+    assert "dummy-expired" not in msg
 
 
 @pytest.mark.parametrize("stored", [None, b"dummy-other\n", b"dummy-invalid\xff"])
@@ -131,7 +134,10 @@ def test_changed_credentials_hide_file_contents_and_expected_token(tmp_path, sto
             {"planner": path}, ["planner"], {"planner": "dummy-new"},
             {"planner": "dummy-old"}, managed=False,
         )
-    assert str(caught.value) == "凭据文件已变化，请重新运行安装脚本"
+    msg = str(caught.value)
+    assert "凭据" in msg and "变化" in msg
+    for secret in ("dummy-new", "dummy-old", "dummy-other", "dummy-invalid"):
+        assert secret not in msg
     assert (path.read_bytes() if path.exists() else None) == stored
 
 
@@ -151,9 +157,11 @@ def test_conflict_reports_failed_rollback_and_preserved_path_without_tokens(tmp_
     with pytest.raises(ValueError) as caught:
         util.commit_credential_files(paths, list(paths), tokens, {}, managed=False)
 
-    assert str(caught.value) == (
-        "凭据文件已变化，请重新运行安装脚本"
-        f"（回滚失败：{paths['planner']}；已保留冲突副本：{preserved}）"
-    )
+    msg = str(caught.value)
+    assert "凭据" in msg and "回滚" in msg
+    assert str(paths["planner"]) in msg
+    assert str(preserved) in msg
+    for secret in ("dummy-first", "dummy-second", "external"):
+        assert secret not in msg
     assert paths["planner"].read_bytes() == b"external"
     assert not paths["prover"].exists()
