@@ -3,9 +3,34 @@
 import hashlib
 import json
 
+from .grayscale import (
+    DEFAULT_SINGLE_FILE_MAX_BYTES,
+    PMEV_DEFINITIONS_BUDGET_MAX_BYTES,
+    PMEV_MAX_MODULES,
+    PMEV_MODULE_SOFT_WARN_BYTES,
+    PMEV_SINGLE_FILE_MAX_BYTES,
+    PMEV_SINGLE_MODULE_MAX_BYTES,
+    PMEV_TOTAL_MODULES_MAX_BYTES,
+    VERIFIER_CHANNELS,
+    SubmissionValidationError,
+    apply_root_module,
+    derive_module_name,
+    infer_module_role,
+    inspect_lean_source,
+    pack_modules,
+    prepare_submission_payload,
+    validate_modules_list,
+    validate_submission_payload,
+)
+
 
 def digest_args(args, *, draft=False):
-    value = [args.get("proof_body"), args.get("helpers", "")] if draft else args
+    if draft:
+        value = [args.get("proof_body"), args.get("helpers", "")]
+        if "modules" in args and args.get("modules") is not None:
+            value.append(args.get("modules"))
+    else:
+        value = args
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).digest()
 
 

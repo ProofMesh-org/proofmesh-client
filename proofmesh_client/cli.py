@@ -6,10 +6,11 @@ import re
 import subprocess
 import sys
 from http.client import HTTPException
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-from . import __version__, device_login, network, stdio
+from . import __version__, device_login, network, stdio, submissions
 from .validation import validate_host_url
 
 
@@ -64,6 +65,65 @@ def doctor(url, token, proxy=None):
             print("verifier enroll: skipped (非验证器主令牌，默认 draft_verifier 不影响 MCP 使用)")
 
 
+def _read_utf8_file(path, label):
+    try:
+        text = Path(path).read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{label} 不是合法的 UTF-8 文件：{path}") from exc
+    except OSError as exc:
+        raise ValueError(f"无法读取 {label} {path}: {exc}") from exc
+    return text[1:] if text.startswith("\ufeff") else text
+
+
+def _build_api_request_data(args, path):
+    has_pack_flags = any(
+        x is not None
+        for x in (args.channel, args.proof_file, args.module_dir, args.module, args.root_module)
+    )
+    if args.data_file is not None:
+        payload = json.loads(_read_utf8_file(args.data_file, "--data-file"))
+    elif args.data is not None:
+        payload = json.loads(args.data)
+    elif has_pack_flags:
+        payload = {}
+    else:
+        return None
+
+    if has_pack_flags:
+        if not isinstance(payload, dict):
+            raise ValueError("灰测通道或多文件打包参数要求 JSON 请求体为对象 (object)")
+        payload = dict(payload)
+        if args.proof_file is not None:
+            if "proof_body" in payload and payload["proof_body"] is not None:
+                raise ValueError("不能同时指定 --proof-file 与 JSON 中的 proof_body")
+            payload["proof_body"] = _read_utf8_file(args.proof_file, "--proof-file").replace("\r\n", "\n")
+        if args.module_dir is not None or args.module is not None:
+            if "modules" in payload and payload["modules"] is not None:
+                raise ValueError("不能同时指定 --module-dir/--module 与 JSON 中的 modules")
+            payload["modules"] = submissions.pack_modules(
+                module_dir=args.module_dir,
+                module_files=args.module,
+                root_module=args.root_module,
+            )
+        elif args.root_module is not None:
+            if not isinstance(payload.get("modules"), list):
+                raise ValueError("--root-module 需要配合 --module-dir、--module 或 JSON 中的 modules 使用")
+            payload["modules"] = submissions.apply_root_module(
+                [dict(m) if isinstance(m, dict) else m for m in payload["modules"]],
+                args.root_module,
+            )
+        if args.channel is not None:
+            payload["verifier_channel"] = args.channel
+
+    clean_path = urlsplit(path).path.rstrip("/")
+    if has_pack_flags or (isinstance(payload, dict) and clean_path == "/api/verification-jobs"):
+        payload, warnings = submissions.prepare_submission_payload(payload)
+        for warning in warnings:
+            print(warning, file=sys.stderr)
+
+    return json.dumps(payload, allow_nan=False).encode("utf-8")
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -79,13 +139,36 @@ def main(argv=None):
     check = commands.add_parser("doctor", help="check Python and optionally the Host")
     api = commands.add_parser("api", help="send a JSON GET or POST to the Host")
     for command in (check, api):
-        command.add_argument("--url", required=command is api)
+        command.add_argument("--url", default=None)
         command.add_argument("--proxy", default=None,
                              help="network proxy mode: auto, direct, system, or http://host:port")
         stdio.add_credentials(command)
     api.add_argument("path", metavar="PATH")
-    api.add_argument("--data", metavar="JSON")
+    body_group = api.add_mutually_exclusive_group()
+    body_group.add_argument("--data", metavar="JSON", help="inline JSON request body")
+    body_group.add_argument("--data-file", type=Path, metavar="FILE", help="read JSON request body from a UTF-8 file")
+    channel_group = api.add_mutually_exclusive_group()
+    channel_group.add_argument(
+        "--channel",
+        choices=submissions.VERIFIER_CHANNELS,
+        default=None,
+        help="select verifier channel ('default' or 'pmev')",
+    )
+    channel_group.add_argument(
+        "--pmev",
+        dest="channel",
+        action="store_const",
+        const="pmev",
+        help="shortcut for --channel pmev",
+    )
+    api.add_argument("--proof-file", type=Path, metavar="FILE", help="read single-file Lean proof into proof_body")
+    api.add_argument("--module-dir", type=Path, metavar="DIR", help="pack .lean files under DIR into modules")
+    api.add_argument("--module", action="append", default=None, metavar="FILE", help="pack a .lean file into modules (repeatable)")
+    api.add_argument("--root-module", default=None, metavar="MODULE", help="mark root module by module_name or .lean path")
+    api.add_argument("--dry-run", action="store_true", help="validate and print packed JSON payload without sending HTTP request")
     args = parser.parse_args(argv)
+    if args.command == "api" and not args.dry_run and not args.url:
+        parser.error("the following arguments are required: --url")
     try:
         if args.command == "login":
             return device_login.login(args) or 0
@@ -99,7 +182,10 @@ def main(argv=None):
             path = args.path
             if not path.startswith("/") or path.startswith("//") or "\\" in path or "#" in path:
                 raise ValueError("expected a Host-relative path starting with a single /")
-            data = None if args.data is None else json.dumps(json.loads(args.data), allow_nan=False).encode()
+            data = _build_api_request_data(args, path)
+            if args.dry_run:
+                print(data.decode("utf-8") if data is not None else "null")
+                return 0
             stdio.configure_network(args.url, args.proxy, quiet=True)
             print(json.dumps(device_login.request(args.url, path, token, data), ensure_ascii=False))
         return 0
@@ -127,10 +213,22 @@ def main(argv=None):
             extra = f" (当前凭据无权访问该接口或角色：{detail})" if detail else " (当前凭据无权访问该接口或角色)"
         elif exc.code == 404:
             extra = f" ({detail}; 请核对 --url 与路径)" if detail else " (请核对 --url 与路径)"
+        elif exc.code == 413:
+            extra = f" ({detail}; 请求体超过服务端或网关上限)" if detail else " (payload_too_large: 请求体超过服务端或网关上限)"
+        elif exc.code == 429 and details.get("error") == "PMEV_GRAYSCALE_INFLIGHT_LIMIT":
+            note = f"{detail}；" if detail and detail != "PMEV_GRAYSCALE_INFLIGHT_LIMIT" else ""
+            extra = f" (PMEV_GRAYSCALE_INFLIGHT_LIMIT: {note}PMEV 灰测在途大单/多文件并发已达上限，请等待在途验证结案后重试)"
+        elif exc.code == 503 and details.get("error") == "pmev_grayscale_unavailable":
+            note = f"；{detail}" if detail and detail != "pmev_grayscale_unavailable" else ""
+            extra = f" (pmev_grayscale_unavailable: PMEV 灰测验证通道暂不可用{note})"
+        elif details.get("error") == "definitions_budget_exceeded":
+            extra = f" ({detail}；role='definitions' 定义模块源码总和不得超过 2 MiB)"
         elif 400 <= exc.code < 500 and exc.code != 429 and detail:
             extra = f" ({detail})"
         elif exc.code == 400:
             extra = " (请求无效或参数错误)"
+        elif 500 <= exc.code < 600 and detail:
+            extra = f" ({detail})"
         print(f"Host HTTP {exc.code}{wait}{extra}{path_note}", file=sys.stderr)
     except HTTPException as exc:
         if getattr(args, "url", None):

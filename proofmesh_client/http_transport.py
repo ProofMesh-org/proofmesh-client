@@ -1,10 +1,26 @@
 """Standard-library HTTP/1.1 transport for the synchronous MCP proxy and CLI."""
 
-import atexit, gzip, io, json, re, select, socket, threading, time, urllib.request, zlib
+import atexit, gzip, io, json, os, re, select, socket, threading, time, urllib.request, zlib
 from collections import deque
 from http.client import HTTPException, IncompleteRead, RemoteDisconnected
 from urllib.error import URLError
 from urllib.response import addinfourl
+
+MAX_UNCOMPRESSED_REQUEST_BYTES = 32 * 1024 * 1024  # 32 MiB (33,554,432 B)
+MAX_COMPRESSED_REQUEST_BYTES = 16 * 1024 * 1024    # 16 MiB (16,777,216 B)
+GZIP_REQUEST_THRESHOLD_BYTES = 64 * 1024           # 64 KiB (65,536 B)
+LARGE_REQUEST_TIMEOUT = 120
+ERROR_BODY_MAX_BYTES = 16384
+
+
+class RequestPayloadTooLargeError(ValueError):
+    """Raised when an outgoing JSON request exceeds the 32 MiB raw or 16 MiB gzip guardrail."""
+
+    def __init__(self, message, *, error_code="request_payload_too_large", actual_bytes=0, limit_bytes=0):
+        super().__init__(message)
+        self.error_code = error_code
+        self.actual_bytes = actual_bytes
+        self.limit_bytes = limit_bytes
 
 
 def error_json(exc):
@@ -12,19 +28,54 @@ def error_json(exc):
     if hasattr(exc, "_proofmesh_json"):
         return exc._proofmesh_json
     try:
-        payload = exc.read(4097) if exc.fp else b""
-        body = json.loads(payload) if len(payload) <= 4096 else None
+        payload = exc.read(ERROR_BODY_MAX_BYTES + 1) if exc.fp else b""
+        body = json.loads(payload) if len(payload) <= ERROR_BODY_MAX_BYTES else None
     except (HTTPException, OSError, ValueError, RecursionError):
         body = None
     exc._proofmesh_json = body if isinstance(body, dict) else {}
     return exc._proofmesh_json
 
 
-def mcp_request(url, token, message):
-    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+def _gzip_requests_enabled(compress):
+    if compress is not None:
+        return bool(compress)
+    raw = os.getenv("PROOFMESH_GZIP_REQUEST", "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def encode_json_request(payload, *, compress=None, threshold=GZIP_REQUEST_THRESHOLD_BYTES):
+    """Encode a JSON payload or raw UTF-8 JSON bytes, applying gzip above threshold and dual size limits."""
+    raw = bytes(payload) if isinstance(payload, (bytes, bytearray)) else json.dumps(payload, allow_nan=False).encode("utf-8")
+    if len(raw) > MAX_UNCOMPRESSED_REQUEST_BYTES:
+        raise RequestPayloadTooLargeError(
+            f"request_payload_too_large: 未压缩 JSON 请求体 ({len(raw)} B) 超过 32 MiB ({MAX_UNCOMPRESSED_REQUEST_BYTES} B) 上限",
+            error_code="request_payload_too_large",
+            actual_bytes=len(raw),
+            limit_bytes=MAX_UNCOMPRESSED_REQUEST_BYTES,
+        )
+    if _gzip_requests_enabled(compress) and len(raw) > threshold:
+        compressed = gzip.compress(raw, compresslevel=6)
+        if len(compressed) > MAX_COMPRESSED_REQUEST_BYTES:
+            raise RequestPayloadTooLargeError(
+                f"compressed_payload_too_large: gzip 压缩后请求体 ({len(compressed)} B) 超过 16 MiB ({MAX_COMPRESSED_REQUEST_BYTES} B) 上限",
+                error_code="compressed_payload_too_large",
+                actual_bytes=len(compressed),
+                limit_bytes=MAX_COMPRESSED_REQUEST_BYTES,
+            )
+        return compressed, {"Content-Encoding": "gzip"}
+    return raw, {}
+
+
+def mcp_request(url, token, message, *, compress=None, threshold=GZIP_REQUEST_THRESHOLD_BYTES):
+    body, extra_headers = encode_json_request(message, compress=compress, threshold=threshold)
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        **extra_headers,
+    }
     if token:
         headers["Authorization"] = "Bearer " + token
-    return urllib.request.Request(url, data=json.dumps(message).encode(), headers=headers)
+    return urllib.request.Request(url, data=body, headers=headers)
 
 
 def retry_after(exc):
