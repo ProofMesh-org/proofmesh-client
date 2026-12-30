@@ -1,14 +1,13 @@
 """Transactional Docker Compose installer for the participant Verifier service.
 
-Organized into three modules:
+Related modules:
 1. verifier_config: pure config rendering and auto-upgrade mode resolution.
 2. verifier_docker: secret binding probe, Mode B volume I/O, and Docker helpers.
-3. verifier_installer: staged transaction execution, rollback, and public facade.
+3. verifier_enrollment: Host registration and readiness checks.
 """
 
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -55,9 +54,9 @@ from .verifier_docker import (
     _up_cmd,
     _watchtower_absent,
     _write_secret_volume,
+    check_docker,
 )
-
-_WORKER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+from .verifier_enrollment import wait_ready, worker_alias
 
 __all__ = [
     "AUTO_IMAGE",
@@ -82,6 +81,15 @@ __all__ = [
     "render_base_compose",
     "resolve_auto_upgrade_mode",
 ]
+
+
+def preflight_verifier(url, *, enroll_fn):
+    """Fail before device authorization when local or remote prerequisites are missing."""
+    if not url.startswith("https://"):
+        raise ValueError("安装 Verifier 需要 HTTPS 站点")
+    version = check_docker()
+    enroll_fn(url)
+    print(f"  Docker Compose v{version} 可用")
 
 
 def _config_write(fn, *args, **kwargs):
@@ -124,16 +132,7 @@ def install_verifier(
 
     path = Path(path)
     token = stdio.read_token_file(path)
-    enroll = enroll_fn(url, token)
-    if enroll.get("quarantined") is True:
-        raise ValueError("该验证节点已被熔断隔离，请联系管理员核查后再试。")
-    worker = enroll.get("worker_alias")
-    if not worker:
-        raise ValueError(
-            "当前站点尚未升级至统一验证协议，已保留现有 Verifier 容器；请待站点升级后再重装。"
-        )
-    if not isinstance(worker, str) or not _WORKER_RE.fullmatch(worker):
-        raise ValueError("无效的验证节点编号")
+    worker = worker_alias(enroll_fn(url, token))
     print(f"已确认验证节点注册（{worker[:18]}），正在准备容器...", flush=True)
 
     compose = path.with_name("participant.yml")
@@ -263,16 +262,7 @@ def install_verifier(
                 "Verifier 未就绪，请检查 Docker 日志和网络，凭据已保留，可直接重试。"
             ) from exc
 
-        for attempt in range(10):
-            status = enroll_fn(url, token)
-            if status.get("quarantined") is True:
-                raise ValueError("验证节点未通过安全自检并已被隔离，请检查本地镜像完整性。")
-            if status.get("ready") is True:
-                break
-            if attempt < 9:
-                sleep_fn(3)
-        else:
-            raise ValueError("验证服务尚未确认 Lean 自检，请稍后重试。")
+        wait_ready(url, token, enroll_fn=enroll_fn, sleep_fn=sleep_fn)
 
         meta = build_metadata(
             url,

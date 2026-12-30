@@ -12,7 +12,7 @@ DIRECTORIES = (PACKAGE, "proofmesh_build", "scripts", "tests")
 BASELINE_LINES = 6256  # All package assets at 2849eef, for comparison only.
 COMMANDS = {"mcp", "login", "doctor", "api"}
 INSTALLERS = {"installers/compose.yml", "installers/install.sh", "installers/install.ps1"}
-DOCKER_MODULES = {"device_login.py", "verifier_docker.py", "verifier_installer.py"}
+DOCKER_MODULES = {"verifier_docker.py", "verifier_installer.py"}
 
 
 def tracked_files(head):

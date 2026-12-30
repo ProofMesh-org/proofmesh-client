@@ -2,6 +2,7 @@
 
 import json
 import re
+import shutil
 import subprocess
 
 from .util import atomic_write, restore_file
@@ -21,6 +22,31 @@ _SNAP_HEADER_RE = re.compile(r"^([0-7]{3,4}):(\d+):(\d+)$")
 _PAT_RE = re.compile(r"pmt_[A-Za-z0-9_-]+")
 _IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{12,64}$")
+
+
+def check_docker():
+    """Check Compose and daemon access without touching any containers."""
+    if not shutil.which("docker"):
+        raise ValueError("未找到 docker，请先安装 Docker 和 Docker Compose v2（>= 2.17）")
+    try:
+        ver = subprocess.run(
+            ["docker", "compose", "version", "--short"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        version = ver.stdout or ver.stderr
+        match = re.search(r"(\d+)\.(\d+)(?:\.\d+)?", version) if ver.returncode == 0 else None
+        if not match or (int(match.group(1)), int(match.group(2))) < (2, 17):
+            raise ValueError("需要 Docker Compose v2（>= 2.17），请安装或升级 docker-compose-plugin")
+        info = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("Docker 环境检查失败，请确认 Docker 已启动并可访问") from exc
+    if info.returncode != 0:
+        if "permission denied" in (info.stderr + info.stdout).lower():
+            raise ValueError("当前用户无权访问 Docker，请执行 sudo usermod -aG docker $USER 后重新登录")
+        raise ValueError("Docker 守护进程未启动，请先启动 Docker Desktop 或 dockerd")
+    return match.group(0)
 
 
 def _can_bind_secret(image, token_file):

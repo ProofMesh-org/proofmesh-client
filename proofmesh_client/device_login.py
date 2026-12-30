@@ -1,13 +1,10 @@
-"""Device flow, shared by scripted setup and explicit login."""
+"""Login CLI and compatibility entry points for scripted setup."""
 
 import argparse
-import base64
-import hmac
 import json
 import os
-import re
 import shlex
-import shutil
+import shutil  # Kept for callers patching device_login.shutil.which.
 import subprocess
 import sys
 import time
@@ -18,7 +15,15 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
-from . import __version__, network, stdio, verifier_installer
+from . import __version__, device_auth, network, stdio, verifier_enrollment, verifier_installer
+from .device_auth import (
+    CredentialMismatchError,
+    _error_detail,
+    available_roles,
+    enrollment_token,
+    missing_role,
+)
+from .host_checks import _POLLABLE_STATIC, _pollable_path, probe_mcp, request
 from .util import atomic_write, commit_credential_files
 from .validation import validate_host_url
 from .verifier_installer import (
@@ -45,13 +50,6 @@ MENU = """你想怎样参与？（可多选）
 输入编号，空格分隔。输入 all 全选，回车退出。"""
 
 
-def available_roles(grants):
-    roles = set(grants)
-    if roles & {"planner", "admin"}:
-        roles.update(("planner", "prover"))
-    return sorted(roles & {"planner", "prover"})
-
-
 def worker_roles(grants):
     r = set(grants)
     out = set()
@@ -62,105 +60,23 @@ def worker_roles(grants):
     return sorted(out & VERIFIER_DEVICES)
 
 
-def enrollment_token(setup, role, name):
-    context = json.dumps(["proofmesh-device-v1", role, name]).encode()
-    mac = hmac.digest(setup.encode(), context, "sha256")
-    return "pm_device_" + base64.urlsafe_b64encode(mac).rstrip(b"=").decode()
-
-
-_POLLABLE_STATIC = frozenset({
-    "/api/tasks", "/api/dispatch/queue", "/api/cluster/live",
-    "/api/leaderboard", "/api/verifiers", "/api/v4/projects",
-})
-
-
-def _pollable_path(ep):
-    if ep in _POLLABLE_STATIC:
-        return True
-    if ep.startswith("/api/tasks/"):
-        t = ep[11:]
-        return bool(t) and not t.startswith("/") and ("/" not in t or (t.count("/") == 1 and t.endswith("/notes")))
-    if ep.startswith("/api/v4/projects/"):
-        p = ep[17:].split("/")
-        return all(p) and (len(p) == 1 or (len(p) in (2, 3) and p[1] in ("work", "deliveries", "knowledge")))
-    return False
-
-
-def request(url, path, token=None, data=None):
-    headers = {}
-    if token:
-        headers["Authorization"] = "Bearer " + token
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    req = Request(url + path, data, headers)
-    retryable = data is None and _pollable_path(urlsplit(path).path)
-    with stdio.open_query(req, 30, retryable=retryable) as reply:
-        return json.load(reply)
-
-
-def _error_detail(exc):
-    return stdio._redacted_hint(stdio.error_json(exc))
-
-
+# Resolve callbacks here so existing integrations can replace the public hooks.
 def authorize(url, roles):
-    try:
-        flow = request(
-            url,
-            "/auth/github/device/start",
-            data=json.dumps({"roles": sorted(roles)}).encode(),
-        )
-    except HTTPError as exc:
-        if exc.code in (400, 403):
-            detail = _error_detail(exc)
-            exc.close()
-            if exc.code == 400:
-                suffix = f"（{detail}）" if detail else ""
-                raise ValueError(
-                    f"无法发起设备授权{suffix}，请检查站点配置或升级客户端"
-                ) from None
-            raise ValueError(
-                f"无法发起设备授权：{detail or '当前站点未开放授权或权限不足'}"
-            ) from None
-        raise
-    uri = flow.get("verification_uri") or "https://github.com/login/device"
-    minutes = max(1, int(flow["expires_in"]) // 60)
-    print(
-        f"请打开 {uri} ，输入一次性授权码 {flow['user_code']}"
-        f"（约 {minutes} 分钟内有效，等待浏览器确认...）",
-        flush=True,
+    return device_auth.authorize(url, roles, request=request)
+
+
+def valid_device(url, path, member, role, expired=None):
+    return device_auth.valid_device(url, path, member, role, expired, request=request)
+
+
+def device_paths(args, url, install, roles):
+    return device_auth.device_paths(
+        args, url, install, roles,
+        authorize=authorize,
+        valid_device=valid_device,
+        request=request,
+        commit_credential_files=commit_credential_files,
     )
-    interval = max(1, int(flow["interval"]))
-    until = time.monotonic() + int(flow["expires_in"])
-    data = json.dumps({"device_code": flow["device_code"]}).encode()
-    while time.monotonic() + interval < until:
-        time.sleep(interval)
-        try:
-            result = request(url, "/auth/github/device/poll", data=data)
-        except HTTPError as exc:
-            if exc.code == 429:
-                exc.close()
-                interval += 5
-                continue
-            if exc.code in (400, 403):
-                body = stdio.error_json(exc)
-                if exc.code == 403 and body.get("error") == "no requested role granted":
-                    raise
-                detail = _error_detail(exc)
-                exc.close()
-                if exc.code == 400:
-                    suffix = f"（{detail}）" if detail else ""
-                    raise ValueError(
-                        f"设备授权码已失效或服务端已重启{suffix}，请重新运行登录命令"
-                    ) from None
-                raise ValueError(f"授权失败：{detail or '授权被拒绝或权限不足'}") from None
-            raise
-        if result["status"] == "approved":
-            return result
-        if result["status"] == "slow_down":
-            interval += 5
-        elif result["status"] != "authorization_pending":
-            raise ValueError("授权被拒绝或已过期")
-    raise ValueError("授权码已过期，请重试")
 
 
 def select_modes(choices):
@@ -171,10 +87,6 @@ def select_modes(choices):
     if modes.difference(MODES):
         raise ValueError("请选择 1 到 4、身份名称或 all")
     return modes
-
-
-def missing_role(url, role):
-    return f"{role.title()}，当前账号未获授权。请在 {url}/account 核对角色，或联系管理员授权。"
 
 
 def login(args):
@@ -206,7 +118,10 @@ def login(args):
                 "--auto-upgrade 与 --no-auto-upgrade 仅适用于包含 verifier 的 --install 安装目标"
             )
     mapping = {"researcher": "prover", "verifier": "draft_verifier"}
-    roles = {mapping.get(mode, mode) for mode in modes} if install else set(args.role or ["prover"])
+    if install:
+        roles = {mapping.get(mode, mode) for mode in modes}
+    else:
+        roles = set(args.role or ["prover"])
     if "trusted_verifier" in roles:
         raise ValueError(VERIFIER_NOTICE)
     if args.token_out and (install or len(roles) != 1):
@@ -245,154 +160,11 @@ def login(args):
     return finish_install(url, paths, modes, proxy=net.pinned_arg, auto_upgrade=auto_upgrade)
 
 
-class CredentialMismatchError(ValueError):
-    """Saved token is accepted by Host, but its identity does not match (member, role)."""
-
-    def __init__(self, path, token):
-        super().__init__(f"{path} 与当前身份不匹配，请使用 --reauthorize 重新授权")
-        self.token = token
-
-
-def valid_device(url, path, member, role, expired=None):
-    if path.is_symlink():
-        raise ValueError(f"拒绝使用符号链接 {path}")
-    token = stdio.read_token_file(path)
-    try:
-        identity = request(url, "/api/health", token)
-    except HTTPError as exc:
-        if exc.code not in (401, 403):
-            raise
-        exc.close()
-        if expired is not None:
-            expired[role] = token
-        return False
-    # Menu 4 keeps its original credential path after an administrator grants Trust.
-    granted = set(identity.get("roles") or ())
-    if identity.get("role"):
-        granted.add(identity["role"])
-    promoted = role == "draft_verifier" and "trusted_verifier" in granted
-    if (
-        identity.get("ok") is not True
-        or identity.get("member_id") != member
-        or not (role in granted or promoted)
-    ):
-        raise CredentialMismatchError(path, token)
-    return True
-
-
-def device_paths(args, url, install, roles):
-    root = Path.home() / ".config/proofmesh"
-    host = root / url.encode().hex()
-    if host.is_symlink():
-        raise ValueError(f"拒绝使用符号链接 {host}")
-    cached_member, reused = None, {}
-    if install and not args.reauthorize and host.is_dir():
-        members = [p for p in host.iterdir() if p.is_dir() and not p.is_symlink()]
-        if len(members) == 1:
-            folder = members[0]
-            try:
-                cached_member = bytes.fromhex(folder.name).decode()
-            except ValueError:
-                cached_member = None
-            if cached_member:
-                reused = {
-                    role: p
-                    for role in sorted(roles)
-                    if ((p := folder / (role + ".token")).is_symlink() or p.is_file())
-                    and valid_device(url, p, cached_member, role)
-                }
-                if len(reused) == len(roles):
-                    print(f"已验证成员 {cached_member} 的现有设备凭据，跳过 GitHub 授权。")
-                    return reused
-    request_roles = roles - reused.keys() if reused else roles
-    try:
-        account = authorize(url, request_roles)
-    except HTTPError as exc:
-        if exc.code == 403 and stdio.error_json(exc).get("error") == "no requested role granted":
-            exc.close()
-            if not reused:
-                raise ValueError(missing_role(url, "、".join(sorted(request_roles)))) from None
-            for role in sorted(request_roles):
-                print("已跳过 " + missing_role(url, role))
-            return reused
-        raise
-    issued = account.get("issued")
-    if account.get("device_token_version") == 1:
-        raise ValueError("已停止支持 v1 设备激活，请联系管理员升级 Host 以签发设备 PAT 后重新登录")
-    if not isinstance(issued, dict) or not issued.keys() <= request_roles:
-        raise ValueError("Host 返回的设备授权结果不匹配")
-    allowed = set(issued)
-    member = account.get("member_id")
-    if not member:
-        raise ValueError(f"请在 {url}/account 核对成员身份")
-    if reused and member != cached_member:
-        raise ValueError(
-            f"当前登录账号 {member} 与本机已有成员 {cached_member} 不一致，请使用 --reauthorize 切换账号"
-        )
-    for role in sorted(request_roles - allowed):
-        if not install:
-            raise ValueError(missing_role(url, role))
-        print("已跳过 " + missing_role(url, role))
-    roles = request_roles & allowed
-    if not roles and not reused:
-        raise ValueError("未接入任何身份")
-    managed = install or len(roles) > 1
-    if managed:
-        root = host / member.encode().hex()
-        if root.is_symlink():
-            raise ValueError(f"拒绝使用符号链接 {root}")
-    paths, pending, keep_existing, expired = dict(reused), [], [], {}
-    for role in sorted(roles):
-        filename = role + ".token" if managed else "token"
-        path = (args.token_out or root / filename).expanduser().absolute()
-        paths[role] = path
-        if path.is_symlink():
-            raise ValueError(f"拒绝使用符号链接 {path}")
-        if path.exists():
-            if not install:
-                raise ValueError(f"{path} 已存在，请另选路径")
-            try:
-                is_valid = valid_device(url, path, member, role, expired)
-            except CredentialMismatchError as exc:
-                if not args.reauthorize:
-                    raise
-                # A valid token for another role may still be the user's
-                # working credential. Snapshot it for an atomic replacement,
-                # but never revoke it as part of this role's reauthorization.
-                expired[role] = exc.token
-                is_valid = False
-            if is_valid:
-                keep_existing.append(role)
-                continue
-        pending.append(role)
-    for role in sorted(roles):
-        device = issued[role]
-        if (
-            device["role"] != role
-            or device.get("member_id") != member
-            or not isinstance(device.get("token"), str)
-            or not device["token"].startswith("pmt_")
-        ):
-            raise ValueError("Host 返回的设备凭据不匹配")
-    for role in keep_existing:
-        extra = issued[role]
-        revoke_path = "/api/me/tokens/" + quote(extra["token_id"], safe="") + "/revoke"
-        request(url, revoke_path, extra["token"], b"{}")
-    if pending:
-        commit_credential_files(
-            paths, pending, {role: issued[role]["token"] for role in pending}, expired, managed=managed
-        )
-        if install:
-            print(
-                f"已通过 GitHub 授权并签发凭据（成员 {member}：{', '.join(pending)}）。",
-                flush=True,
-            )
-    return paths
-
-
 def client_command():
     client = Path(sys.argv[0]).absolute()
-    return [sys.executable, "-I", str(client)] if client.suffix == ".pyz" else ["proofmesh-client"]
+    if client.suffix == ".pyz":
+        return [sys.executable, "-I", str(client)]
+    return ["proofmesh-client"]
 
 
 def show_config(url, role, path, proxy=None):
@@ -431,14 +203,7 @@ def finish_install(url, paths, modes, proxy=None, auto_upgrade=None):
     agents = {role: path for role, path in paths.items() if role not in VERIFIER_DEVICES}
     for role, path in agents.items():
         try:
-            for idx, method in enumerate(("initialize", "tools/list"), 1):
-                message = {"jsonrpc": "2.0", "id": idx, "method": method, "params": {}}
-                reply, _ = stdio.remote(
-                    url + "/mcp", stdio.read_token_file(path), message, timeout=30
-                )
-                if not reply or "result" not in reply:
-                    raise ValueError(method)
-            _ = {tool["name"] for tool in reply["result"]["tools"]}
+            probe_mcp(url, path)
             print(f"{role} 的 MCP 代理已连通 Host。")
             if role == "prover" and "researcher" in modes:
                 print("Researcher 与 Prover 共用此连接，研究项目请访问 /api/v4/projects。")
@@ -459,57 +224,14 @@ def finish_install(url, paths, modes, proxy=None, auto_upgrade=None):
 
 
 def _worker_enroll(url, token=None):
-    last_code = None
-    for ep in ("/v1/enroll", "/v1/draft/enroll"):
-        try:
-            return request(url, ep, token, b"{}")
-        except HTTPError as exc:
-            code = exc.code
-            if token is None and code == 401:
-                exc.close()
-                return None
-            if code in (404, 405):
-                exc.close()
-                last_code = code
-                continue
-            if code in (502, 503):
-                exc.close()
-                raise ValueError(f"当前站点尚未启用独立验证服务（HTTP {code}）") from None
-            raise
-        except json.JSONDecodeError:
-            raise ValueError(
-                "当前站点尚未启用独立验证服务（返回非 JSON 响应，请检查反向代理 /v1/* 配置）"
-            ) from None
-    raise ValueError(f"当前站点尚未启用独立草稿验证服务（HTTP {last_code}）")
+    return verifier_enrollment.worker_enroll(url, token, request=request)
 
 
 _draft_enroll = _worker_enroll
 
 
 def preflight_verifier(url):
-    if not url.startswith("https://"):
-        raise ValueError("安装 Verifier 需要 HTTPS 站点")
-    if not shutil.which("docker"):
-        raise ValueError("未找到 docker，请先安装 Docker 和 Docker Compose v2（>= 2.17）")
-    try:
-        ver = subprocess.run(
-            ["docker", "compose", "version", "--short"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        m = re.search(r"(\d+)\.(\d+)(?:\.\d+)?", ver.stdout or ver.stderr) if ver.returncode == 0 else None
-        if not m or (int(m.group(1)), int(m.group(2))) < (2, 17):
-            raise ValueError("需要 Docker Compose v2（>= 2.17），请安装或升级 docker-compose-plugin")
-        info = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise ValueError("Docker 环境检查失败，请确认 Docker 已启动并可访问") from exc
-    if info.returncode != 0:
-        if "permission denied" in (info.stderr + info.stdout).lower():
-            raise ValueError("当前用户无权访问 Docker，请执行 sudo usermod -aG docker $USER 后重新登录")
-        raise ValueError("Docker 守护进程未启动，请先启动 Docker Desktop 或 dockerd")
-    _worker_enroll(url)
-    print(f"  Docker Compose v{m.group(0)} 可用")
+    return verifier_installer.preflight_verifier(url, enroll_fn=_worker_enroll)
 
 
 def _is_dev(image=None):
