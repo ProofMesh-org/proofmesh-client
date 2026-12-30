@@ -64,10 +64,15 @@ jobs:
           python - <<'PY'
           import importlib, pathlib, sys
           before = set(sys.modules)
-          for path in sorted(pathlib.Path("proofmesh_client").glob("*.py")):
-              if path.stem not in {"__main__", "bundle"}:
-                  name = "proofmesh_client" if path.stem == "__init__" else f"proofmesh_client.{path.stem}"
-                  importlib.import_module(name)
+          root = pathlib.Path("proofmesh_client")
+          for path in sorted(root.rglob("*.py")):
+              relative = path.relative_to(root)
+              if relative.as_posix() in {"__main__.py", "bundle.py"}:
+                  continue
+              parts = relative.with_suffix("").parts
+              if parts[-1] == "__init__":
+                  parts = parts[:-1]
+              importlib.import_module(".".join(("proofmesh_client", *parts)))
           leaked = sorted(m for m in sys.modules if m == "proofmesh" or m.startswith("proofmesh."))
           assert not leaked, f"Engine modules leaked: {leaked}"
           allowed = {"proofmesh_client"} | sys.stdlib_module_names | set(sys.builtin_module_names)
