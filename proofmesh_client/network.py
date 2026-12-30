@@ -12,7 +12,7 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from http.client import HTTPException
+from http.client import HTTPException, InvalidURL
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
@@ -20,6 +20,7 @@ from .http_transport import build_opener
 
 PROXY_MODES = ("auto", "direct", "system")
 REDACTED_PROXY = "<redacted-proxy>"
+INVALID_PROXY = f"代理配置无效 ({REDACTED_PROXY})"
 PROBE_TIMEOUT = 6.0
 DNS_TIMEOUT_S = 10
 SOCKS_SCHEMES = ("socks", "socks4", "socks4a", "socks5", "socks5h")
@@ -167,6 +168,10 @@ def resolve_ips(url):
 
 def describe_network_error(exc, url, proxy=None):
     reason = exc.reason if isinstance(exc, URLError) else exc
+    # ProxyHandler parses before NO_PROXY, and InvalidURL may quote a URL suffix.
+    # Keep response decoding errors (ValueError subclasses) distinct.
+    if type(reason) is ValueError or isinstance(reason, InvalidURL):
+        return INVALID_PROXY
     # urllib exceptions can quote an entire malformed proxy, including userinfo.
     if proxy and redact_proxy(proxy) == REDACTED_PROXY:
         return f"代理连接失败 ({type(reason).__name__})"
@@ -201,6 +206,14 @@ def build_proxy_opener(mode, extra_handlers=()):
     return build_opener(*extra_handlers, proxy_handler=handler)
 
 
+def open_request(opener, request, timeout):
+    """Sanitize opener errors before CLI callers can print a raw ValueError."""
+    try:
+        return opener.open(request, timeout=timeout)
+    except ValueError:
+        raise ValueError(INVALID_PROXY) from None
+
+
 def probe_host(url, *, route, proxy_url=None, extra_handlers=(), timeout=PROBE_TIMEOUT):
     """Run an idempotent GET /api/web/bootstrap probe to verify Host reachability."""
     origin = origin_of(url)
@@ -209,7 +222,7 @@ def probe_host(url, *, route, proxy_url=None, extra_handlers=(), timeout=PROBE_T
     opener = build_proxy_opener(mode, extra_handlers)
     started = time.monotonic()
     try:
-        with opener.open(urllib.request.Request(target), timeout=timeout) as resp:
+        with open_request(opener, urllib.request.Request(target), timeout) as resp:
             resp.read(1024)
             return ProbeResult(True, route, proxy_url, resp.status, int((time.monotonic() - started) * 1000))
     except HTTPError as exc:
@@ -220,8 +233,6 @@ def probe_host(url, *, route, proxy_url=None, extra_handlers=(), timeout=PROBE_T
             return ProbeResult(False, route, proxy_url, code, elapsed, f"代理返回 HTTP {code}")
         return ProbeResult(True, route, proxy_url, code, elapsed)
     except (URLError, TimeoutError, OSError, HTTPException, ValueError) as exc:
-        if isinstance(exc, ValueError) and not proxy_url:
-            raise
         elapsed = int((time.monotonic() - started) * 1000)
         return ProbeResult(False, route, proxy_url, None, elapsed, describe_network_error(exc, url, proxy_url))
 
@@ -402,6 +413,8 @@ def format_network_error(exc, url, *, active_mode=None):
     proxy_url, proxy_source = effective_proxy(url)
     effective_proxy_url = None if active_mode == "direct" else (active_mode if active_mode and active_mode not in PROXY_MODES else proxy_url)
     detail = describe_network_error(exc, url, effective_proxy_url)
+    if detail == INVALID_PROXY:
+        return detail
     origin = origin_of(url)
     if effective_proxy_url:
         src = f"({proxy_source})" if active_mode in (None, "auto", "system") and proxy_source else ""

@@ -10,7 +10,8 @@ import subprocess
 import sys
 import threading
 import urllib.request
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from http.client import InvalidURL
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import URLError
@@ -164,6 +165,14 @@ def test_malformed_proxy_exceptions_do_not_echo_credentials(monkeypatch, capsys)
     assert "secret" not in str(exc.value)
 
 
+@pytest.mark.parametrize("exc", [ValueError("user:/secret@proxy"), InvalidURL("8080?token=secret")])
+def test_proxy_parse_errors_are_safe_without_route_context(monkeypatch, exc):
+    monkeypatch.setattr(network, "effective_proxy", lambda url: (None, None))
+    for error in (exc, URLError(exc)):
+        message = network.format_network_error(error, "https://127.0.0.1", active_mode="system")
+        assert "代理配置无效" in message and "secret" not in message
+
+
 def test_resolve_ips_times_out_without_blocking(monkeypatch):
     release = threading.Event()
 
@@ -313,6 +322,47 @@ def test_bare_proxy_connect_failure_redacts_doctor_and_stdio(
         assert str(status) in output and f"***@{endpoint}" in output
     for value in (secret, "user:", state["seen"][0][1]):
         assert value not in doctor.out + doctor.err + proc.stderr + proc.stdout
+
+
+@pytest.mark.parametrize("proxy, no_proxy", [
+    ("user:/{secret}@127.0.0.1:8080", "127.0.0.1"),
+    ("user:/{secret}@127.0.0.1:8080", "localhost"),
+    ("user:pw@127.0.0.1:8080/path?token={secret}", "localhost"),
+    ("http://user:{{PASSWORD_tnku0beq}}@127.0.0.1:8080?token={secret}", "localhost"),
+])
+@pytest.mark.parametrize("command", ["doctor", "mcp", "api"])
+def test_proxy_parse_errors_are_safe_before_connect(fake_host, proxy, no_proxy, command):
+    secret = secrets.token_hex(16)
+    env = _proxy_env_dict(proxy.format(secret=secret))
+    env.pop("https_proxy")
+    env.pop("HTTP_PROXY")
+    env["NO_PROXY"] = no_proxy
+    request = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    # With a bypass, doctor must pass the direct probe before the system opener
+    # parses http_proxy on the subsequent /api/health request.
+    bypass_probe = command == "doctor" and no_proxy == "127.0.0.1"
+    fake_host.get_results["/api/web/bootstrap"] = (200, {})
+    with (fake_host if bypass_probe else nullcontext()) as host:
+        url = host.origin if bypass_probe else "https://127.0.0.1:1"
+        args = [command, "--url", url, "--proxy", "system", "--token", ""]
+        if command == "api":
+            args.append("/api/health")
+        proc = subprocess.run(
+            [sys.executable, "-m", cli.__package__, *args], env=env,
+            cwd=Path(__file__).resolve().parents[1], input=json.dumps(request) + "\n",
+            capture_output=True, encoding="utf-8", timeout=10,
+        )
+    assert secret not in proc.stdout + proc.stderr
+    assert "user:" not in proc.stdout + proc.stderr
+    assert proc.returncode == (0 if command == "mcp" else 1)
+    assert "代理配置无效" in proc.stderr
+    if bypass_probe:
+        assert "direct: OK (HTTP 200" in proc.stdout
+    if command == "mcp":
+        reply = json.loads(proc.stdout)
+        assert reply["id"] == 1 and reply["error"]["code"] == -32603
+        assert "代理配置无效" in reply["error"]["message"]
+        assert secret not in reply["error"]["message"]
 
 
 def test_explicit_proxy_success_redacts_terminal_output(http_proxy_status_server):

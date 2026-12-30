@@ -79,7 +79,7 @@ def open_query(request, timeout, *, retryable):
     """Only replay an explicitly allowed read once, within its original timeout."""
     deadline = time.monotonic() + timeout
     try:
-        return opener.open(request, timeout=timeout)
+        return network.open_request(opener, request, timeout)
     except HTTPError as exc:
         delay = (exc.headers or {}).get("Retry-After", "").strip()
         if exc.code != 429 or not retryable or not re.fullmatch("0?[12]", delay) or deadline - time.monotonic() <= int(delay):
@@ -92,7 +92,7 @@ def open_query(request, timeout, *, retryable):
             # The caller still needs the original 429 for its diagnostic.
             raise
         exc.close()
-    return opener.open(request, timeout=remaining)
+    return network.open_request(opener, request, remaining)
 
 
 def budget_exceeded_message(args, started, calls):
