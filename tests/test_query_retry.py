@@ -7,8 +7,8 @@ import pytest
 
 from proofmesh_client import cli, stdio
 
-def denied(delay):
-    return HTTPError("https://example.test", 429, "rate limit", {"Retry-After": delay}, io.BytesIO())
+def denied(delay, status=429):
+    return HTTPError("https://example.test", status, "denied", {"Retry-After": delay}, io.BytesIO())
 
 def tool(name, **arguments):
     return {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": name, "arguments": arguments}, "id": 8}
@@ -23,38 +23,74 @@ def _opener(monkeypatch, responses):
 def _assert_refused(reply, meta, data, code=-32013):
     assert (reply["error"]["code"], reply["error"]["data"], meta["refused"]) == (code, data, True)
 
-def test_retry_is_bounded_and_exposes_cooldown(monkeypatch):
-    opener, sleep = _opener(monkeypatch, [denied("1"), denied("60")])
-    reply, meta = stdio.remote("https://example.test", None, tool("inspect_task", view="summary"))
-    sleep.assert_called_once_with(1)
-    assert opener.open.call_count == 2
-    _assert_refused(reply, meta, {"http_status": 429, "retry_after_seconds": 60})
-
-@pytest.mark.parametrize("delay", ["3", "60", "not-a-number"])
-def test_retry_rejects_retry_after_outside_short_backoff_window(monkeypatch, delay):
-    opener, sleep = _opener(monkeypatch, denied(delay))
-    with pytest.raises(HTTPError):
-        stdio.open_query(Request("https://example.test/api/tasks"), 10, retryable=True)
-    assert opener.open.call_count == 1
-    sleep.assert_not_called()
-
-def test_retry_after_equal_to_timeout_is_not_replayed(monkeypatch):
-    opener, sleep = _opener(monkeypatch, denied("1"))
-    monkeypatch.setattr(stdio.time, "monotonic", lambda: 0.0)
-    with pytest.raises(HTTPError):
-        stdio.open_query(Request("https://example.test/api/tasks"), 1, retryable=True)
-    assert opener.open.call_count == 1
-    sleep.assert_not_called()
-
-@pytest.mark.parametrize("request_message", [
-    tool("submit_proof"), tool("claim_node"), tool("manage_lease", action="renew"), tool("unknown"),
-    tool("replan_node", action="execute"), tool("task_notes", action="post"), tool("notices", action="ack"),
+@pytest.mark.parametrize("status,delay,timeout", [
+    *((429, delay, 10) for delay in ("0", "-1", "3", "60", "not-a-number")),
+    (429, "1", 1),  # Backoff would consume the entire timeout.
+    *((status, "1", 10) for status in (401, 403, 503)),
 ])
-def test_never_replay_other_tools(monkeypatch, request_message):
-    opener, _ = _opener(monkeypatch, denied("1"))
-    with pytest.raises(HTTPError):
-        stdio.remote("https://example.test", None, request_message)
+def test_ineligible_retry_after_never_sleeps_or_replays(monkeypatch, status, delay, timeout):
+    opener, sleep = _opener(monkeypatch, denied(delay, status))
+    monkeypatch.setattr(stdio.time, "monotonic", lambda: 0.0)
+    with pytest.raises(HTTPError) as caught:
+        stdio.open_query(Request("https://example.test/api/tasks"), timeout, retryable=True)
+    assert caught.value.code == status
     assert opener.open.call_count == 1
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("elapsed", [1.5, 2.5, 3.0], ids=["remaining", "deadline", "overrun"])
+def test_retry_charges_request_and_sleep_to_original_timeout(monkeypatch, elapsed):
+    now = 0.0
+    request = Request("https://example.test/api/tasks")
+    response = io.BytesIO(b"[]")
+    timeouts = []
+
+    def send(req, timeout):
+        nonlocal now
+        timeouts.append(timeout)
+        if len(timeouts) == 1:
+            now += 0.5
+            raise denied("1")
+        return response
+
+    def backoff(seconds):
+        nonlocal now
+        now += elapsed
+
+    _, sleep = _opener(monkeypatch, send)
+    monkeypatch.setattr(stdio.time, "monotonic", lambda: now)
+    sleep.side_effect = backoff
+    if elapsed < 2.5:
+        assert stdio.open_query(request, 3, retryable=True) is response
+        assert timeouts == [3, 1.0]
+    else:
+        with pytest.raises(HTTPError) as caught:
+            stdio.open_query(request, 3, retryable=True)
+        assert caught.value.code == 429
+        assert timeouts == [3]
+    sleep.assert_called_once_with(1)
+
+
+@pytest.mark.parametrize("client", ["mcp", "api"])
+def test_exhausted_backoff_preserves_429_diagnostic(monkeypatch, capsys, client):
+    now = 0
+
+    def oversleep(seconds):
+        nonlocal now
+        now += 30
+
+    opener, sleep = _opener(monkeypatch, denied("1"))
+    monkeypatch.setattr(stdio.time, "monotonic", lambda: now)
+    sleep.side_effect = oversleep
+    if client == "mcp":
+        reply, meta = stdio.remote("https://example.test", None, tool("list_work", view="tasks"), timeout=30)
+        _assert_refused(reply, meta, {"http_status": 429, "retry_after_seconds": 1})
+    else:
+        assert cli.main(["api", "/api/tasks", "--url", "https://example.test"]) == 1
+        assert "Host HTTP 429; retry after 1s" in capsys.readouterr().err
+    sleep.assert_called_once_with(1)
+    assert opener.open.call_count == 1
+
 
 def test_only_get_polling_can_retry(monkeypatch):
     opener, _ = _opener(monkeypatch, [denied("2"), io.BytesIO(b"[]"), denied("1"), denied("60")])
@@ -73,21 +109,6 @@ def test_notification_and_short_timeout_never_retry(monkeypatch):
     reply, _ = stdio.remote("https://example.test", None, tool("list_work", view="tasks"), timeout=1)
     assert reply["error"]["code"] == -32013
     assert opener.open.call_count == 2
-
-@pytest.mark.parametrize("request_message", [
-    tool("task_notes", action="list"),
-    tool("list_work", view="open_nodes", task_id="t"),
-    tool("manage_lease", action="list"),
-    tool("manage_lease", action="status"),
-    tool("replan_node", action="list"),
-    tool("search_knowledge", scope="lemmas"),
-    tool("notices", action="list"),
-])
-def test_read_poll_tools_retry_once_and_return_cooldown(monkeypatch, request_message):
-    opener, _ = _opener(monkeypatch, [denied("1"), denied("45")])
-    reply, meta = stdio.remote("https://example.test", None, request_message)
-    assert opener.open.call_count == 2
-    _assert_refused(reply, meta, {"http_status": 429, "retry_after_seconds": 45})
 
 @pytest.mark.parametrize("path", [
     "/api/tasks/L-725/notes",
@@ -150,24 +171,29 @@ def test_compression_required_429_is_structured_and_not_replayed(monkeypatch, ca
     assert "Host HTTP 429; retry after 30s" in err
     assert "compression required" not in err
 
-@pytest.mark.parametrize(("name", "arguments"), [
-    ("list_work", {"view": "tasks"}),
-    ("inspect_task", {"view": "summary"}),
-    ("search_knowledge", {"scope": "lemmas"}),
-    ("manage_lease", {"action": "status"}),
-    ("manage_lease", {"action": "list"}),
-    ("task_notes", {"action": "list"}),
-    ("notices", {"action": "list"}),
-    ("replan_node", {"action": "list"}),
+@pytest.mark.parametrize("name,arguments,cooldown", [
+    ("list_work", {"view": "tasks"}, 30),
+    ("list_work", {"view": "open_nodes", "task_id": "t"}, 45),
+    ("inspect_task", {"view": "summary"}, 60),
+    ("search_knowledge", {"scope": "lemmas"}, 45),
+    ("manage_lease", {"action": "status"}, 45),
+    ("manage_lease", {"action": "list"}, 30),
+    ("task_notes", {"action": "list"}, 45),
+    ("notices", {"action": "list"}, 30),
+    ("replan_node", {"action": "list"}, 45),
 ])
-def test_v4_orthogonal_read_tools_retry_once_on_429(monkeypatch, name, arguments):
-    opener, _ = _opener(monkeypatch, [denied("1"), denied("30")])
-    msg = {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": name, "arguments": arguments}, "id": 9}
-    reply, meta = stdio.remote("https://example.test", None, msg)
+def test_read_tools_retry_once_and_return_second_cooldown(monkeypatch, name, arguments, cooldown):
+    opener, sleep = _opener(monkeypatch, [denied("1"), denied(str(cooldown))])
+    reply, meta = stdio.remote("https://example.test", None, tool(name, **arguments))
+    sleep.assert_called_once_with(1)
     assert opener.open.call_count == 2
-    _assert_refused(reply, meta, {"http_status": 429, "retry_after_seconds": 30})
+    _assert_refused(reply, meta, {"http_status": 429, "retry_after_seconds": cooldown})
+
 
 @pytest.mark.parametrize(("name", "arguments"), [
+    ("submit_proof", {}),
+    ("claim_node", {}),
+    ("unknown", {}),
     ("manage_lease", {"action": "renew"}),
     ("task_notes", {"action": "post"}),
     ("notices", {"action": "ack"}),
@@ -177,12 +203,13 @@ def test_v4_orthogonal_read_tools_retry_once_on_429(monkeypatch, name, arguments
     ("manage_task", {"action": "create"}),
     ("submit_proof", {"mode": "draft"}),
 ])
-def test_v4_orthogonal_mutating_tools_never_retry(monkeypatch, name, arguments):
-    opener, _ = _opener(monkeypatch, denied("1"))
-    msg = {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": name, "arguments": arguments}, "id": 9}
+def test_mutating_and_unknown_tools_never_retry(monkeypatch, name, arguments):
+    opener, sleep = _opener(monkeypatch, [denied("1"), denied("1")])
+    msg = tool(name, **arguments)
     with pytest.raises(HTTPError):
         stdio.remote("https://example.test", None, msg)
     assert opener.open.call_count == 1
+    sleep.assert_not_called()
 
 def test_401_explains_auth_without_echoing_the_credential_or_response(monkeypatch, capsys):
     monkeypatch.setattr(stdio, "configure_network", Mock())

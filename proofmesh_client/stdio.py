@@ -86,11 +86,12 @@ def open_query(request, timeout, *, retryable):
             raise
         if http_error_details(exc)[1]["error"] == "compression_required":
             raise
-        exc.close()
         time.sleep(int(delay))
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            # The caller still needs the original 429 for its diagnostic.
             raise
+        exc.close()
     return opener.open(request, timeout=remaining)
 
 
