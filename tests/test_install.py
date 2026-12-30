@@ -1,3 +1,4 @@
+import hashlib
 import io
 import itertools
 import json
@@ -5,6 +6,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -658,7 +660,7 @@ def test_install_sh_falls_back_to_versioned_python311_plus(home, fake_host, tmp_
     assert "prover 的 MCP 代理已连通 Host" in result.stdout
 
 def test_install_ps1_python_downloader_supports_gzip_and_blocks_redirects(tmp_path, ps1_downloader):
-    import gzip, hashlib
+    import gzip
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from threading import Thread
 
@@ -881,11 +883,46 @@ def test_revoked_verifier_pat_rotates_resyncs_volume_and_verifies_new_token(home
         assert synced == [old_tok, new_tok]
         assert verified == [new_tok, new_tok]
 
-def test_install_ps1_supports_auto_upgrade_switches():
-    ps1 = (Path(__file__).resolve().parents[1] / "proofmesh_client/installers/install.ps1").read_text(encoding="utf-8")
-    assert "[switch]$AutoUpgrade" in ps1 and "[switch]$NoAutoUpgrade" in ps1
-    assert "'--auto-upgrade'" in ps1 and "'--no-auto-upgrade'" in ps1
-    assert "$AutoUpgrade -and $NoAutoUpgrade" in ps1
+@pytest.mark.parametrize("switches,expected", [
+    (["-AutoUpgrade"], "--auto-upgrade"),
+    (["-NoAutoUpgrade"], "--no-auto-upgrade"),
+    (["-AutoUpgrade", "-NoAutoUpgrade"], None),
+])
+def test_powershell_forwards_upgrade_switches_and_fails_closed(
+    home, fake_host, tmp_path, monkeypatch, switches, expected
+):
+    shell = "powershell.exe" if os.name == "nt" else shutil.which("pwsh")
+    if not shell:
+        pytest.skip("PowerShell required to run install.ps1")
+    if os.name != "nt":
+        (tmp_path / "python.exe").symlink_to(sys.executable)
+        monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("PROOFMESH_PROXY", "direct")
+    fake_host.bundle = tmp_path / "dist"
+    bundle.build(fake_host.bundle)
+    # Record the actual installer handoff without starting Docker.
+    stub = b"import json,sys; print(json.dumps(sys.argv[1:])); sys.exit(17)"
+    fake_host.get_results["/client.pyz"] = (200, stub)
+    fake_host.get_results["/client.pyz.sha256"] = (200, hashlib.sha256(stub).hexdigest().encode())
+    with fake_host as host:
+        script = (host.bundle / "install.ps1").read_text().replace("__ORIGIN__", host.origin)
+        installer = home / "install.ps1"
+        installer.write_text(script, encoding="utf-8-sig")
+        result = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", str(installer), *switches, "verifier"],
+            capture_output=True, timeout=30,
+        )
+    assert result.returncode != 0
+    assert not list(home.rglob(".client-*"))
+    if expected:
+        assert result.stdout, result.stderr
+        args = json.loads(result.stdout)
+        assert args[0] == "login" and args[args.index("--install") + 1] == "verifier"
+        assert [arg for arg in args if arg in ("--auto-upgrade", "--no-auto-upgrade")] == [expected]
+    else:
+        assert not result.stdout and b"AutoUpgrade" in result.stderr and b"NoAutoUpgrade" in result.stderr
+
 
 def test_install_verifier_preserves_auto_upgrade_on_rerun(home, monkeypatch, capsys):
     path = home / "draft_verifier.token"
