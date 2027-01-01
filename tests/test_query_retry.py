@@ -211,6 +211,27 @@ def test_mutating_and_unknown_tools_never_retry(monkeypatch, name, arguments):
     assert opener.open.call_count == 1
     sleep.assert_not_called()
 
+
+@pytest.mark.parametrize("args,delay,hint", [
+    (["doctor"], None, "稍后重试"),
+    (["api", "/api/tasks"], "1", "等待 1 秒"),
+    (["api", "/api/tasks", "--data", "{}"], "secret-delay", "稍后重试"),
+    (["olean", "list"], "37", "等待 37 秒"),
+])
+def test_host_maintenance_is_actionable_without_replay(monkeypatch, capsys, args, delay, hint):
+    monkeypatch.setattr(stdio, "configure_network", Mock())
+    headers = {"Retry-After": delay} if delay is not None else {}
+    body = io.BytesIO(b'{"error":"host_maintenance","message":"secret-body"}')
+    error = HTTPError("https://example.test", 503, "secret-message", headers, body)
+    opener, sleep = _opener(monkeypatch, error)
+    assert cli.main([*args, "--url", "https://example.test", "--token", "secret-token"]) == 1
+    out, err = capsys.readouterr()
+    assert "Host HTTP 503" in err and "维护中" in err and hint in err
+    assert "secret" not in out + err and "缓存仓" not in err
+    assert opener.open.call_count == 1
+    sleep.assert_not_called()
+
+
 def test_401_explains_auth_without_echoing_the_credential_or_response(monkeypatch, capsys):
     monkeypatch.setattr(stdio, "configure_network", Mock())
     def reject(*args, **kwargs):

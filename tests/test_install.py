@@ -158,7 +158,8 @@ def test_granted_planner_separate_mcp_and_no_private_values(home, fake_host, cap
     with fake_host as host:
         assert cli.main(["login", "--url", host.origin, "--install", "1", "2", "3"]) == 0
     text = capsys.readouterr().out
-    assert text.count("复制开始") == 2
+    assert text.count("---------------- 复制开始 ----------------") == 2
+    assert text.count("Planner 提示词复制开始") == 1
     assert "proofmesh-planner" in text
     assert "pm_device_" not in text and SETUP_TOKEN not in text
     assert {p.name for p in home.rglob("*.token")} == {"prover.token", "planner.token"}
@@ -346,14 +347,22 @@ def test_interactive_cancel_does_not_replace_install(home, fake_host):
     assert not host.requests
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell installer")
-def test_powershell_install_and_reinstall(home, fake_host):
+def test_powershell_install_and_reinstall(home, fake_host, monkeypatch):
+    # A second launcher later on PATH must not shadow the working one.
+    launcher = "py.exe" if shutil.which("py.exe") else "python.exe"
+    (home / launcher).touch()
+    monkeypatch.setenv("PATH", os.environ["PATH"] + os.pathsep + str(home))
     fake_host.bundle = home / "dist"
     bundle.build(fake_host.bundle)
     with fake_host as host:
         script = (host.bundle / "install.ps1").read_text().replace("__ORIGIN__", host.origin)
         installer = home / "install.ps1"
         installer.write_text(script, encoding="utf-8-sig")
-        for _ in range(2):
+        for attempt in range(2):
+            if attempt:
+                # An unavailable launcher default must not block versioned probes.
+                monkeypatch.delenv("PYLAUNCHER_ALLOW_INSTALL", raising=False)
+                monkeypatch.setenv("PY_PYTHON", "3.0")
             subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
                             "-File", str(installer), "1", "2"], timeout=40, check=True)
             assert (home / "ProofMesh/v3/client.pyz").read_bytes() == (host.bundle / "client.pyz").read_bytes()
@@ -529,6 +538,17 @@ def test_installed_console_command_format(home, monkeypatch, capsys, proxy):
         assert "alice" not in output.out + output.err and "secret" not in output.out + output.err
     elif proxy:
         assert f'"--proxy", "{proxy}"' in output.out
+
+@pytest.mark.parametrize("role", ["prover", "planner"])
+def test_config_explains_mcp_reload_for_manual_and_agent_setup(home, capsys, role):
+    device_login.show_config("https://example.org", role, home / f"{role}.token")
+    manual, rest = capsys.readouterr().out.split("复制开始", 1)
+    agent = rest.split("复制结束", 1)[0]
+    for instructions in (manual, agent):
+        assert "刷新 MCP 连接" in instructions and "重启客户端" in instructions
+    assert agent.index("刷新 MCP 连接") < agent.index("initialize") < agent.index("tools/list")
+    assert "暂时不要领取任务" in agent
+
 
 def test_device_pat_one_grant_multiple_roles(home, fake_host, capsys):
     fake_host.device_pats = {role: {"member_id": "m1", "role": role, "token_id": "pat_" + role,

@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote
 
-from . import stdio
+from . import planner, stdio
 
 
 def available_roles(grants):
@@ -69,7 +69,10 @@ def authorize(url, roles, *, request):
                 continue
             if exc.code in (400, 403):
                 body = stdio.error_json(exc)
-                if exc.code == 403 and body.get("error") == "no requested role granted":
+                if exc.code == 403 and (
+                    body.get("error") == "no requested role granted"
+                    or ("planner" in roles and body.get("error") == planner.COOLDOWN_ERROR)
+                ):
                     raise
                 detail = _error_detail(exc)
                 exc.close()
@@ -89,7 +92,9 @@ def authorize(url, roles, *, request):
     raise ValueError("授权码已过期，请重试")
 
 
-def missing_role(url, role):
+def missing_role(url, role, cooldown=None):
+    if role == "planner":
+        return planner.onboarding_message(url, cooldown)
     return f"{role.title()}，当前账号未获授权。请在 {url}/account 核对角色，或联系管理员授权。"
 
 
@@ -163,11 +168,44 @@ def _granted_devices(url, account, request_roles, install, cached_member):
         raise ValueError(
             f"当前登录账号 {member} 与本机已有成员 {cached_member} 不一致，请使用 --reauthorize 切换账号"
         )
+    for role, device in issued.items():
+        if (
+            not isinstance(device, dict)
+            or device.get("role") != role
+            or device.get("member_id") != member
+            or not isinstance(device.get("token"), str)
+            or not device["token"].startswith("pmt_")
+        ):
+            raise ValueError("Host 返回的设备凭据不匹配")
+    cooldown = account.get("planner_apply_error")
+    if not isinstance(cooldown, dict) or cooldown.get("error") != planner.COOLDOWN_ERROR:
+        cooldown = None
     for role in sorted(request_roles - allowed):
+        notice = missing_role(url, role, cooldown)
         if not install:
-            raise ValueError(missing_role(url, role))
-        print("已跳过 " + missing_role(url, role))
+            raise ValueError(notice)
+        print("已跳过 " + notice)
     return member, issued
+
+
+def _apply_planner(url, path, host, member, request):
+    path = path.expanduser()
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("请指定普通文件作为 Prover 凭据，不能使用符号链接")
+    # Installer-managed credentials encode both identities. In particular,
+    # reject another site's file before sending a bearer to the requested URL.
+    folder = path.resolve().parent
+    if folder.parent.parent == host.parent.resolve():
+        if folder.parent != host.resolve():
+            raise ValueError("申请凭据属于其他站点，请核对 Host 和 Prover 凭据文件。")
+        try:
+            owner = bytes.fromhex(folder.name).decode()
+        except ValueError:
+            raise ValueError("无法识别申请凭据的成员目录") from None
+        if not owner or (member is not None and owner != member):
+            raise ValueError("申请凭据与本机设备账号不一致，请核对账号。")
+        member = owner
+    return planner.apply_for_login(url, stdio.read_token_file(path), member, request)
 
 
 def device_paths(
@@ -186,18 +224,29 @@ def device_paths(
             return reused
 
     request_roles = roles - reused.keys()
+    application = getattr(args, "apply_planner_with", None)
+    applicant = None
+    if application is not None and "planner" in request_roles:
+        if not install and len(roles) == 1 and not args.token_out and (root / "token").exists():
+            raise ValueError("已有默认凭据，请用 --token-out 指定新的 Planner 凭据路径后再申请")
+        applicant = _apply_planner(url, application, host, cached_member, request)
     try:
         account = authorize(url, request_roles)
     except HTTPError as exc:
-        if exc.code == 403 and stdio.error_json(exc).get("error") == "no requested role granted":
+        body = stdio.error_json(exc) if exc.code == 403 else {}
+        cooldown = body if "planner" in request_roles and body.get("error") == planner.COOLDOWN_ERROR else None
+        if body.get("error") == "no requested role granted" or cooldown is not None:
             exc.close()
+            notices = [missing_role(url, role, cooldown) for role in sorted(request_roles)]
             if not reused:
-                raise ValueError(missing_role(url, "、".join(sorted(request_roles)))) from None
-            for role in sorted(request_roles):
-                print("已跳过 " + missing_role(url, role))
+                raise ValueError(" ".join(notices)) from None
+            for notice in notices:
+                print("已跳过 " + notice)
             return reused
         raise
 
+    if applicant is not None and account.get("member_id") != applicant:
+        raise ValueError("设备授权与申请账号不一致，未保存新凭据。请在个人中心核对并撤销误签的凭据。")
     member, issued = _granted_devices(
         url, account, request_roles, install, cached_member if reused else None
     )
@@ -235,15 +284,6 @@ def device_paths(
                 continue
         pending.append(role)
 
-    for role in sorted(roles):
-        device = issued[role]
-        if (
-            device["role"] != role
-            or device.get("member_id") != member
-            or not isinstance(device.get("token"), str)
-            or not device["token"].startswith("pmt_")
-        ):
-            raise ValueError("Host 返回的设备凭据不匹配")
     for role in keep_existing:
         extra = issued[role]
         revoke_path = "/api/me/tokens/" + quote(extra["token_id"], safe="") + "/revoke"

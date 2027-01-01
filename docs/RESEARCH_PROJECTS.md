@@ -49,5 +49,5 @@ python -I client.pyz mcp \
 
 ## 4. 边界说明
 
-- 本仓库遵循 [AGENTS.md](../AGENTS.md)，保留 4 条成员 CLI。运行时 `--project` 自动拦截参数未内置于 `mcp` 子命令。
+- 本仓库遵循 [AGENTS.md](../AGENTS.md)。`olean list --project` 仅筛选可见快照，`mcp` 子命令不拦截运行时的 `--project` 参数。
 - 服务端交付账本提交按 `/api/v4/projects` 契约通过 `api` 提交或另行适配。

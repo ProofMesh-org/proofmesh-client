@@ -11,6 +11,8 @@ PACKAGE = "proofmesh_client"
 DIRECTORIES = (PACKAGE, "proofmesh_build", "scripts", "tests")
 BASELINE_LINES = 6256  # All package assets at 2849eef, for comparison only.
 COMMANDS = {"mcp", "login", "doctor", "api"}
+# Only the cache command may declare these two actions, never as top-level commands.
+CACHE_COMMANDS = {"cli.py": {"olean"}, "olean/__init__.py": {"list", "pull"}}
 INSTALLERS = {"installers/compose.yml", "installers/install.sh", "installers/install.ps1"}
 DOCKER_MODULES = {"verifier_docker.py", "verifier_installer.py"}
 
@@ -54,7 +56,9 @@ def check_call(node, name, aliases, allowed):
         if not isinstance(value, str) or value.split(".")[0] not in allowed:
             yield f"unreviewed dynamic import {value!r}"
     if function.endswith(".add_parser"):
-        if value not in COMMANDS or any(k.arg == "aliases" for k in node.keywords):
+        if (value not in COMMANDS and value not in CACHE_COMMANDS.get(name, ())) or any(
+            k.arg == "aliases" for k in node.keywords
+        ):
             yield "unreviewed CLI command"
     if function.endswith(".add_argument") and any(
         isinstance(arg, ast.Constant) and arg.value == "--db" for arg in node.args

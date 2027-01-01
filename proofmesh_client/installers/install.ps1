@@ -8,10 +8,17 @@ if ($origin.StartsWith('__')) {
     $artifacts = 'https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist'
 }
 $python = $null; $opts = @()
-foreach ($c in @(,@('py.exe','-3.14'),@('py.exe','-3.13'),@('py.exe','-3.12'),@('py.exe','-3.11'),@('py.exe','-3'),@('python.exe'))) {
-    $cmd = Get-Command $c[0] -CommandType Application -ErrorAction SilentlyContinue
+foreach ($c in @(@('py.exe'),@('py.exe','-3.14'),@('py.exe','-3.13'),@('py.exe','-3.12'),@('py.exe','-3.11'),@('py.exe','-3'),@('python.exe'))) {
+    $cmd = Get-Command $c[0] -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
+    if (!$cmd) { continue }
     $a = @($c | Select-Object -Skip 1)
-    if ($cmd) { & $cmd.Source @a -c 'import sys; sys.exit(sys.version_info < (3,11))' 2>$null; if ($LASTEXITCODE -eq 0) { $python = $cmd.Source; $opts = $a; break } }
+    try {
+        & $cmd.Source @a -c 'import sys; sys.exit(sys.version_info < (3,11))' 2>$null
+    } catch [System.Management.Automation.RemoteException] {
+        # Windows PowerShell 5.1 can turn a missing runtime on stderr into a terminating error.
+        continue
+    }
+    if ($LASTEXITCODE -eq 0) { $python = $cmd.Source; $opts = $a; break }
 }
 if (!$python) { throw 'Python 3.11+ required.' }
 $dir = Join-Path $env:LOCALAPPDATA 'ProofMesh\v3'

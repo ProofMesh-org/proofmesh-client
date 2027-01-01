@@ -44,7 +44,9 @@ Host 侧 v4 身份迁移与成员公告以 [ProofMesh 成员接入与 v4 升级]
 
 ### 相对 2.x 的命令变化
 
-- `install`、`register`、`run`、`clients`、`connect`、`upgrade`、`--restart` 和自动卸载退出；客户端仅保留 `login`、`doctor`、`api`、`mcp` 四条命令，并输出标准启动参数由用户或其 Agent 注册。
+- `install`、`register`、`run`、`clients`、`connect`、`upgrade`、`--restart` 和自动卸载退出。客户端提供 `login`、`doctor`、`api`、`mcp`，并输出标准启动参数由用户或其 Agent 注册。
+- [`olean list/pull`](../README.md#lean-编译缓存) 是可选的独立命令。需要 Host 支持快照查询和授权，旧 Host 返回 404 时可继续在本地构建。无需迁移凭据或 MCP 配置。退回旧客户端后可按项目原有流程重新构建缓存。强制退出或断电可能中断逐文件替换，恢复前请核对工作区，必要时从可信源码重新构建。
+- v1 安装要求可信导出端确认所有模块均为传统单文件产物，在 `olean-manifest.v1.json` 顶层标记 `"artifact_layout": "single-olean-v1"`，并将清单和分片一同登记。客户端不会执行或解析不受信的 Lean 产物来猜测模块布局。缺少清单或标记的旧单文件快照可用 `--force-toolchain` 仅下载，不会写入 Lake。需要安装时请重新审核、导出和登记，勿手工补标记。未知布局与含额外配套文件的归档均拒绝。已有同模块配套文件时请使用干净工作区或在原工程重新构建。
 - `provide`、`prover-prompt`、`--agent-slot` 与无效的 `--allow-agent-approve-replan` 退出；Agent 自行调度，权限由 Host 决定。
 - Verifier 部署已随 ProofMesh v4（Cutover-3B）迁至独立服务 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier)（`pm-worker --service`）；原 `worker.pyz` 与直连 `pm-host` 的 Docker/Direct 路径退役（`--direct` 给出迁移提示）。菜单 4 自动通过 Docker Compose v2 以 `PM_VERIFY_WORKER_TOKEN_FILE` 运行统一验证节点（详见 [README 独立验证节点](../README.md#独立验证节点)）；旧 `participant-v3.1/v3.2` 容器由服务端兼容层平滑承载。
 - MCP stdio 代理使用 v4 正交工具集（`list_work`、`inspect_task`、`search_knowledge`、`manage_lease`、`submit_proof(mode=draft|final)`、`decompose_node(mode=skeleton|refinement)`、`task_notes`、`notices`、`manage_task`、`replan_node`）；草稿验证统一通过 `submit_proof(mode="draft")`，正式提交复用同一工具的 `mode="final"`。内置草稿队列退役时，仍允许持有有效租约的成员提交正式证明；`api` 对 `/api/v4/projects` 等只读路径支持有界 429 重试（见[研究项目指引](RESEARCH_PROJECTS.md#3-gzip-压缩与-http-429-行为)）。

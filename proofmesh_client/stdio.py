@@ -127,7 +127,8 @@ def claim_window(name, arguments, response, *, data=None):
     if name == "decompose_node" and isinstance(data, dict):
         nested = data.get("decomposition")
         data = (nested if isinstance(nested, dict) else data).get("kept_claim")
-    if not isinstance(data, dict) or data.get("dispatched") is False:
+    if (not isinstance(data, dict) or data.get("dispatched") is False
+            or data.get("status") in ("STAGED", "PRUNED")):
         return None
     node_id, epoch = data.get("node_id"), data.get("lease_epoch")
     agent_id = (arguments.get("agent_id") if isinstance(arguments, dict) else None) or data.get("claimed_by")
@@ -140,7 +141,9 @@ class LeaseTracker:
     """Track verified drafts and durable submission receipts inside one proxy process."""
 
     def __init__(self):
+        self.released_epochs = {}
         self.claims, self.verified, self.receipts, self.pending, self.draft_retired = {}, {}, set(), PendingJobs(), False
+        self.retired_epochs = set()
 
     def resolve_key(self, args):
         key = lease_key(args)
@@ -161,6 +164,38 @@ class LeaseTracker:
                     or digest_args(args, draft=True) in self.verified.get(key, ()))
         return self.claims.get(key, {}).get("lease_epoch") == args["lease_epoch"] and verified
 
+    def retire_through(self, node_id, epoch):
+        # Epochs belong to a node, not an agent. A new grant or a confirmed
+        # release also ends earlier grants held under a different agent ID.
+        self.released_epochs[node_id] = max(epoch, self.released_epochs.get(node_id, 0))
+        for key, held in list(self.claims.items()):
+            if key[1] == node_id and held["lease_epoch"] <= epoch:
+                self.forget(key)
+
+    def observe_release(self, args, receipt, *, current_lease=False):
+        node = args.get("node_id")
+        if (not isinstance(receipt, dict) or receipt.get("ok") is False
+                or receipt.get("released") is not True
+                or not isinstance(node, str) or receipt.get("node_id") != node):
+            return
+        epoch, requested = receipt.get("lease_epoch"), args.get("lease_epoch")
+        if type(epoch) is not int or epoch <= 0:
+            return
+        if requested is not None and (type(requested) is not int or requested != epoch):
+            return
+        owner = args.get("agent_id", receipt.get("agent_id"))
+        if receipt.get("agent_id", owner) != owner:
+            return
+        for key, held in self.claims.items():
+            if key[1] != node:
+                continue
+            if requested is None and not current_lease and held["lease_epoch"] < epoch:
+                return
+            if held["lease_epoch"] == epoch and owner is not None and key[0] != owner:
+                return
+        self.retire_through(node, epoch)
+        return True
+
     def track(self, name, args, data):
         if isinstance(args, dict) and all(isinstance(args.get(k, ""), str) for k in ("node_id", "agent_id", "submission_id")):
             return self.pending.track(name, self.claims.get(self.resolve_key(args)), args, data)
@@ -171,10 +206,37 @@ class LeaseTracker:
         for job in self.pending.drafts.pop(key, ()):
             self.pending.discard(job)
 
+    def forget_retired(self, rows):
+        # A failed job alone does not prove a rollback. Trust explicit rows
+        # even before a delayed split receipt arrives with its old kept_claim.
+        # Expiry or force-release projects STAGED before pruning. The summary
+        # may still expose the former claimed_by, so trust status + epoch.
+        archived = {(row["node_id"], row["lease_epoch"]) for row in rows
+                    if isinstance(row, dict) and row.get("status") in ("PRUNED", "STAGED")
+                    and isinstance(row.get("node_id"), str) and type(row.get("lease_epoch")) is int
+                    and row["lease_epoch"] > 0}
+        self.retired_epochs.update(archived)
+        for key, claim in list(self.claims.items()):
+            if (claim["node_id"], claim["lease_epoch"]) in archived:
+                self.forget(key)
+
     def observe(self, name, args, response):
         if not isinstance(args, dict):
             return
-        if not request_succeeded(response):
+        success = request_succeeded(response)
+        if success and name == "manage_lease" and args.get("action") == "release":
+            # Omitting the epoch releases the Host's current lease. Another
+            # proxy may have reclaimed the node since our last observation.
+            if "lease_epoch" in args and args["lease_epoch"] is None:
+                return
+            return self.observe_release(args, tool_data(response), current_lease=True)
+        if success and (name == "report_failure" or (name == "save_checkpoint" and args.get("release") is True)):
+            receipt = tool_data(response)
+            # Older Hosts can omit these fields. Preserve the legacy fallback
+            # for such replies without using them as a cross-agent watermark.
+            if isinstance(receipt, dict) and all(k in receipt for k in ("node_id", "lease_epoch", "released")):
+                return self.observe_release(args, receipt)
+        if not success:
             res = response.get("result") if isinstance(response, dict) else None
             rejected = isinstance(res, dict) and res.get("isError")
             if is_draft(name, args) and rejected:
@@ -182,6 +244,24 @@ class LeaseTracker:
                 if "retired" in err_text or f"not configured for {receipt_operation(name, args)}" in err_text:
                     self.draft_retired = True
             return rejected or isinstance(response, dict) and "error" in response
+        if name == "inspect_task" and args.get("view") == "summary":
+            page = tool_data(response)
+            if isinstance(page, dict) and page.get("ok") is not False:
+                rows = [page["node"]] if "node" in page else page.get("nodes")
+                if isinstance(rows, list):
+                    self.forget_retired(rows)
+            return True
+        if (name in ("save_checkpoint", "report_failure")
+                or (name == "manage_lease" and args.get("action") == "status")):
+            receipt = tool_data(response)
+            if isinstance(receipt, dict) and receipt.get("status") in ("PRUNED", "STAGED"):
+                if receipt.get("ok") is False or receipt.get("node_id") != args.get("node_id"):
+                    return
+                if name != "manage_lease" and (receipt.get("released") is not True
+                        or (args.get("lease_epoch") is not None and args["lease_epoch"] != receipt.get("lease_epoch"))):
+                    return
+                self.forget_retired([receipt])
+                return True
         data = None
         digest = None
         if name in (*SUBMISSIONS, "get_verification_job"):
@@ -208,7 +288,6 @@ class LeaseTracker:
         current = self.claims.get(key)
         if current and args.get("lease_epoch", current["lease_epoch"]) == current["lease_epoch"]:
             if name == "report_failure":
-                receipt = tool_data(response)
                 if not isinstance(receipt, dict) or any(receipt.get(k, v) != v for k, v in current.items()):
                     return
                 if receipt.get("released", args.get("release") is not False) is not True:
@@ -220,7 +299,15 @@ class LeaseTracker:
                     self.receipts.add(digest or digest_args(args))
                 self.forget(key)
         if claim := claim_window(name, args, response, data=data):
+            if (claim["node_id"], claim["lease_epoch"]) in self.retired_epochs:
+                return True
             key = lease_key(claim)
+            # A delayed split can arrive before its release receipt. Never
+            # replace a newer claim (or discard its pending draft) on replay.
+            if claim["lease_epoch"] <= self.released_epochs.get(key[1], -1):
+                return True
+            if claim["lease_epoch"] > 1:
+                self.retire_through(key[1], claim["lease_epoch"] - 1)
             if self.claims.get(key) != claim:
                 self.forget(key)
             self.claims[key] = claim
@@ -253,11 +340,16 @@ def http_error_details(exc):
         data["error"] = "compression_required"
         msg = "Host HTTP 429 (compression required): check proxy forwarding of Accept-Encoding: gzip and response decoding"
     elif code == 429 or 500 <= code < 600:
-        data["error"] = "rate_limited" if code == 429 else "server_error"
-        msg = f"Host HTTP {code} ({data['error'].replace('_', ' ')})"
         if retry is not None:
             data["retry_after_seconds"] = retry
-            if code == 429:
+        if code == 503 and error_json(exc).get("error") == "host_maintenance":
+            data["error"] = "host_maintenance"
+            wait = f"请等待 {retry} 秒后重试" if retry is not None else "请稍后重试"
+            msg = f"Host HTTP 503 (host_maintenance) 站点维护中，{wait}"
+        else:
+            data["error"] = "rate_limited" if code == 429 else "server_error"
+            msg = f"Host HTTP {code} ({data['error'].replace('_', ' ')})"
+            if code == 429 and retry is not None:
                 msg += f"; retry after {retry}s"
     else:
         msg = f"Host HTTP {code}"
@@ -283,8 +375,8 @@ def remote(url, token, message, timeout=1100):
                     print(f"Proxy error: HTTPError - {reason}", file=sys.stderr)
             elif exc.code == 429 and polling:
                 code, reason = -32013, "Query rate limit exceeded"
-            elif exc.code == 503 and body.get("error") == "host_maintenance":
-                code, reason, details["error"] = -32012, "Host is under maintenance.", "host_maintenance"
+            elif exc.code == 503 and mapped.get("error") == "host_maintenance":
+                code, reason, details = -32012, "Host is under maintenance.", mapped
             elif exc.code == 503 and body == {"error": "Host upgrade in progress"}:
                 # Deprecated pre-#387 Python Host compat; Rust pm-host emits 503 host_maintenance (-32012).
                 code = -32011

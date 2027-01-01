@@ -47,6 +47,8 @@ def test_advisory_scale_includes_assets_and_distinguishes_head(package, capsys):
     ("from .. import engine", "outside client package"),
     ("import sqlite3", "forbidden import sqlite3"),
     ("commands.add_parser('worker')", "unreviewed CLI command"),
+    ("commands.add_parser('pull')", "unreviewed CLI command"),
+    ("commands.add_parser('olean')", "unreviewed CLI command"),
     ("parser.add_argument('--db')", "--db mode"),
     ("import subprocess as sp\nsp.run(['docker', 'info'])", "outside Verifier installer"),
     ("from subprocess import Popen", "outside Verifier installer"),

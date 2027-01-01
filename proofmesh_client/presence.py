@@ -26,7 +26,7 @@ class Presence:
     def refused(self, details):
         if details.get("http_status") in (401, 403) or details.get("error") == "compression_required":
             self.stop.set()
-        elif details.get("http_status") == 429:
+        elif details.get("http_status") == 429 or details.get("error") == "host_maintenance":
             self.defer_until = max(self.defer_until, monotonic() + details.get("retry_after_seconds", 120))
 
     def close(self):

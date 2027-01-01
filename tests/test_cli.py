@@ -9,7 +9,7 @@ def test_cli_surface(capsys):
     with pytest.raises(SystemExit) as done:
         cli.main(["--help"])
     assert done.value.code == 0
-    assert "{mcp,login,doctor,api}" in capsys.readouterr().out
+    assert "{mcp,login,doctor,api,olean}" in capsys.readouterr().out
     for cmd in ["provide", "worker", "upgrade", "install", "connect", "status"]:
         with pytest.raises(SystemExit):
             cli.main([cmd])

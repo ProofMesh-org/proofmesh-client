@@ -29,6 +29,7 @@ class FakeHost:
         self.device_roles = None
         self.device_start_error = None
         self.device_poll_error = None
+        self.planner_apply_result = None
         self.draft_enroll = None
         self.disable_native_enroll = False
         self.tools_hash = "hash-1"
@@ -124,6 +125,12 @@ class FakeHost:
                 path = urlsplit(self.path).path
                 with owner._lock:
                     owner.requests.append(("POST", path, body))
+                if path == "/api/me/planner/apply" and owner.planner_apply_result is not None:
+                    if self.headers.get("Authorization") != "Bearer " + owner.token:
+                        return self._send(401, {"error": "credential required"})
+                    if body != {} or self.headers.get("Content-Type") != "application/json":
+                        return self._send(400, {"error": "unexpected_apply_fields"})
+                    return self._send(*owner.planner_apply_result)
                 if path == "/auth/github/device/start":
                     if owner.device_start_error is not None:
                         return self._send(*owner.device_start_error)
