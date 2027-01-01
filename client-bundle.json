@@ -7,16 +7,16 @@
   },
   "files": {
     "client.pyz": {
-      "sha256": "1e13f25d71fec0f953075c570c48af1d9ef91cc72c7e68e1d8838d0e20539d60",
-      "size": 57483
+      "sha256": "4a500bb242d727c34f30d833317cd4c75b6e93685feb4717efc5e3518ab96ed3",
+      "size": 76519
     },
     "install.sh": {
       "sha256": "dc2a0e50c61883ed89591327981a1a12377c86673b35aa61036ee444948fa81f",
       "size": 2303
     },
     "install.ps1": {
-      "sha256": "e78fc6aa250d273ae24cf8dd623c08fdf85c591d6cdf969bfedf1d58d86b492c",
-      "size": 3222
+      "sha256": "8eb9c53ad766456e624f29f505d7050da9aaa0ceb2b94fb5978a1fa45b2ee16a",
+      "size": 3458
     }
   }
 }
