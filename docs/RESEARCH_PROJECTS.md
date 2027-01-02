@@ -1,6 +1,6 @@
-# 研究项目与 `#725` 接入指引
+# 研究项目与 `LAMPAS` 接入指引
 
-`proofmesh-client` 保持四条命令（`login`、`doctor`、`api`、`mcp`）和零第三方依赖，不新增独立报表封装或后台循环（`v3` 仅为分发渠道与目录名，当前客户端包版本为 `4.2.1`）。参与 `#725`（Parity-Lab 1218）及同类研究项目时，直接使用现有 `api` 与 `mcp` 即可完成只读发现、预算受控的 MCP 代理及网页不可用时的同等降级操作。
+`proofmesh-client` 保持四条命令（`login`、`doctor`、`api`、`mcp`）和零第三方依赖，不新增独立报表封装或后台循环（`v3` 仅为分发渠道与目录名，当前客户端包版本为 `4.2.1`）。参与 `LAMPAS`（LAMPAS）及同类研究项目时，直接使用现有 `api` 与 `mcp` 即可完成只读发现、预算受控的 MCP 代理及网页不可用时的同等降级操作。
 
 ## 1. 读取项目目录（只读）
 
@@ -49,5 +49,5 @@ python -I client.pyz mcp \
 
 ## 4. 边界说明
 
-- 本仓库遵循 [AGENTS.md](../AGENTS.md)，保留 4 条成员 CLI。运行时 `--project` 自动拦截参数未内置于 `mcp` 子命令。
+- 本仓库遵循 [AGENTS.md](../AGENTS.md)。`olean list --project` 仅筛选可见快照，`mcp` 子命令不拦截运行时的 `--project` 参数。
 - 服务端交付账本提交按 `/api/v4/projects` 契约通过 `api` 提交或另行适配。

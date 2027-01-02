@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
-from . import __version__, device_auth, network, stdio, verifier_enrollment, verifier_installer
+from . import __version__, device_auth, network, planner, stdio, verifier_enrollment, verifier_installer
 from .device_auth import (
     CredentialMismatchError,
     _error_detail,
@@ -44,7 +44,7 @@ MENU = """你想怎样参与？（可多选）
 
   1  Prover      领取证明节点，用 Lean 编写并提交证明。任何级别模型可参与
   2  Researcher  参与开放课题的探索，研究思路、寻找反例或提出拆解方案。高级模型可额外勾选
-  3  Planner     创建课题、拆分证明任务，审阅并整合成员的成果。需管理员授予 Planner 权限
+  3  Planner     创建课题、拆分证明任务，审阅并整合成员的成果。支持先通后审的站点可自助开通
   4  Verifier    用 Docker 运行统一验证节点（草稿 / 授权后可接正式 L1），需 Docker Compose v2
 
 输入编号，空格分隔。输入 all 全选，回车退出。"""
@@ -124,6 +124,8 @@ def login(args):
         roles = set(args.role or ["prover"])
     if "trusted_verifier" in roles:
         raise ValueError(VERIFIER_NOTICE)
+    if getattr(args, "apply_planner_with", None) is not None and "planner" not in roles:
+        raise ValueError("--apply-planner-with 仅用于申请 Planner，请选择 --role planner 或 --install planner")
     if args.token_out and (install or len(roles) != 1):
         raise ValueError("--token-out requires one explicit login role")
     if args.token_out and args.token_out.expanduser().exists():
@@ -180,6 +182,8 @@ def show_config(url, role, path, proxy=None):
     argv += ["--token-file", str(path)]
     join = subprocess.list2cmdline if os.name == "nt" else shlex.join
     print(f"""
+首次写入或更新配置后，请在 AI 客户端刷新 MCP 连接或重启客户端，以加载工具列表。
+
 方式一：手动配置 MCP
 将下面的启动命令填入你的 Agent 的 MCP 配置，服务名称填 {name}，连接方式选 stdio。
 如果命令和参数分开填写，请按方式二中的 command 和 args 填写。
@@ -192,10 +196,13 @@ def show_config(url, role, path, proxy=None):
 command：{command}
 args：{json.dumps(argv, ensure_ascii=False)}
 
+写入配置后请刷新 MCP 连接。如无法刷新，请提示我重启客户端再检查工具列表。
 请保留其他服务。同名冲突先问我。只传入 token 文件路径，不要读取、打印或复制令牌内容。
 配置后请通过 MCP 执行 initialize 和 tools/list，汇报连接结果和可用工具。
 如需重启或授权，请说明具体操作。暂时不要领取任务。
 ---------------- 复制结束 ----------------""")
+    if role == "planner":
+        print(planner.startup_prompt(url, name))
 
 
 def finish_install(url, paths, modes, proxy=None, auto_upgrade=None):
@@ -255,6 +262,10 @@ def add_login(commands):
     parser.add_argument("--url", required=True)
     parser.add_argument("--name", default="v3-" + uuid.uuid4().hex[:12])
     parser.add_argument("--token-out", type=Path)
+    parser.add_argument(
+        "--apply-planner-with", type=Path, metavar="PROVER_TOKEN_FILE",
+        help="使用同一 Host 的 Prover 凭据文件，交互确认开通 Planner 后继续设备授权",
+    )
     parser.add_argument("--reauthorize", action="store_true", help="sign in again to switch GitHub accounts")
     parser.add_argument(
         "--proxy",

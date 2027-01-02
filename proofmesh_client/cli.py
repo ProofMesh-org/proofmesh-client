@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-from . import __version__, device_login, network, stdio, submissions
+from . import __version__, device_login, network, planner, stdio, submissions
 from .validation import validate_host_url
 
 
@@ -35,6 +35,26 @@ def _check_client_update(url, runtime):
         )
 
 
+def _doctor_runtime(url, token, verifier):
+    # Verifier credentials cannot read /api/runtime. Private dashboards may
+    # also deny anonymous runtime requests, but bootstrap is always public.
+    try:
+        runtime = device_login.request(url, "/api/runtime", None if verifier else token)
+    except HTTPError as exc:
+        if not verifier or exc.code not in (401, 403):
+            raise
+        exc.close()
+        runtime = device_login.request(url, "/api/web/bootstrap")
+        if not isinstance(runtime, dict) or not planner.available(runtime):
+            raise ValueError("/api/runtime 受限，无法确认站点能力") from None
+        print("/api/runtime 受限，已通过 /api/web/bootstrap 核对站点能力")
+        return runtime
+    if not isinstance(runtime, dict) or runtime.get("service") != "ProofMesh":
+        raise ValueError("/api/runtime failed")
+    print("/api/runtime OK")
+    return runtime
+
+
 def doctor(url, token, proxy=None):
     if sys.version_info < (3, 11):
         raise ValueError("Python 3.11+ required")
@@ -47,11 +67,10 @@ def doctor(url, token, proxy=None):
         print("/api/health OK")
         primary_role = health.get("role")
         roles = set(health.get("roles") or ()) | ({primary_role} if primary_role else set())
-        runtime = device_login.request(url, "/api/runtime", None if primary_role in device_login.VERIFIER_DEVICES else token)
-        if runtime.get("service") != "ProofMesh":
-            raise ValueError("/api/runtime failed")
-        print("/api/runtime OK")
+        runtime = _doctor_runtime(url, token, primary_role in device_login.VERIFIER_DEVICES)
         _check_client_update(url, runtime)
+        if token and health.get("member_id") and planner.available(runtime):
+            planner.show_status(url, token, device_login.request, role=primary_role)
         if primary_role in device_login.VERIFIER_DEVICES or "trusted_verifier" in roles:
             enroll = device_login._worker_enroll(url, token)
             if enroll.get("quarantined") is True:
@@ -131,6 +150,8 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "mcp":
         return stdio.main(argv[1:])
+    from . import olean
+
     parser = argparse.ArgumentParser(prog="proofmesh-client", allow_abbrev=False)
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -138,6 +159,7 @@ def main(argv=None):
     device_login.add_login(commands)
     check = commands.add_parser("doctor", help="check Python and optionally the Host")
     api = commands.add_parser("api", help="send a JSON GET or POST to the Host")
+    olean.add_commands(commands.add_parser("olean", help="查看或拉取 Lake 编译缓存", allow_abbrev=False))
     for command in (check, api):
         command.add_argument("--url", default=None)
         command.add_argument("--proxy", default=None,
@@ -172,6 +194,8 @@ def main(argv=None):
     try:
         if args.command == "login":
             return device_login.login(args) or 0
+        if args.command == "olean":
+            return olean.run(args)
         if args.url is not None:
             validate_host_url(args.url, secure_for=args.command)
             args.url = args.url.rstrip("/")
@@ -193,11 +217,17 @@ def main(argv=None):
         print("已取消", file=sys.stderr)
         return 130
     except HTTPError as exc:
+        if args.command == "api" and exc.code == 429:
+            hint = planner.rate_limit_message(args.url, stdio.error_json(exc))
+            if hint:
+                exc.close()
+                print(hint, file=sys.stderr)
+                return 1
         delay = (exc.headers or {}).get("Retry-After", "").strip()
         with exc:
             message, details = stdio.http_error_details(exc)
             detail = device_login._error_detail(exc)
-        if details.get("error") == "compression_required":
+        if details.get("error") in ("compression_required", "host_maintenance"):
             print(message, file=sys.stderr)
             return 1
         wait = f"; retry after {delay}s" if exc.code == 429 and "retry_after_seconds" in details else ""
