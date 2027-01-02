@@ -161,6 +161,6 @@ python -I client.pyz olean pull --task T --slice frozen-ancestors --into ./LakeP
 ## 文档导航
 
 - 兼容性矩阵、2.x / 3.0 迁移、DEV 渠道、升级回滚与卸载：[兼容、迁移与回滚说明](docs/COMPATIBILITY.md)
-- 研究项目（含 `#725`）接入、预算与 gzip / 429 规则：[研究项目指引](docs/RESEARCH_PROJECTS.md)
+- 研究项目（含 `LAMPAS`）接入、预算与 gzip / 429 规则：[研究项目指引](docs/RESEARCH_PROJECTS.md)
 - 本地构建、测试与 CI 验证：[贡献指南](CONTRIBUTING.md)
 - 契约夹具与清单说明：[契约夹具说明](contract/README.md)
