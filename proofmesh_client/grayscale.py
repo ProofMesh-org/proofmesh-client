@@ -494,7 +494,8 @@ def _validate_explicit_signature(raw_sig, module_name):
             error_code="invalid_module_signatures",
             module_name=module_name,
         )
-    return single
+    # Only validate the folded copy. Whitespace inside Lean literals is significant.
+    return raw_sig
 
 
 def inspect_lean_source(code):

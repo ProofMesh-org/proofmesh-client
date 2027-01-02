@@ -764,22 +764,6 @@ def test_f05_namespace_scopes_private_filter_modifier_stripping_and_no_wire_sign
     norm_omitted, _ = prepare_submission_payload({"modules": packed})
     assert "signatures" not in norm_omitted["modules"][0]
 
-    norm_explicit, _ = prepare_submission_payload(
-        {
-            "modules": [
-                {
-                    "module_name": "GrayNs.Root",
-                    "role": "proof",
-                    "code": repro_src,
-                    "signatures": ["theorem   GrayNs.Root.main  :  42 + 0 = 42"],
-                }
-            ]
-        }
-    )
-    assert norm_explicit["modules"][0]["signatures"] == [
-        "theorem GrayNs.Root.main : 42 + 0 = 42"
-    ]
-
     # Invalid explicit signatures (containing `:=`, kernel axiom collision, or on `definitions`) are rejected.
     for bad_mod in (
         {
@@ -810,6 +794,27 @@ def test_f05_namespace_scopes_private_filter_modifier_stripping_and_no_wire_sign
         with pytest.raises(SubmissionValidationError) as exc_sig:
             prepare_submission_payload({"modules": [bad_mod]})
         assert exc_sig.value.error_code == "invalid_module_signatures"
+
+
+def test_explicit_signatures_reach_host_verbatim(tmp_path, fake_host):
+    signatures = [
+        'theorem T : "a  b".length = 4',
+        r'theorem Escape : "a\"  b".length = 5',
+        'theorem Raw : r#"a  b"#.length = 4',
+        'theorem Id («a  b» : Nat) : «a  b» = «a  b»',
+        'theorem   Comment : 1 -- keep the newline\n  = 1',
+    ]
+    code = "".join(f"{sig} := by rfl\n" for sig in signatures)
+    (tmp_path / "Demo.lean").write_text(code, encoding="utf-8")
+    modules = pack_modules(module_dir=tmp_path)
+    modules[0]["signatures"] = signatures
+    payload = {"node_id": "n1", "operation": "submit_proof", "modules": modules}
+    with fake_host as host:
+        assert cli.main(["api", "/api/verification-jobs", "--url", host.origin, "--proxy", "direct",
+                         "--token", host.token, "--data", json.dumps(payload)]) == 0
+        sent = host.requests[-1][2]["modules"][0]
+        assert sent["code"] == code
+        assert sent["signatures"] == signatures
 
 
 def test_f08_module_name_ascii_reserved_roots_windows_devices_case_uniqueness_and_verify_draft(
