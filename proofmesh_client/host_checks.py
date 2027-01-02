@@ -34,20 +34,20 @@ def request(url, path, token=None, data=None, *, timeout=None, compress=None):
     headers = {}
     if token:
         headers["Authorization"] = "Bearer " + token
+    clean_path = urlsplit(path).path
     raw_len = 0
     if data is not None:
         raw_bytes = bytes(data) if isinstance(data, (bytes, bytearray)) else json.dumps(data, allow_nan=False).encode("utf-8")
         raw_len = len(raw_bytes)
-        data, extra_headers = http_transport.encode_json_request(raw_bytes, compress=compress)
+        data, extra_headers = http_transport.encode_host_request(clean_path, raw_bytes, compress=compress)
         headers["Content-Type"] = "application/json"
         headers.update(extra_headers)
     req = Request(url + path, data, headers)
-    clean_path = urlsplit(path).path
     retryable = data is None and _pollable_path(clean_path)
     if timeout is None:
         heavy = data is not None and (
-            raw_len > http_transport.GZIP_REQUEST_THRESHOLD_BYTES
-            or clean_path.rstrip("/") == "/api/verification-jobs"
+            clean_path == "/mcp" and raw_len > http_transport.GZIP_REQUEST_THRESHOLD_BYTES
+            or clean_path == "/api/verification-jobs"
         )
         timeout = http_transport.LARGE_REQUEST_TIMEOUT if heavy else 30
     with stdio.open_query(req, timeout, retryable=retryable) as reply:

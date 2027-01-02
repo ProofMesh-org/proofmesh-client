@@ -2,6 +2,7 @@
 
 import os
 import re
+import stat
 from pathlib import Path
 
 VERIFIER_CHANNELS = ("default", "pmev")
@@ -163,9 +164,7 @@ def derive_module_name(rel_path):
     if not isinstance(rel_path, (str, Path)):
         raise SubmissionValidationError("模块路径必须为字符串或路径对象", error_code="invalid_module_path")
     normalized = str(rel_path).replace("\\", "/").strip()
-    while normalized.startswith("./"):
-        normalized = normalized[2:]
-    normalized = normalized.lstrip("/")
+    normalized = normalized.removeprefix("./")
     if not normalized.endswith(".lean"):
         raise SubmissionValidationError(
             f"模块文件必须以 .lean 结尾：{rel_path}",
@@ -173,7 +172,7 @@ def derive_module_name(rel_path):
             path=str(rel_path),
         )
     stem_path = normalized[:-5]
-    parts = stem_path.split("/")
+    parts = stem_path.replace("/", ".").split(".")
     if not stem_path or any(not p or p in (".", "..") for p in parts):
         raise SubmissionValidationError(
             f"模块相对路径包含非法分段：{rel_path}",
@@ -532,41 +531,73 @@ def infer_module_role(code, *, signatures=None, inspected=None):
 def _parse_module_spec(spec):
     """Parse an explicit --module entry ('path/to/File.lean' or 'Explicit.Mod=path/to/File.lean')."""
     text = str(spec)
-    if "=" in text and not Path(text).exists():
+    if "=" in text:
         left, right = text.split("=", 1)
         candidate = left.strip()
         if candidate and right.strip() and "=" not in candidate and "/" not in candidate and "\\" not in candidate:
             _validate_user_module_name(candidate)
-            return candidate, Path(right.strip())
-    return None, Path(text)
+            return candidate, _module_path(right.strip())
+    return None, _module_path(text)
 
 
-def _read_lean_file(path):
+def _module_path(text):
+    path = Path(text)
+    if ".." in path.parts or "//" in text.replace("\\", "/") or not text.endswith(".lean"):
+        raise SubmissionValidationError(f"非法模块路径：{text}", error_code="invalid_module_path")
+    return path.absolute()
+
+
+def _check_links(path):
+    for part in (*reversed(path.parents), path):
+        if part.is_symlink() or (os.name == "nt" and part.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise SubmissionValidationError(f"不允许链接：{part}", error_code="invalid_module_path")
+
+
+def _open_input(path):
+    if os.name == "nt":
+        _check_links(path)
+        before = path.stat()
+        fd = os.open(path, os.O_RDONLY | os.O_BINARY)
+        if not os.path.samestat(before, os.fstat(fd)):
+            os.close(fd)
+            raise SubmissionValidationError("读取前文件已更换", error_code="invalid_module_path")
+        return fd
+    # Pin each parent directory so a rename cannot redirect a later open.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    parent = os.open(path.anchor, flags | os.O_DIRECTORY)
     try:
-        raw = path.read_bytes()
-    except OSError as exc:
-        raise SubmissionValidationError(
-            f"无法读取 Lean 模块文件 {path}: {exc}",
-            error_code="module_read_error",
-            path=str(path),
-        ) from exc
+        for part in path.parts[1:-1]:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return os.open(path.name, flags, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def read_utf8_file(path, limit, error_code):
+    path = Path(path).absolute()
     try:
-        text = raw.decode("utf-8")
+        with os.fdopen(_open_input(path), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise SubmissionValidationError(f"只接受普通文件：{path}", error_code="invalid_file_type")
+            if info.st_size > limit or len(raw := stream.read(limit + 1)) > limit:
+                raise SubmissionValidationError(f"文件超过 {limit} B 读取上限：{path}",
+                                                error_code=error_code, limit_bytes=limit)
+        return raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
-        raise SubmissionValidationError(
-            f"Lean 模块文件不是合法的 UTF-8 编码：{path}",
-            error_code="invalid_utf8",
-            path=str(path),
-        ) from exc
-    if text.startswith("\ufeff"):
-        text = text[1:]
-    return text.replace("\r\n", "\n")
+        raise SubmissionValidationError(f"文件不是合法 UTF-8：{path}", error_code="invalid_utf8") from exc
+    except OSError as exc:
+        raise SubmissionValidationError(f"无法读取文件 {path}: {exc}", error_code="module_read_error") from exc
 
 
 def _matches_root_selector(selector, module_name, rel_path, resolved_path=None):
     target = str(selector).strip()
     if not target:
         return False
+    if not module_name and rel_path:
+        module_name = derive_module_name(rel_path)
     if target == module_name:
         return True
     norm_target = target.replace("\\", "/")
@@ -580,15 +611,7 @@ def _matches_root_selector(selector, module_name, rel_path, resolved_path=None):
                 return True
         except SubmissionValidationError:
             pass
-    if resolved_path is not None:
-        candidate = Path(target)
-        if candidate.exists():
-            try:
-                if candidate.resolve() == resolved_path:
-                    return True
-            except OSError:
-                pass
-    return False
+    return resolved_path is not None and Path(target).absolute() == resolved_path
 
 
 def apply_root_module(modules, root_module):
@@ -597,10 +620,12 @@ def apply_root_module(modules, root_module):
         return modules
     matched = []
     for mod in modules:
+        if not isinstance(mod, dict):
+            raise SubmissionValidationError("模块必须为 JSON 对象", error_code="invalid_module")
         if _matches_root_selector(root_module, mod.get("module_name"), mod.get("path")):
             matched.append(mod)
     if not matched:
-        available = ", ".join(m.get("module_name", "?") for m in modules)
+        available = ", ".join(str(m.get("module_name") or m.get("path")) for m in modules)
         raise SubmissionValidationError(
             f"未找到匹配的根模块 {root_module!r}（当前可用模块：{available}）",
             error_code="root_module_not_found",
@@ -618,7 +643,7 @@ def apply_root_module(modules, root_module):
     return modules
 
 
-def pack_modules(*, module_dir=None, module_files=None, root_module=None, base_dir=None):
+def pack_modules(*, module_dir=None, module_files=None, root_module=None, base_dir=None, extra_source_bytes=0):
     """Scan a directory and/or explicit .lean file paths into deterministically sorted contract modules."""
     if module_dir is None and not module_files:
         raise SubmissionValidationError(
@@ -626,150 +651,66 @@ def pack_modules(*, module_dir=None, module_files=None, root_module=None, base_d
             error_code="empty_modules",
         )
 
-    entries = []  # (rel_posix, explicit_mod_name, resolved_path)
-    seen_resolved = set()
-    resolved_dir = None
+    directory = Path(module_dir).absolute() if module_dir is not None else None
+    anchor = Path(base_dir).absolute() if base_dir is not None else directory
+    entries = {}
 
-    if module_dir is not None:
-        dir_path = Path(module_dir)
-        if not dir_path.exists() or not dir_path.is_dir():
-            raise SubmissionValidationError(
-                f"模块目录不存在或不是目录：{module_dir}",
-                error_code="invalid_module_dir",
-                path=str(module_dir),
-            )
-        resolved_dir = dir_path.resolve()
-        for root, dirs, files in os.walk(resolved_dir):
-            dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS and not d.startswith("."))
-            for fname in sorted(files):
-                if not fname.endswith(".lean"):
-                    continue
-                fpath = (Path(root) / fname).resolve()
-                rel_posix = fpath.relative_to(resolved_dir).as_posix()
-                seen_resolved.add(fpath)
-                entries.append((rel_posix, None, fpath))
+    def add(path, name=None):
+        if any(root and not path.is_relative_to(root) for root in (directory, anchor)):
+            raise SubmissionValidationError(f"模块超出指定目录：{path}", error_code="invalid_module_path")
+        if path not in entries or name is not None:
+            entries[path] = name
+        if len(entries) > PMEV_MAX_MODULES:
+            raise SubmissionValidationError("多文件提交最多 64 个模块", error_code="module_count_exceeded",
+                                            module_count=len(entries), max_modules=PMEV_MAX_MODULES)
 
-    explicit_specs = []
+    if extra_source_bytes > PMEV_SINGLE_MODULE_MAX_BYTES:
+        raise SubmissionValidationError("附加 proof_body 超过 4 MiB", error_code="module_size_exceeded")
+    if directory is not None:
+        try:
+            _check_links(directory)
+            pending = [directory]
+            while pending:
+                with os.scandir(pending.pop()) as scan:
+                    for entry in scan:
+                        if entry.is_dir():
+                            if entry.name in _SKIP_DIRS or entry.name.startswith("."):
+                                continue
+                            _check_links(Path(entry.path))
+                            pending.append(Path(entry.path))
+                        elif entry.name.endswith(".lean"):
+                            add(Path(entry.path))
+        except OSError as exc:
+            raise SubmissionValidationError(f"无法遍历模块目录：{exc}", error_code="invalid_module_dir") from exc
+
     for spec in module_files or ():
-        explicit_name, fpath = _parse_module_spec(spec)
-        if not fpath.exists() or not fpath.is_file():
-            raise SubmissionValidationError(
-                f"指定的模块文件不存在：{fpath}",
-                error_code="module_not_found",
-                path=str(fpath),
-            )
-        if fpath.suffix != ".lean":
-            raise SubmissionValidationError(
-                f"模块文件必须以 .lean 结尾：{fpath}",
-                error_code="invalid_module_path",
-                path=str(fpath),
-            )
-        explicit_specs.append((explicit_name, fpath, fpath.resolve()))
-
-    anchor_dir = None
-    if base_dir is not None:
-        anchor_dir = Path(base_dir).resolve()
-    elif resolved_dir is not None:
-        anchor_dir = resolved_dir
-    elif explicit_specs:
-        cwd = Path.cwd().resolve()
-        if all(not raw_p.is_absolute() and resolved.is_relative_to(cwd) for _, raw_p, resolved in explicit_specs):
-            anchor_dir = cwd
-        else:
-            parents = [str(resolved.parent) for _, _, resolved in explicit_specs]
-            anchor_dir = Path(os.path.commonpath(parents)).resolve()
-
-    for explicit_name, raw_p, resolved in explicit_specs:
-        if resolved in seen_resolved:
-            if explicit_name is not None:
-                canonical_rel = explicit_name.replace(".", "/") + ".lean"
-                entries = [
-                    (canonical_rel if res == resolved else rel, explicit_name if res == resolved else ename, res)
-                    for rel, ename, res in entries
-                ]
-            continue
-        seen_resolved.add(resolved)
-        if explicit_name is not None:
-            rel_posix = explicit_name.replace(".", "/") + ".lean"
-        elif anchor_dir is not None and resolved.is_relative_to(anchor_dir):
-            rel_posix = resolved.relative_to(anchor_dir).as_posix()
-        elif not raw_p.is_absolute():
-            rel_posix = raw_p.as_posix().lstrip("./")
-        else:
-            rel_posix = resolved.name
-        entries.append((rel_posix, explicit_name, resolved))
-
+        name, path = _parse_module_spec(spec)
+        add(path, name)
     if not entries:
-        raise SubmissionValidationError(
-            "在指定路径下未找到任何 .lean 模块文件",
-            error_code="empty_modules",
-        )
-    if len(entries) > PMEV_MAX_MODULES:
-        raise SubmissionValidationError(
-            f"多文件提交模块数量 ({len(entries)}) 超过上限 {PMEV_MAX_MODULES} 个模块",
-            error_code="module_count_exceeded",
-            module_count=len(entries),
-            max_modules=PMEV_MAX_MODULES,
-        )
+        raise SubmissionValidationError("未找到任何 .lean 模块文件", error_code="empty_modules")
+    if anchor is None:
+        cwd = Path.cwd()
+        anchor = (cwd if all(path.is_relative_to(cwd) for path in entries)
+                  else Path(os.path.commonpath([path.parent for path in entries])))
 
-    entries.sort(key=lambda item: item[0])
-
-    raw_items = []
-    module_names = set()
-    folded_names = set()
-    for rel_posix, explicit_name, resolved in entries:
-        mod_name = explicit_name if explicit_name is not None else derive_module_name(rel_posix)
-        _validate_user_module_name(mod_name)
-        folded = mod_name.lower()
-        if folded in folded_names:
-            raise SubmissionValidationError(
-                f"存在重复的模块名（大小写不敏感）：{mod_name}",
-                error_code="duplicate_module_name",
-                module_name=mod_name,
-            )
-        folded_names.add(folded)
-        module_names.add(mod_name)
-        code = _read_lean_file(resolved)
-        raw_items.append((rel_posix, mod_name, resolved, code))
-
+    remaining = PMEV_TOTAL_MODULES_MAX_BYTES - extra_source_bytes
     packed = []
-    root_matched = False
-    for rel_posix, mod_name, resolved, code in raw_items:
-        info = inspect_lean_source(code)
-        role = infer_module_role(code, inspected=info)
-        deps = [imp for imp in info["imports"] if imp in module_names]
-        ext_imports = [imp for imp in info["imports"] if imp not in module_names]
-        # Note ([F-05]): Do NOT auto-inject derived `signatures` into the wire JSON
-        # when not explicitly provided by the caller, letting pm-host perform authoritative derivation.
-        entry = {
-            "module_name": mod_name,
-            "path": rel_posix,
-            "role": role,
-            "code": code,
-            "imports": ext_imports,
-            "deps": deps,
-        }
-        if root_module is not None and _matches_root_selector(root_module, mod_name, rel_posix, resolved):
-            if root_matched:
-                raise SubmissionValidationError(
-                    f"根模块选择器 {root_module!r} 匹配了多个模块",
-                    error_code="ambiguous_root_module",
-                    root_module=str(root_module),
-                )
-            entry["is_root"] = True
-            root_matched = True
-        packed.append(entry)
-
-    if root_module is not None and not root_matched:
-        available = ", ".join(m["module_name"] for m in packed)
-        raise SubmissionValidationError(
-            f"未找到匹配的根模块 {root_module!r}（当前可用模块：{available}）",
-            error_code="root_module_not_found",
-            root_module=str(root_module),
-        )
-
-    validate_modules_list(packed)
-    return packed
+    for path, name in entries.items():
+        rel = name.replace(".", "/") + ".lean" if name else path.relative_to(anchor).as_posix()
+        name = name or derive_module_name(rel)
+        _validate_user_module_name(name)
+        limit = min(PMEV_SINGLE_MODULE_MAX_BYTES, remaining)
+        error = "module_size_exceeded" if limit == PMEV_SINGLE_MODULE_MAX_BYTES else "total_source_size_exceeded"
+        code = read_utf8_file(path, limit, error).replace("\r\n", "\n")
+        remaining -= len(code.encode("utf-8"))
+        mod = dict(module_name=name, path=rel, code=code, deps=[], imports=[])
+        if root_module is not None and _matches_root_selector(root_module, name, rel, path):
+            mod["is_root"] = True
+        packed.append(mod)
+    if root_module is not None and not any(m.get("is_root") for m in packed):
+        raise SubmissionValidationError(f"未找到根模块 {root_module!r}", error_code="root_module_not_found")
+    packed.sort(key=lambda m: m["path"])
+    return validate_modules_list(packed, extra_source_bytes=extra_source_bytes)[0]
 
 
 def _check_dag_acyclic(dep_graph):
@@ -829,7 +770,9 @@ def validate_modules_list(modules, *, extra_source_bytes=0):
         raw_name = mod.get("module_name")
         mod_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
         raw_path = mod.get("path")
-        rel_path = raw_path.strip() if isinstance(raw_path, str) and raw_path.strip() else None
+        if raw_path is not None and (not isinstance(raw_path, str) or not raw_path.strip()):
+            raise SubmissionValidationError("模块路径不能为空", error_code="invalid_module_path")
+        rel_path = raw_path.strip() if raw_path is not None else None
         derived_name = derive_module_name(rel_path) if rel_path is not None else None
         if mod_name is not None and derived_name is not None and mod_name != derived_name:
             raise SubmissionValidationError(
@@ -879,6 +822,15 @@ def validate_modules_list(modules, *, extra_source_bytes=0):
                 actual_bytes=mod_bytes,
                 limit_bytes=PMEV_SINGLE_MODULE_MAX_BYTES,
             )
+        total_bytes += mod_bytes
+        if total_bytes > PMEV_TOTAL_MODULES_MAX_BYTES:
+            raise SubmissionValidationError(
+                f"多文件去重前总源码体积 ({total_bytes} B) 超过 16 MiB ({PMEV_TOTAL_MODULES_MAX_BYTES} B) 上限",
+                error_code="total_source_size_exceeded",
+                actual_bytes=total_bytes,
+                limit_bytes=PMEV_TOTAL_MODULES_MAX_BYTES,
+            )
+
         if mod_bytes > PMEV_MODULE_SOFT_WARN_BYTES:
             warnings.append(
                 f"提示：模块 {mod_name} 源码体积为 {mod_bytes} B (> 512 KiB)，"
@@ -888,6 +840,8 @@ def validate_modules_list(modules, *, extra_source_bytes=0):
         info = inspect_lean_source(code)
         explicit_sigs = mod.get("signatures")
         role = mod.get("role")
+        if isinstance(role, str):
+            role = mod["role"] = role.strip() or None
         if role is None:
             role = infer_module_role(code, signatures=explicit_sigs, inspected=info)
             mod["role"] = role
@@ -927,6 +881,7 @@ def validate_modules_list(modules, *, extra_source_bytes=0):
                     error_code="invalid_module_deps",
                     module_name=mod_name,
                 )
+            explicit_deps = [d.strip() for d in explicit_deps]
             unknown = [d for d in explicit_deps if d not in module_names]
             if unknown:
                 raise SubmissionValidationError(
@@ -982,10 +937,11 @@ def validate_modules_list(modules, *, extra_source_bytes=0):
             )
         dep_graph[mod_name] = merged_deps
 
+        if mod.get("is_root") is not None and not isinstance(mod["is_root"], bool):
+            raise SubmissionValidationError("is_root 必须为布尔值", error_code="invalid_root_module")
         if mod.get("is_root") is True:
             root_count += 1
 
-        total_bytes += mod_bytes
         if role == "definitions":
             definitions_bytes += mod_bytes
 
@@ -1004,14 +960,6 @@ def validate_modules_list(modules, *, extra_source_bytes=0):
             limit_bytes=PMEV_DEFINITIONS_BUDGET_MAX_BYTES,
         )
 
-    if total_bytes > PMEV_TOTAL_MODULES_MAX_BYTES:
-        raise SubmissionValidationError(
-            f"多文件去重前总源码体积 ({total_bytes} B) 超过 16 MiB ({PMEV_TOTAL_MODULES_MAX_BYTES} B) 上限",
-            error_code="total_source_size_exceeded",
-            actual_bytes=total_bytes,
-            limit_bytes=PMEV_TOTAL_MODULES_MAX_BYTES,
-        )
-
     for mod in normalized:
         first_root = mod["module_name"].split(".", 1)[0].lower()
         if first_root in external_import_roots:
@@ -1023,6 +971,17 @@ def validate_modules_list(modules, *, extra_source_bytes=0):
             )
 
     _check_dag_acyclic(dep_graph)
+    # In a DAG every module is reachable from some sink via its dependencies.
+    sinks = module_names.difference(*dep_graph.values())
+    root = next((m for m in normalized if m.get("is_root")), None)
+    if root is None:
+        if len(sinks) != 1:
+            raise SubmissionValidationError("多个末端模块，请指定根模块", error_code="ambiguous_root_module")
+        root = next(m for m in normalized if m["module_name"] in sinks)
+    if root["role"] != "proof":
+        raise SubmissionValidationError("根模块必须为 proof", error_code="invalid_root_role")
+    if not extra_source_bytes and sinks != {root["module_name"]}:
+        raise SubmissionValidationError("存在根模块未引用的模块", error_code="unreachable_module")
     return normalized, warnings
 
 
@@ -1078,6 +1037,8 @@ def prepare_submission_payload(payload):
                 "多文件 modules 模式不支持顶层 helpers 字段，请将辅助定义或引理放入独立模块",
                 error_code="helpers_forbidden_with_modules",
             )
+        body = payload.get("proof_body")
+        extra_bytes = len(body.encode("utf-8")) if body and body.strip() else 0
         if extra_bytes > PMEV_SINGLE_MODULE_MAX_BYTES:
             raise SubmissionValidationError(
                 f"附加根模块 proof_body 源码 ({extra_bytes} B) 超过单模块 4 MiB ({PMEV_SINGLE_MODULE_MAX_BYTES} B) 上限",

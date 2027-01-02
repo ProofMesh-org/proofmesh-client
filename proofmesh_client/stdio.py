@@ -404,7 +404,7 @@ def http_error_details(exc):
             data["retry_after_seconds"] = retry
         msg = (
             "Host HTTP 503 (pmev_grayscale_unavailable): "
-            "PMEV 灰测验证通道暂不可用（严禁降级至默认小文件通道），请稍后重试"
+            "PMEV 灰测验证通道暂不可用，请先按原提交号查询结果，勿切换通道或换号重发"
         )
         if hint and hint != "pmev_grayscale_unavailable":
             msg += f" ({hint})"
@@ -587,11 +587,11 @@ class ProxySession:
         if isinstance(params, dict):
             args = params.get("arguments", {})
             name = params.get("name")
-            if budget_message := self.budget_error(name, args):
-                return error(message, -32010, budget_message), False
             if name in ("submit_proof", "verify_draft") and isinstance(args, dict):
                 try:
                     normalized_args, warnings = prepare_submission_payload(args)
+                except UnicodeEncodeError:
+                    return error(message, -32602, "提交源码不是有效的 UTF-8 文本"), False
                 except SubmissionValidationError as exc:
                     return error(message, -32602, str(exc), data={"error": exc.error_code, **exc.details}), False
                 for warning in warnings:
@@ -599,6 +599,8 @@ class ProxySession:
                 if normalized_args is not args:
                     args = normalized_args
                     message = {**message, "params": {**params, "arguments": args}}
+            if budget_message := self.budget_error(name, args):
+                return error(message, -32010, budget_message), False
             if self.args.auto_release and is_submission(name, args):
                 guard = self.leases.track(name, args, {})
         if method == "tools/call":
@@ -609,6 +611,15 @@ class ProxySession:
             if meta.get("refused"):
                 self.presence.refused(meta)
                 if method == "tools/call":
+                    self.calls -= 1
+            elif (isinstance(params, dict) and name in ("submit_proof", "verify_draft")
+                  and isinstance(response, dict) and isinstance(result := response.get("result"), dict)
+                  and result.get("isError") is True):
+                # Native Host wraps domain refusals in HTTP 200 MCP tool results.
+                data = tool_data(response)
+                if (isinstance(data, dict) and data.get("ok") is False
+                        and data.get("error_code", data.get("error")) in
+                        ("PMEV_GRAYSCALE_INFLIGHT_LIMIT", "pmev_grayscale_unavailable")):
                     self.calls -= 1
             elif request_succeeded(response):
                 # Host timestamps requests on arrival, even for slow tool calls.

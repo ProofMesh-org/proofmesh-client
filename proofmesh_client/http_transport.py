@@ -4,6 +4,7 @@ import atexit, gzip, io, json, os, re, select, socket, threading, time, urllib.r
 from collections import deque
 from http.client import HTTPException, IncompleteRead, RemoteDisconnected
 from urllib.error import URLError
+from urllib.parse import urlsplit
 from urllib.response import addinfourl
 
 MAX_UNCOMPRESSED_REQUEST_BYTES = 32 * 1024 * 1024  # 32 MiB (33,554,432 B)
@@ -66,8 +67,29 @@ def encode_json_request(payload, *, compress=None, threshold=GZIP_REQUEST_THRESH
     return raw, {}
 
 
+def encode_host_request(path, payload, *, compress=None, threshold=GZIP_REQUEST_THRESHOLD_BYTES):
+    # Older Hosts don't decode requests. Only PMEV submissions imply support.
+    if path not in ("/mcp", "/api/verification-jobs"):
+        raw = payload if isinstance(payload, bytes) else json.dumps(payload, allow_nan=False).encode()
+        return raw, {}
+    if compress is None and os.getenv("PROOFMESH_GZIP_REQUEST", "").strip().lower() not in ("1", "true", "yes", "on"):
+        args = payload
+        if isinstance(payload, bytes):
+            try:
+                args = json.loads(payload) if threshold < len(payload) <= MAX_UNCOMPRESSED_REQUEST_BYTES else None
+            except (ValueError, RecursionError):
+                args = None
+        if path == "/mcp" and isinstance(args, dict):
+            params = args.get("params")
+            args = (params.get("arguments") if isinstance(params, dict)
+                    and params.get("name") in ("submit_proof", "verify_draft") else None)
+        if not isinstance(args, dict) or (args.get("verifier_channel") != "pmev" and args.get("modules") is None):
+            compress = False
+    return encode_json_request(payload, compress=compress, threshold=threshold)
+
+
 def mcp_request(url, token, message, *, compress=None, threshold=GZIP_REQUEST_THRESHOLD_BYTES):
-    body, extra_headers = encode_json_request(message, compress=compress, threshold=threshold)
+    body, extra_headers = encode_host_request(urlsplit(url).path, message, compress=compress, threshold=threshold)
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",

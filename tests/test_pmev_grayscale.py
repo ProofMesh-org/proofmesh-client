@@ -183,6 +183,7 @@ def test_multifile_limits_64_modules_4mib_module_2mib_definitions_16mib_total_an
 
     # 2. 64 module cap: 64 passes, 65 fails.
     mods_64 = [{"path": f"Batch/M{i:02d}.lean", "code": "theorem ok : True := trivial\n"} for i in range(PMEV_MAX_MODULES)]
+    mods_64[-1]["deps"] = [f"Batch.M{i:02d}" for i in range(63)]
     norm_64, _ = prepare_submission_payload({"modules": mods_64})
     assert len(norm_64["modules"]) == 64
     assert norm_64["modules"][0]["module_name"] == "Batch.M00"
@@ -224,6 +225,7 @@ def test_multifile_limits_64_modules_4mib_module_2mib_definitions_16mib_total_an
             "modules": [
                 {"module_name": "Defs.A", "code": def_1m},
                 {"module_name": "Defs.B", "code": def_1m},
+                {"module_name": "Checked", "code": "theorem t : True := trivial", "deps": ["Defs.A", "Defs.B"]},
             ]
         }
     )
@@ -242,6 +244,7 @@ def test_multifile_limits_64_modules_4mib_module_2mib_definitions_16mib_total_an
 
     # 5. Pre-dedup total source 16 MiB cap: 4 * 4 MiB = 16 MiB passes; 4 * 4 MiB + 1 B fails even if code duplicates.
     four_4m = [{"module_name": f"Big.P{i}", "role": "proof", "code": proof_4m} for i in range(4)]
+    four_4m[-1]["deps"] = ["Big.P0", "Big.P1", "Big.P2"]
     assert sum(len(m["code"].encode("utf-8")) for m in four_4m) == PMEV_TOTAL_MODULES_MAX_BYTES
     prepare_submission_payload({"modules": four_4m})
 
@@ -336,7 +339,8 @@ def test_transport_auto_gzip_above_64kib_and_dual_32mib_16mib_anti_bomb_guards(m
     assert exc_comp.value.error_code == "compressed_payload_too_large"
     assert exc_comp.value.limit_bytes == MAX_COMPRESSED_REQUEST_BYTES
 
-    # mcp_request attaches Content-Encoding: gzip when > 64 KiB.
+    # An explicit opt-in also allows compression on upgraded Hosts.
+    monkeypatch.setenv("PROOFMESH_GZIP_REQUEST", "1")
     req = mcp_request("https://host.example/mcp", "tok", {"proof": "x" * (GZIP_REQUEST_THRESHOLD_BYTES + 100)})
     assert req.get_header("Content-encoding") == "gzip"
     assert json.loads(gzip.decompress(req.data))["proof"].startswith("x")
@@ -976,3 +980,109 @@ def test_f08_module_name_ascii_reserved_roots_windows_devices_case_uniqueness_an
         assert "signatures" not in sent_args["modules"][0]
 
 
+
+
+def test_gzip_preserves_legacy_and_unrelated_requests(monkeypatch):
+    monkeypatch.delenv("PROOFMESH_GZIP_REQUEST", raising=False)
+    raw = json.dumps({"proof_body": "a" * 100_000}).encode()
+    req = mcp_request("https://host/mcp", None, {"params": {"name": "submit_proof", "arguments": json.loads(raw)}})
+    assert not req.has_header("Content-encoding") and json.loads(req.data)["params"]["arguments"] == json.loads(raw)
+    opened = Mock(side_effect=lambda *a, **kw: io.BytesIO(b"{}"))
+    monkeypatch.setattr(stdio, "open_query", opened)
+    for path in ("/api/verification-jobs", "/api/tasks", "/api/verification-jobs/other"):
+        if path != "/api/verification-jobs":
+            monkeypatch.setenv("PROOFMESH_GZIP_REQUEST", "1")
+        host_checks.request("https://host", path, data=raw)
+        req, timeout = opened.call_args.args
+        assert req.data == raw and not req.has_header("Content-encoding")
+        assert timeout == (120 if path == "/api/verification-jobs" else 30)
+
+
+def test_native_refusal_refunds_only_once(monkeypatch):
+    session = _session(max_calls=1)
+    limit = "PMEV_GRAYSCALE_INFLIGHT_LIMIT"
+    data = dict(ok=False, error=limit, error_code=limit, retryable=True)
+    refusal = {"result": {"isError": True, "content": [{"text": json.dumps(data)}]}}
+    remote = Mock(side_effect=[(refusal, {"tools_hash": None}), ({"result": {}}, {"tools_hash": None})])
+    monkeypatch.setattr(stdio, "remote", remote)
+    request = {"method": "tools/call", "id": 1, "params": {"name": "submit_proof", "arguments": {
+        "mode": "draft", "proof_body": "by trivial", "verifier_channel": "pmev"}}}
+    assert session.process_message(request)[0] == refusal
+    assert session.calls == 0 and remote.call_count == 1
+    assert "result" in session.process_message(request)[0]
+    assert session.calls == 1 and remote.call_count == 2
+
+
+def test_multifile_budget_settlement_and_replay(monkeypatch):
+    session = _session(max_calls=3, auto_release=True)
+    claim = dict(node_id="n", lease_epoch=1, agent_id="a")
+    proof = dict(claim, modules=[dict(path="A.lean", code="theorem t : True := trivial")])
+
+    def reply(**data):
+        return {"result": {"isError": data.get("ok") is False, "content": [{"text": json.dumps(data)}]}}
+
+    replies = [reply(**claim),
+               reply(pending=True, job_id="j"), reply(status="succeeded", result={"ok": True}),
+               reply(ok=True), reply(ok=True)]
+    remote = Mock(side_effect=[(r, {"tools_hash": None}) for r in replies])
+    monkeypatch.setattr(stdio, "remote", remote)
+
+    def call(name, **args):
+        return session.process_message({"method": "tools/call", "id": 1,
+                                        "params": {"name": name, "arguments": args}})[0]
+
+    call("claim_node", **claim)
+    call("submit_proof", **proof, mode="draft", submission_id="d")
+    call("get_verification_job", job_id="j")
+    assert session.calls == 3
+    changed = dict(proof, modules=[dict(proof["modules"][0], code="theorem x : True := trivial")])
+    assert call("submit_proof", **changed, submission_id="s")["error"]["code"] == -32010
+    for _ in range(2):
+        assert "result" in call("submit_proof", **proof, submission_id="s")
+    assert remote.call_count == 5
+
+
+def test_file_limits_precede_scanning(tmp_path, monkeypatch):
+    from proofmesh_client import grayscale
+    file = tmp_path / "A.lean"
+    with file.open("wb") as stream:
+        stream.truncate(PMEV_SINGLE_MODULE_MAX_BYTES + 1)
+    monkeypatch.setattr(grayscale, "inspect_lean_source", lambda _: pytest.fail("scanned oversized source"))
+    with pytest.raises(SubmissionValidationError) as err:
+        pack_modules(module_dir=tmp_path)
+    assert err.value.error_code == "module_size_exceeded"
+    assert cli.main(["api", "/api/verification-jobs", "--dry-run", "--proof-file", str(file)]) == 1
+    file.write_bytes(b"abc")
+    monkeypatch.setattr(grayscale, "PMEV_TOTAL_MODULES_MAX_BYTES", 2)
+    with pytest.raises(SubmissionValidationError) as err:
+        pack_modules(module_files=[str(file)])
+    assert err.value.error_code == "total_source_size_exceeded"
+
+
+def test_explicit_modules_stay_inside_root(tmp_path):
+    root = tmp_path / "src"
+    root.mkdir()
+    other = tmp_path / "Other.lean"
+    other.write_text("theorem t : True := trivial")
+    with pytest.raises(SubmissionValidationError):
+        pack_modules(module_dir=root, module_files=[f"Alias={other}"])
+    with pytest.raises(SubmissionValidationError):
+        pack_modules(module_files=[str(root / ".." / "Other.lean")])
+    link = root / "Alias.lean"
+    try:
+        link.symlink_to(other)
+    except OSError:
+        pytest.skip("cannot create symlink")
+    for options in (dict(module_dir=root), dict(module_files=[str(link)])):
+        with pytest.raises(SubmissionValidationError):
+            pack_modules(**options)
+
+
+def test_host_module_paths_and_proof_root():
+    proof = dict(path="A.lean", code="theorem t : True := trivial")
+    defs = dict(path="B.lean", code="def b : Nat := 1")
+    for modules in ([defs], [proof, defs], [proof, dict(defs, is_root=True)], [dict(proof, is_root=True), defs],
+                    [dict(proof, path="A.LEAN")], [dict(proof, path="A//B.lean")], [dict(proof, path="/A.lean")]):
+        with pytest.raises(SubmissionValidationError):
+            prepare_submission_payload(dict(modules=modules))
+    prepare_submission_payload(dict(modules=[dict(proof, is_root=True), defs], proof_body="by trivial"))

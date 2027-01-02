@@ -11,6 +11,8 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from . import __version__, device_login, network, planner, stdio, submissions
+from .grayscale import read_utf8_file
+from .http_transport import MAX_UNCOMPRESSED_REQUEST_BYTES
 from .validation import validate_host_url
 
 
@@ -84,23 +86,13 @@ def doctor(url, token, proxy=None):
             print("verifier enroll: skipped (非验证器主令牌，默认 draft_verifier 不影响 MCP 使用)")
 
 
-def _read_utf8_file(path, label):
-    try:
-        text = Path(path).read_bytes().decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError(f"{label} 不是合法的 UTF-8 文件：{path}") from exc
-    except OSError as exc:
-        raise ValueError(f"无法读取 {label} {path}: {exc}") from exc
-    return text[1:] if text.startswith("\ufeff") else text
-
-
 def _build_api_request_data(args, path):
     has_pack_flags = any(
         x is not None
         for x in (args.channel, args.proof_file, args.module_dir, args.module, args.root_module)
     )
     if args.data_file is not None:
-        payload = json.loads(_read_utf8_file(args.data_file, "--data-file"))
+        payload = json.loads(read_utf8_file(args.data_file, MAX_UNCOMPRESSED_REQUEST_BYTES, "request_payload_too_large"))
     elif args.data is not None:
         payload = json.loads(args.data)
     elif has_pack_flags:
@@ -115,11 +107,18 @@ def _build_api_request_data(args, path):
         if args.proof_file is not None:
             if "proof_body" in payload and payload["proof_body"] is not None:
                 raise ValueError("不能同时指定 --proof-file 与 JSON 中的 proof_body")
-            payload["proof_body"] = _read_utf8_file(args.proof_file, "--proof-file").replace("\r\n", "\n")
+            channel = args.channel or payload.get("verifier_channel")
+            limit = (submissions.PMEV_SINGLE_FILE_MAX_BYTES if channel == "pmev"
+                     else submissions.DEFAULT_SINGLE_FILE_MAX_BYTES)
+            if args.module_dir is not None or args.module or payload.get("modules") is not None:
+                limit = submissions.PMEV_SINGLE_MODULE_MAX_BYTES
+            payload["proof_body"] = read_utf8_file(args.proof_file, limit, "single_file_size_exceeded").replace("\r\n", "\n")
         if args.module_dir is not None or args.module is not None:
             if "modules" in payload and payload["modules"] is not None:
                 raise ValueError("不能同时指定 --module-dir/--module 与 JSON 中的 modules")
+            body = payload.get("proof_body")
             payload["modules"] = submissions.pack_modules(
+                extra_source_bytes=len(body.encode("utf-8")) if isinstance(body, str) and body.strip() else 0,
                 module_dir=args.module_dir,
                 module_files=args.module,
                 root_module=args.root_module,
@@ -250,7 +249,7 @@ def main(argv=None):
             extra = f" (PMEV_GRAYSCALE_INFLIGHT_LIMIT: {note}PMEV 灰测在途大单/多文件并发已达上限，请等待在途验证结案后重试)"
         elif exc.code == 503 and details.get("error") == "pmev_grayscale_unavailable":
             note = f"；{detail}" if detail and detail != "pmev_grayscale_unavailable" else ""
-            extra = f" (pmev_grayscale_unavailable: PMEV 灰测验证通道暂不可用{note})"
+            extra = f" (pmev_grayscale_unavailable: PMEV 灰测验证通道暂不可用，请先按原提交号查询结果{note})"
         elif details.get("error") == "definitions_budget_exceeded":
             extra = f" ({detail}；role='definitions' 定义模块源码总和不得超过 2 MiB)"
         elif 400 <= exc.code < 500 and exc.code != 429 and detail:
