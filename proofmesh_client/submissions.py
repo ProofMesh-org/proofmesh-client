@@ -3,9 +3,37 @@
 import hashlib
 import json
 
+from .grayscale import (
+    DEFAULT_SINGLE_FILE_MAX_BYTES,
+    PMEV_DEFINITIONS_BUDGET_MAX_BYTES,
+    PMEV_MAX_MODULES,
+    PMEV_MODULE_SOFT_WARN_BYTES,
+    PMEV_SINGLE_FILE_MAX_BYTES,
+    PMEV_SINGLE_MODULE_MAX_BYTES,
+    PMEV_TOTAL_MODULES_MAX_BYTES,
+    RESERVED_ROOTS,
+    VERIFIER_CHANNELS,
+    WINDOWS_DEVICE_SEGMENTS,
+    SubmissionValidationError,
+    apply_root_module,
+    derive_module_name,
+    infer_module_role,
+    inspect_lean_source,
+    is_valid_module_identifier,
+    pack_modules,
+    prepare_submission_payload,
+    validate_modules_list,
+    validate_submission_payload,
+)
+
 
 def digest_args(args, *, draft=False):
-    value = [args.get("proof_body"), args.get("helpers", "")] if draft else args
+    if draft:
+        value = [args.get("proof_body"), args.get("helpers", "")]
+        if "modules" in args and args.get("modules") is not None:
+            value.append(args.get("modules"))
+    else:
+        value = args
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).digest()
 
 
@@ -14,11 +42,15 @@ def lease_key(args):
 
 
 def is_draft(name, args):
-    return name == "submit_proof" and isinstance(args, dict) and args.get("mode") == "draft"
+    return isinstance(args, dict) and (
+        name == "verify_draft" or (name == "submit_proof" and args.get("mode") == "draft")
+    )
 
 
 def receipt_operation(name, args):
     """Host receipts use a verb and the submitted artifact, even for multi-mode tools."""
+    if name == "verify_draft":
+        return "verify_draft"
     mode = args.get("mode")
     if is_draft(name, args):
         return f"verify_{mode}"
@@ -45,12 +77,12 @@ class PendingJobs(dict):
         bound = dict(claim, submission_id=sid if isinstance(sid, str) else None)
         operation = receipt_operation(name, args)
         key = submission_key(operation, bound)
-        if operation != name:
+        if operation != name and "mode" in args:
             bound["mode"] = args["mode"]
         job = data["job_id"] if isinstance(data.get("job_id"), str) else key
         if job in self or key in self.by_submission:
             return
-        if name == "submit_proof":
+        if name in ("submit_proof", "verify_draft"):
             bound["digest"] = digest_args(dict(args, submission_id=bound["submission_id"]), draft=is_draft(name, args))
         self[job] = (name, bound)
         if job != (guard := submission_key(operation, {**claim, **args})):

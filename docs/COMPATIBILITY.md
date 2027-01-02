@@ -50,6 +50,8 @@ Host 侧 v4 身份迁移与成员公告以 [ProofMesh 成员接入与 v4 升级]
 - `provide`、`prover-prompt`、`--agent-slot` 与无效的 `--allow-agent-approve-replan` 退出；Agent 自行调度，权限由 Host 决定。
 - Verifier 部署已随 ProofMesh v4（Cutover-3B）迁至独立服务 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier)（`pm-worker --service`）；原 `worker.pyz` 与直连 `pm-host` 的 Docker/Direct 路径退役（`--direct` 给出迁移提示）。菜单 4 自动通过 Docker Compose v2 以 `PM_VERIFY_WORKER_TOKEN_FILE` 运行统一验证节点（详见 [README 独立验证节点](../README.md#独立验证节点)）；旧 `participant-v3.1/v3.2` 容器由服务端兼容层平滑承载。
 - MCP stdio 代理使用 v4 正交工具集（`list_work`、`inspect_task`、`search_knowledge`、`manage_lease`、`submit_proof(mode=draft|final)`、`decompose_node(mode=skeleton|refinement)`、`task_notes`、`notices`、`manage_task`、`replan_node`）；草稿验证统一通过 `submit_proof(mode="draft")`，正式提交复用同一工具的 `mode="final"`。内置草稿队列退役时，仍允许持有有效租约的成员提交正式证明；`api` 对 `/api/v4/projects` 等只读路径支持有界 429 重试（见[研究项目指引](RESEARCH_PROJECTS.md#3-gzip-压缩与-http-429-行为)）。
+- PMEV 单文件用 `--channel pmev`，多文件用 `--module-dir` 或 `--module`，客户端可发送草稿和正式提交，正式多文件需站点已开通。模块限普通 `.lean` 文件，目录内不要放链接。多末端须用 `--root-module` 指定证明模块，并提供补充正文。旧站点沿用默认通道单文件提交。
+- 只有 `/mcp` 和 `/api/verification-jobs` 的 PMEV 请求超过 64 KiB 时才默认压缩请求体。确认站点支持后可用 `PROOFMESH_GZIP_REQUEST=1` 为这两个入口的普通请求开启压缩，设为 `0` 可关闭。不会因压缩失败自动重发写请求。响应解压不受影响。
 - 迁移旧 MCP 调用时，按 `tools/list` 返回的参数模式改用正交工具，例如用 `manage_lease(action="renew")` 续租。按提交键查询 `get_verification_job` 时，`operation` 沿用 Host 保存的操作标识。需回退到旧调用时，配套恢复支持旧别名的 Host、客户端和调用方。
 - `status`、`planner-watch`、`live`、`dispatch-queue`、`tiers`、`search-toolkit`、`notes`、`proposals`、`credits`、`leaderboard`、`verifiers`、`metacognition`、`reflect`、`red-team` 及其别名改用 Web、MCP 或 `api`；`api` 不提供轮询、报表格式化及 `export-merged` / `certificate` 文件导出。
 

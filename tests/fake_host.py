@@ -5,8 +5,10 @@ stateful enough to exercise enrollment, the MCP proxy, lease auto-release and
 bundle updates without Lean, Docker or a team database.
 """
 
+import gzip
 import json
 import threading
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import repeat
 from pathlib import Path
@@ -35,7 +37,9 @@ class FakeHost:
         self.tools_hash = "hash-1"
         self.tool_results = {}
         self.get_results = {}
+        self.post_results = {}
         self.requests = []
+        self.post_meta = []
         self.mcp_calls = []
         self.mcp_auth = []
         self.ping_headers = []
@@ -117,7 +121,17 @@ class FakeHost:
 
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0") or 0)
-                raw = self.rfile.read(length)
+                wire_raw = self.rfile.read(length)
+                encoding = self.headers.get("Content-Encoding", "").strip().lower()
+                if encoding in ("gzip", "x-gzip"):
+                    try:
+                        raw = gzip.decompress(wire_raw)
+                    except (OSError, EOFError, zlib.error):
+                        return self._send(400, {"error": "invalid_gzip_body"})
+                elif encoding:
+                    return self._send(415, {"error": f"unsupported Content-Encoding: {encoding}"})
+                else:
+                    raw = wire_raw
                 try:
                     body = json.loads(raw) if raw else {}
                 except ValueError:
@@ -125,6 +139,33 @@ class FakeHost:
                 path = urlsplit(self.path).path
                 with owner._lock:
                     owner.requests.append(("POST", path, body))
+                    owner.post_meta.append(
+                        {
+                            "path": path,
+                            "content_encoding": encoding or None,
+                            "wire_bytes": len(wire_raw),
+                            "decoded_bytes": len(raw),
+                        }
+                    )
+                for key in (self.path, path):
+                    if key in owner.post_results:
+                        spec = owner.post_results[key]
+                        if len(spec) == 3 and (spec[2] is None or isinstance(spec[2], dict)):
+                            return self._send(spec[0], spec[1], headers=spec[2])
+                        return self._send(*spec)
+                if path == "/api/verification-jobs":
+                    if not self._authorized():
+                        return self._send(401, {"error": "credential required"})
+                    return self._send(
+                        200,
+                        {
+                            "ok": True,
+                            "pending": True,
+                            "job_id": "job-gray-1",
+                            "verifier_channel": (body or {}).get("verifier_channel", "default"),
+                            "module_count": len((body or {}).get("modules") or ()),
+                        },
+                    )
                 if path == "/api/me/planner/apply" and owner.planner_apply_result is not None:
                     if self.headers.get("Authorization") != "Bearer " + owner.token:
                         return self._send(401, {"error": "credential required"})
@@ -173,6 +214,27 @@ class FakeHost:
                         return self._send(401, {"error": "credential required"})
                     if owner.mode == "rate_limit":
                         return self._send(429, {"error": "rate limit"}, headers={"Retry-After": "60"})
+                    if owner.mode == "pmev_inflight_limit":
+                        return self._send(
+                            429,
+                            {"error": "PMEV_GRAYSCALE_INFLIGHT_LIMIT", "message": "member large inflight limit (1) reached"},
+                            headers={"Retry-After": "15"},
+                        )
+                    if owner.mode == "pmev_unavailable":
+                        return self._send(
+                            503,
+                            {"error": "pmev_grayscale_unavailable", "message": "PMEV beta backend unreachable"},
+                        )
+                    if owner.mode == "definitions_budget_exceeded":
+                        return self._send(
+                            400,
+                            {"error": "definitions_budget_exceeded", "message": "definitions modules exceed 2 MiB budget"},
+                        )
+                    if owner.mode == "payload_too_large":
+                        return self._send(
+                            413,
+                            {"error": "payload_too_large", "message": "compressed request exceeds 16 MiB"},
+                        )
                     if owner.mode == "maintenance":
                         return self._send(503, {"error": "host_maintenance"})
                     if owner.mode == "upgrade":

@@ -17,9 +17,17 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler
 
 from . import __version__, network
-from .http_transport import build_opener, error_json, mcp_request, retry_after
+from .http_transport import RequestPayloadTooLargeError, build_opener, error_json, mcp_request, retry_after
 from .presence import Presence
-from .submissions import PendingJobs, digest_args, is_draft, lease_key, receipt_operation
+from .submissions import (
+    PendingJobs,
+    SubmissionValidationError,
+    digest_args,
+    is_draft,
+    lease_key,
+    prepare_submission_payload,
+    receipt_operation,
+)
 
 POLL_TOOLS = ("list_work", "inspect_task", "search_knowledge")
 POLL_ACTIONS = {
@@ -84,7 +92,7 @@ def open_query(request, timeout, *, retryable):
         delay = (exc.headers or {}).get("Retry-After", "").strip()
         if exc.code != 429 or not retryable or not re.fullmatch("0?[12]", delay) or deadline - time.monotonic() <= int(delay):
             raise
-        if http_error_details(exc)[1]["error"] == "compression_required":
+        if http_error_details(exc)[1].get("error") in ("compression_required", "PMEV_GRAYSCALE_INFLIGHT_LIMIT"):
             raise
         time.sleep(int(delay))
         remaining = deadline - time.monotonic()
@@ -160,7 +168,11 @@ class LeaseTracker:
         if not isinstance(args.get("node_id"), str) or not isinstance(args.get("agent_id", ""), str):
             return False
         key = self.resolve_key(args)
-        verified = (self.draft_retired and isinstance(args.get("proof_body"), str) and bool(args["proof_body"].strip())
+        has_body = (
+            (isinstance(args.get("proof_body"), str) and bool(args["proof_body"].strip()))
+            or (isinstance(args.get("modules"), list) and bool(args["modules"]))
+        )
+        verified = (self.draft_retired and has_body
                     or digest_args(args, draft=True) in self.verified.get(key, ()))
         return self.claims.get(key, {}).get("lease_epoch") == args["lease_epoch"] and verified
 
@@ -264,7 +276,7 @@ class LeaseTracker:
                 return True
         data = None
         digest = None
-        if name in (*SUBMISSIONS, "get_verification_job"):
+        if name in (*SUBMISSIONS, "verify_draft", "get_verification_job"):
             data = tool_data(response)
             if not isinstance(data, dict):
                 return
@@ -325,7 +337,23 @@ def http_error_details(exc):
     code = exc.code
     retry = retry_after(exc)
     data = {"http_status": code}
-    if code == 401:
+    if code in (400, 422):
+        body = error_json(exc)
+        raw_err = body.get("error")
+        err_code = raw_err.strip() if isinstance(raw_err, str) and raw_err.strip() else "bad_request"
+        hint = _redacted_hint(body)
+        if err_code == "definitions_budget_exceeded" or "definitions_budget_exceeded" in hint:
+            err_code = "definitions_budget_exceeded"
+            msg = (
+                f"Host HTTP {code} (definitions_budget_exceeded): "
+                f"{f'{hint}; ' if hint else ''}role='definitions' 定义模块源码总和超过 2 MiB (2,097,152 B) 预算上限"
+            )
+        else:
+            msg = f"Host HTTP {code} ({err_code})" + (f": {hint}" if hint and hint != err_code else "")
+        data["error"] = err_code
+        if hint:
+            data["detail"] = hint
+    elif code == 401:
         data["error"] = "unauthorized"
         msg = "Host HTTP 401 (unauthorized): check Host URL and token source; run doctor and reauthorize if needed"
     elif code == 403:
@@ -336,9 +364,50 @@ def http_error_details(exc):
         hint = _redacted_hint(error_json(exc))
         data.update({"detail": hint} if hint else {})
         msg = f"Host HTTP 404 (not found): {f'{hint}; ' if hint else ''}check --url points to the Host /mcp endpoint"
+    elif code == 413:
+        body = error_json(exc)
+        raw_err = body.get("error")
+        err_code = raw_err.strip() if isinstance(raw_err, str) and raw_err.strip() else "payload_too_large"
+        hint = _redacted_hint(body)
+        data["error"] = err_code
+        if hint:
+            data["detail"] = hint
+        msg = (
+            f"Host HTTP 413 ({err_code}): {f'{hint}; ' if hint else ''}"
+            "请求载荷超过网关/服务端上限（压缩后 <= 16 MiB / 解压后 <= 32 MiB）"
+        )
     elif code == 429 and error_json(exc).get("error") == "compression required":
         data["error"] = "compression_required"
         msg = "Host HTTP 429 (compression required): check proxy forwarding of Accept-Encoding: gzip and response decoding"
+    elif code == 429 and error_json(exc).get("error") == "PMEV_GRAYSCALE_INFLIGHT_LIMIT":
+        body = error_json(exc)
+        hint = _redacted_hint(body)
+        data["error"] = "PMEV_GRAYSCALE_INFLIGHT_LIMIT"
+        if hint:
+            data["detail"] = hint
+        msg = (
+            "Host HTTP 429 (PMEV_GRAYSCALE_INFLIGHT_LIMIT): "
+            "PMEV 灰测在途大单/多文件并发已达上限（单成员大单上限 1 / 全站多文件上限 3），请等待在途验证结案后重试"
+        )
+        if hint and hint != "PMEV_GRAYSCALE_INFLIGHT_LIMIT":
+            msg += f" ({hint})"
+        if retry is not None:
+            data["retry_after_seconds"] = retry
+            msg += f"; retry after {retry}s"
+    elif code == 503 and error_json(exc).get("error") == "pmev_grayscale_unavailable":
+        body = error_json(exc)
+        hint = _redacted_hint(body)
+        data["error"] = "pmev_grayscale_unavailable"
+        if hint:
+            data["detail"] = hint
+        if retry is not None:
+            data["retry_after_seconds"] = retry
+        msg = (
+            "Host HTTP 503 (pmev_grayscale_unavailable): "
+            "PMEV 灰测验证通道暂不可用，请先按原提交号查询结果，勿切换通道或换号重发"
+        )
+        if hint and hint != "pmev_grayscale_unavailable":
+            msg += f" ({hint})"
     elif code == 429 or 500 <= code < 600:
         if retry is not None:
             data["retry_after_seconds"] = retry
@@ -368,13 +437,16 @@ def remote(url, token, message, timeout=1100):
         with exc:
             body = error_json(exc) if exc.code == 503 else {}
             reason, mapped = http_error_details(exc)
-            if exc.code == 401 or mapped.get("error") == "compression_required":
+            if exc.code == 401 or mapped.get("error") in ("compression_required", "PMEV_GRAYSCALE_INFLIGHT_LIMIT"):
                 code = -32603 if exc.code == 401 else -32013
                 details = mapped
                 if exc.code == 401:
                     print(f"Proxy error: HTTPError - {reason}", file=sys.stderr)
             elif exc.code == 429 and polling:
                 code, reason = -32013, "Query rate limit exceeded"
+            elif exc.code == 503 and body.get("error") == "pmev_grayscale_unavailable":
+                code = -32012
+                details = mapped
             elif exc.code == 503 and mapped.get("error") == "host_maintenance":
                 code, reason, details = -32012, "Host is under maintenance.", mapped
             elif exc.code == 503 and body == {"error": "Host upgrade in progress"}:
@@ -515,6 +587,18 @@ class ProxySession:
         if isinstance(params, dict):
             args = params.get("arguments", {})
             name = params.get("name")
+            if name in ("submit_proof", "verify_draft") and isinstance(args, dict):
+                try:
+                    normalized_args, warnings = prepare_submission_payload(args)
+                except UnicodeEncodeError:
+                    return error(message, -32602, "提交源码不是有效的 UTF-8 文本"), False
+                except SubmissionValidationError as exc:
+                    return error(message, -32602, str(exc), data={"error": exc.error_code, **exc.details}), False
+                for warning in warnings:
+                    print(f"ProofMesh MCP: {warning}", file=sys.stderr)
+                if normalized_args is not args:
+                    args = normalized_args
+                    message = {**message, "params": {**params, "arguments": args}}
             if budget_message := self.budget_error(name, args):
                 return error(message, -32010, budget_message), False
             if self.args.auto_release and is_submission(name, args):
@@ -528,6 +612,15 @@ class ProxySession:
                 self.presence.refused(meta)
                 if method == "tools/call":
                     self.calls -= 1
+            elif (isinstance(params, dict) and name in ("submit_proof", "verify_draft")
+                  and isinstance(response, dict) and isinstance(result := response.get("result"), dict)
+                  and result.get("isError") is True):
+                # Native Host wraps domain refusals in HTTP 200 MCP tool results.
+                data = tool_data(response)
+                if (isinstance(data, dict) and data.get("ok") is False
+                        and data.get("error_code", data.get("error")) in
+                        ("PMEV_GRAYSCALE_INFLIGHT_LIMIT", "pmev_grayscale_unavailable")):
+                    self.calls -= 1
             elif request_succeeded(response):
                 # Host timestamps requests on arrival, even for slow tool calls.
                 self.presence.defer_until = max(self.presence.defer_until, sent + 60)
@@ -538,6 +631,24 @@ class ProxySession:
             if remote_client and not self.upgrade_warned and tuple(int(p) for p in re.findall(r"\d+", remote_client)[:3]) > tuple(int(p) for p in re.findall(r"\d+", __version__)[:3]):
                 self.upgrade_warned = True
                 print(f"ProofMesh MCP: 客户端有新版本 {remote_client}（当前 {__version__}），建议升级", file=sys.stderr)
+        except RequestPayloadTooLargeError as exc:
+            if method == "tools/call":
+                self.calls -= 1
+            if guard:
+                self.leases.pending.pop(guard, None)
+            return (
+                error(
+                    message,
+                    -32602,
+                    str(exc),
+                    data={
+                        "error": exc.error_code,
+                        "actual_bytes": exc.actual_bytes,
+                        "limit_bytes": exc.limit_bytes,
+                    },
+                ),
+                False,
+            )
         except (OSError, ValueError, URLError, HTTPException) as exc:
             if not (isinstance(exc, HTTPError) and exc.code in (400, 401, 403, 404, 405, 409, 413, 415, 422, 429)
                     or isinstance(getattr(exc, "reason", exc), ConnectionRefusedError)):
